@@ -191,6 +191,16 @@ the BF16 hyper-connection planes under "Decode performance", MTP drafting under
 "Drafting", and the correctness follow-up, already in flight, under "Parity, provenance
 and tooling". The Front is ten.]
 
+[Amended 2026-12-07, later, after the review round and the follow-up (log.md "Qwen4-35B-A3B's
+review findings fixed and its replay gate settled"): the correctness follow-up shipped
+whole in 0cd7a8b and moved to the archive. Nothing is promoted or demoted and the Front is
+ten. The perf arc at 2 is unblocked, and the follow-up re-priced its first lever by
+reading: the fused hyper-connection gate never runs on this checkpoint, so the area item
+under it is the whole gate and not its BF16 half. Not items, by the intake rule, and in
+the record's "Not taken now": a context above 262,144, `reasoning` as a list of parts,
+Flint's tool-call floats, llama.cpp's ids for literal marker text, and a wrong-selection
+bracket for the indexer.]
+
 1. **Drafting reads below plain on the 35B-A3B after the router gemv** (Drafting, measured): the default path of the 35B loses 8% at 1k tokens deepening to 37% at 16k, and 4% on a 256-token code prompt, in two independent measurements; the retune sweep either refits `p_min`/depth or flips the default off, and either way is worth more than any entry below
 2. **Qwen4-35B-A3B's first figures and its profile** (Decode performance, unpriced): the owner asked for the model's perf fruit; decode printed 77.2 tok/s unpinned in low power against a bytes-only ceiling estimated at 110-140 (~3.9 GB a token at 438-535 GB/s), so a third to a half of the ceiling is open, and the pinned bench plus a profile is what ranks every lever under it
 3. **Threadgroup-count-against-bytes audit of every decode dispatch** (Decode performance, unpriced): the instrument that would have found the router gemv (+10.3% on the 35B, +4.8% on Flash-Next); occupancy is the third decode cost class and nothing else names the next lever
@@ -218,6 +228,8 @@ and tooling". The Front is ten.]
   the BF16 hc planes (next item), one launch per merged plane as upstream does, the Q8_0
   expert `mv_id`/`mm_id` kernels that never ran a real file, the Q8_0 head.
   Prerequisite: the correctness follow-up, so a lever is not tuned on a wrong graph.
+  2026-12-07, later: the follow-up shipped (0cd7a8b) and the gate passes, so this is
+  unblocked; the hc gate in the next item is the first lever by reading, all 81 reads.
   [Record](docs/records/qwen4-35b-correctness.md), "The slow-path planes".
   From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
 
@@ -230,6 +242,9 @@ and tooling". The Front is ten.]
   profiled here. The choices are a BF16 arm of the fused gate and gemm, or converting the
   planes at load to a dtype the kernels take (f16 loses nothing a bf16 plane holds only
   if the values fit; check the range first). The profile in the item above prices it.
+  2026-12-07, later: it is the WHOLE gate. `hc_gate_fused_supported` wants a carrier of
+  160-block passes and this model's is 256, so all 81 reads a token run split, Q8_0 pair
+  included, under a dump that says `"hc_gate":"fused"`; tile 256 first, then the BF16 arm.
   [Record](docs/records/qwen4-35b-correctness.md), "The slow-path planes".
   From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
 
@@ -854,20 +869,6 @@ and tooling". The Front is ten.]
   From: Deferred from the qwen4exp cache-image arc (2026-08-30, P4).
 
 ## Parity, provenance and tooling
-
-- [ ] [small] **Qwen4-35B-A3B's correctness follow-up: the indexer past 2048 tokens and the replay gate.**
-  In flight since 2026-12-07, the same session as the arc. (a) Nothing above 2048 tokens
-  is compared, so the QSA indexer's block selection is ungraded against the aace1f5
-  oracle, which restructured it; run all positions on the 3851-token `bench-prefill-4k`
-  ids of `tests/fixtures/qwen4-prompts.json`, split at 2048, at the default chunk and a
-  small one. (b) Decode disagreed with the oracle on 11 of 64 replay positions where
-  prefill disagreed on 6; a control-arm replay says which kernel. (c) The replay fails
-  Flash-Next's thresholds on `long-mixed` (10 excused, 1 hard that llama.cpp CPU also
-  flips); settle this checkpoint's thresholds, on fixture ids made by its own tokenizer,
-  and commit the logits comparison that is scratch today. (d) The think budget's forced
-  close writes a newline before `</think>`, the 3.6 shape; Qwen4's blocks are tight.
-  [Record](docs/records/qwen4-35b-correctness.md), "Parity".
-  From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
 
 - [ ] [unpriced] **Run Recursive's Q4_1 Flint, `flint-int4-q4_1.gguf`.**
   The owner asked about it on 2026-10-26. Recursive ships it as "trained INT4 codes" (26 GB)

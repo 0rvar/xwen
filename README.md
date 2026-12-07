@@ -18,8 +18,7 @@ in HF safetensors, runs on every surface too (Models, below); its encoder path p
 its own reference gate at cosine 0.99999449. Flint, a non-Qwen MoE GGUF, joined on
 2026-10-25 and passes its own parity gate against llama.cpp (Models, below).
 Qwen4-35B-A3B joined on 2026-12-07 as a second checkpoint on Flash-Next's graph, at
-Q8_0; its logits sit inside llama.cpp's own backend spread and its perf work has not
-started (Models, below).
+Q8_0, and passes its own forced-replay gate against llama.cpp (Models, below).
 
 **And since 2026-09-07 one thing here is not a language model.** `xwen image` renders a
 prompt to a PNG through the Z-Image-Turbo diffusion pipeline, conditioned on that same
@@ -243,13 +242,18 @@ xwen chat --model qwen4-35b
 The file is 49 GB and not 35 because Q8_0 is 8.5 bits a weight and an 11.5 GB n-gram
 table rides along; 34.9 GB of weights are resident and the table is read from disk. It is
 not auto-fetched, so `xwen fetch` puts it in the cache, and serve lists it and selects
-it by full name only while it is cached. Its per-position logits were compared with
-llama.cpp on the same token ids and sit inside llama.cpp's own Metal-against-CPU spread
-(`docs/parity.md`, "The Qwen4 track"); nothing past 2048 tokens has been compared yet.
-Every prompt carries a reasoning-effort line, and `--reasoning-effort` takes `low`,
-`high` (the default) or `xhigh` on it; `--no-think` turns thinking off and cannot be
-combined with a level. Upstream ships MTP drafter sidecars for it and none is wired, so
-it decodes plain. No speed figure is fitted yet.
+it by full name only while it is cached. It passes a forced-replay gate against
+llama.cpp, and its per-position logits on prompts up to 3851 tokens sit inside
+llama.cpp's own Metal-against-CPU spread (`docs/parity.md`, "The Qwen4 track"). The
+model trains to 1,048,576 tokens and is capped at 262,144 here, because nothing longer
+has been checked against the reference; `--max-ctx` above that is an error, and serve
+clamps `--context-length` with a warning. A GGUF of this model under another name is
+recognized by its `tokenizer.ggml.pre` key (`qwen4`), and a file whose name and key
+disagree does not load. Every prompt carries a reasoning-effort line, and
+`--reasoning-effort` takes `low`, `high` (the default) or `xhigh` on it. Naming a level
+turns thinking on; `--no-think` turns it off and cannot be combined with a level.
+Upstream ships MTP drafter sidecars for it and none is wired, so it decodes plain. No
+speed figure is fitted yet.
 
 **One entry is not a language model at all** (2026-09-07): the Z-Image-Turbo diffusion
 pipeline, which is what `xwen image` runs. Qwen-Image 2.1 joined it on 2026-09-21, on the
@@ -494,17 +498,25 @@ vocabulary stays eligible and only `top_p` narrows it) and `1` is greedy.
 
 On the serve side, requests pick thinking per dialect: Anthropic `thinking`, native
 `thinking`, OpenAI `reasoning_effort` — which drives both the think-token budget
-(none/minimal/low/medium/high/xhigh/max) and, on 3.8, the template preamble
-(nearest-mapping the levels the template lacks). The OpenAI dialect also accepts
+(none/minimal/low/medium/high/xhigh/max) and, on 3.8 and Qwen4-35B-A3B, the template
+preamble (nearest-mapping the levels the template lacks). The OpenAI dialect also accepts
 `chat_template_kwargs` with `enable_thinking`, `preserve_thinking` and
 `reasoning_effort` (the official Qwen card's shape; strictly validated — an unknown key,
 wrong type, or off-scale level is a 400, unlike the sampling params this dialect accepts
 and drops). The native dialect takes `reasoning_effort` and `preserve_thinking`
 directly. A request-level template effort — the kwarg or the native field — on a 3.6
 target is a 400 naming the model, the same rule as the CLI flag; the top-level OpenAI
-field stays accepted there (it carries budget semantics on every checkpoint).
+field stays accepted there (it carries budget semantics on every checkpoint). On a
+Qwen4-35B-A3B target a request that names a level thinks at that level whatever the
+server's thinking default, as the template does; a level beside an explicit thinking
+off is a 400, and `"off"` is itself an accepted value there, in the kwarg and in the
+native field. On that target the OpenAI route also reads `reasoning` when
+`reasoning_content` is absent, joins the text parts of a content array without a
+separator, and answers 400 to audio, video and unknown content parts and to a tool that
+is not an object, all of which is what its template does.
 `[thinking] effort` in a serve config, or `serve --reasoning-effort`, sets a
-server-wide template-effort default (inert-but-legal on the 3.6 checkpoints); the
+server-wide template-effort default (inert-but-legal on the 3.6 checkpoints, and mapped
+to the nearest level the served checkpoint has, with a line in the startup log); the
 Anthropic dialect has no per-request effort field, so that default is what its
 requests get. Replayed reasoning is passed through to the renderer on every assistant
 turn; each checkpoint's `preserve_thinking` rule decides what renders (3.6 drops
@@ -653,8 +665,10 @@ xwen batch < request.json > response.json
 An item takes `messages`, an optional JSON `schema` (constrained decode), `thinking`
 (`false` / `true` / a string to inject), `reasoning_effort` (`"low"` / `"medium"` /
 `"xhigh"` — the 3.8 template's levels, defaulting to the template's own `xhigh`;
-supplying one on a 3.6 checkpoint fails the item, since that template has no such
-parameter), an assistant `prefill`, `max_tokens` and `sampling`; `defaults` sets any of
+Qwen4-35B-A3B takes `"low"` / `"high"` / `"xhigh"` and `"off"`, defaults to `high`, and
+an item that names a level thinks at it; a level the checkpoint's template lacks fails
+the whole batch before the model loads, and supplying one on a 3.6 checkpoint fails the
+item, since that template has no such parameter), an assistant `prefill`, `max_tokens` and `sampling`; `defaults` sets any of
 them batch-wide. Batch sampling is greedy and thinking is off unless a request says
 otherwise — both differ from the chat surface on purpose (docs/decisions.md "Batch").
 

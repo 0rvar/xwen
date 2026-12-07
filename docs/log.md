@@ -4,6 +4,25 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-07 — Qwen4-35B-A3B's review findings fixed and its replay gate settled
+
+Five reviewers read d0e4d77 and
+[0cd7a8b](https://github.com/0rvar/xwen/commit/0cd7a8b) fixes what held up. A `qwen4exp`
+file's vocabulary now comes from `tokenizer.ggml.pre`, so an unnamed Qwen4 conversion no
+longer runs on the 3.6 tokenizer and a name that disagrees with the key is a load error.
+Usable context is capped at 262,144 of the trained 1,048,576. One function resolves
+reasoning effort on every surface, and an explicit effort turns thinking on for Qwen4.
+The OpenAI route follows the template on tool-result order, the `reasoning` key, text
+parts and floats, and the forced think close is tight. On the 3851-token fixture xwen is
+as close to the oracle above the indexer's 2048 budget as below it (mean KL 0.0070 and
+0.0060; llama.cpp CPU against Metal 0.0161 and 0.0155). The decode-against-prefill gap
+was sampling noise: 52 against 51 over 1500 steps, llama.cpp CPU 66. The replay gate now
+runs 256 steps on own-tokenizer fixtures with llama.cpp's CPU backend as a witness and
+passes at 26 steps off trajectory against the witness's 23, allowance 14. Found for the
+perf arc: the fused hyper-connection gate never runs on this checkpoint.
+[Record](records/qwen4-35b-correctness.md), [decisions](decisions/qwen4.md),
+[runbook](parity.md).
+
 ## 2026-12-07 — Qwen4-35B-A3B runs at Q8_0 on the qwen4exp path, inside llama.cpp's backend spread
 
 Qwen4-35B-A3B (`ggml-org/Qwen4-35B-A3B-GGUF`, Q8_0, three shards, 49.0 GB, alias

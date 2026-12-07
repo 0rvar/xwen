@@ -4,7 +4,9 @@ The record of the arc that took Qwen4-35B-A3B (`ggml-org/Qwen4-35B-A3B-GGUF`, Q8
 `qwen4exp`) from a model card to a checkpoint that loads, generates from `xwen generate`
 and sits inside llama.cpp's own backend spread on per-position logits, 2026-12-07. Serve
 and batch are covered by unit tests, not by a run. The oracle pin landed as 48bf327 and
-the code as d0e4d77. Decisions are in [docs/decisions/qwen4.md](../decisions/qwen4.md),
+the code as d0e4d77, and the review round and the correctness follow-up as 0cd7a8b the
+same day ("The follow-up" below; where it overtook an earlier section, that section says
+so). Decisions are in [docs/decisions/qwen4.md](../decisions/qwen4.md),
 the parity track in [docs/parity.md](../parity.md) "The Qwen4 track", and the
 architecture and traps in AGENTS.md's Qwen4-35B-A3B section. This file holds the
 research, the tables, the oracle diff, the slow-path list and what was not taken.
@@ -102,8 +104,8 @@ of `qwen4exp.cpp` between them, beyond the loader changes for this file:
   Cache rows hold the raw key and the pooled key, blocks of `compress_ratio` in sequence
   order, the top `top_k / ratio` blocks plus an always-kept incomplete tail, head scores
   scaled by 1/sqrt(head_dim). It reads like the HF semantics xwen follows, but every
-  comparison in this arc is under 2048 tokens, where selection is dense and the indexer
-  decides nothing.
+  comparison at d0e4d77 was under 2048 tokens, where selection is dense and the indexer
+  decides nothing. The follow-up compared 3851 tokens and it agrees.
 
 ## Tokenizer and template
 
@@ -125,7 +127,7 @@ The template oracle is a small C++ harness over llama.cpp's `common/jinja`
 (`scripts/llama-jinja-render.cpp`), because llama-server cannot load a vocab-only file.
 `scripts/verify_chat_template_qwen4.ts` renders 34 conversations through it, three of
 which must raise, and xwen agrees on all 34 through `chat` and through the OpenAI
-normalizer.
+normalizer. The follow-up took the fixture to 42 conversations, five of which raise.
 
 Not implemented from the template: multimodal content parts, the template's tool-call
 argument normalization beyond what `ToolCall` carries, and tool-result reordering by
@@ -174,8 +176,9 @@ The hard step is step 38, position 649 in the table above, with an oracle margin
 Over those 64 positions the mismatches against oracle Metal are 11 for xwen decode, 6
 for xwen prefill and 12 for oracle CPU. So the continuation is dense with near ties for
 this model and the graph is not wrong, but the gate as Flash-Next has it does not pass,
-and xwen's decode disagreeing more than its prefill on the same positions is unexplained.
-Both are the follow-up's.
+and xwen's decode disagreeing more than its prefill on the same positions was unexplained
+at d0e4d77. The follow-up settled both: the gap was sampling noise and the gate has its
+own rule.
 
 End to end through the real tokenizer and template, greedy: both engines render
 `<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n…
@@ -193,11 +196,14 @@ and 3.8 shape. Run with `--max-think 40` the wrap-up and the transition were inj
 the block closed and the answer was correct, so it works and is off-shape. Fixing it
 means passing the dialect into `ThinkStatics`, which sees only the tokenizer, and
 re-pinning `PINNED_RESERVE`, which was counted on the 3.6 vocabulary. Whether a
-replayed reasoning turn carries that newline into the next prompt was not checked.
+replayed reasoning turn carries that newline into the next prompt was not checked. All
+three were done in the follow-up.
 
 ## The slow-path planes
 
-By reading the predicates, not by profiling:
+By reading the predicates, not by profiling. The follow-up found the first bullet is
+worse than it reads: the fused decode gate does not run on this checkpoint at all, for
+the Q8_0 pair either ("The fused gate never runs", below).
 
 - `hc_ffn_down` `[256, 8192]` and `hc_ffn_up` `[8192, 256]`, BF16, 4.0 MiB each, on all
   40 layers, plus `output_hc_down/up`. The fused decode gate and the prefill dense gemm
@@ -226,15 +232,151 @@ By reading the predicates, not by profiling:
   weights. `footprint <pid>` was not run on a live process.
 - A cold first load ran 23.6 s wall for a whole `logits-dump` run, a warm one 5.9 s.
 
+## The follow-up
+
+Commit 0cd7a8b, the same day. Five reviewers read d0e4d77 (two line-level, one semantic,
+Codex and Gemini), a second agent fixed what they found outside the loader's files, and
+the loader ran the correctness follow-ups. `pmset -g` read ` lowpowermode         2`
+throughout.
+
+### The indexer above 2048 tokens
+
+`logits-dump --all-positions` against `llama-logits-all` on `bench-prefill-4k`, 3851 ids
+from `tests/fixtures/qwen4-prompts.json`, the full vocabulary at every position. Near-tie
+is a mismatch under a 1.0 logit oracle margin, hard one above it.
+
+| pair | range | positions | argmax agree | near-tie | hard | mean KL | max KL |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| oracle vs xwen, chunk 2048 | 0..2048 | 2048 | 1980 | 68 | 0 | 0.00603 | 0.305 |
+| oracle vs xwen, chunk 2048 | 2048..3851 | 1803 | 1743 | 59 | 1 | 0.00702 | 0.488 |
+| oracle vs xwen, `XWEN_PREFILL_CHUNK=512` | 2048..3851 | 1803 | 1743 | 59 | 1 | 0.00702 | 0.488 |
+| oracle vs xwen, `XWEN_PREFILL_CHUNK=256` | 2048..3851 | 1803 | 1743 | 59 | 1 | 0.00703 | 0.488 |
+| oracle vs xwen, `XWEN_QSA_SPARSE_MIN_KV=2048` | 2048..3851 | 1803 | 1745 | 56 | 2 | 0.00687 | 0.437 |
+| oracle Metal vs oracle CPU | 0..2048 | 2048 | 1952 | 96 | 0 | 0.01552 | 0.951 |
+| oracle Metal vs oracle CPU | 2048..3851 | 1803 | 1713 | 87 | 3 | 0.01611 | 1.402 |
+
+In finer ranges the mean KL of oracle against xwen reads 0.0084 at 2048..2176, 0.0081 at
+2176..2560, 0.0076 at 2560..3072 and 0.0059 at 3072..3851, against 0.0085 at 1024..2048.
+Parity above the budget is what it is below it and half the oracle's own backend
+distance, so nothing in the indexer was changed for either checkpoint.
+
+The control arms, xwen against xwen. `XWEN_QSA_SPARSE_MIN_KV=2048`, which forces the
+sparse-tile route, is identical below 2048 and different above (1769 of 1803 argmax, mean
+KL 0.0034) and as close to the oracle as the default route, so it is different code that
+agrees. `XWEN_QSA_CLASSIC=1`, `XWEN_QSA_HOST_MASK=1` and `XWEN_PREFILL_CHUNK=512` are
+bit-identical to the default at every position, above 2048 included, and prove nothing as
+A/Bs. Chunk 256 differs slightly above 2048 (max KL 0.01) and not below. There is no
+wrong-selection bracket: no switch changes which blocks are kept.
+
+Two smaller checks. The n-gram table's `head_offsets` are asserted to be prefix sums on
+the real file. A 189-id prompt carrying the audio specials 248070-248076 reads 182 of 189
+argmax against the oracle with one hard position (58, margin 1.32) and mean KL 0.0185,
+where the oracle's CPU against Metal reads 176 with six hard, position 58 among them, and
+0.087.
+
+### Decode against prefill was sampling noise
+
+1500 steps, tokens 32..1532 of the same fixture decoded one at a time and compared with
+the oracle's row. Margin delta is the change in the oracle's top-1 minus top-2 margin.
+
+| against oracle Metal, 1500 positions | off argmax | hard | mean margin delta | max |
+| --- | --- | --- | --- | --- |
+| xwen decode, default | 52 | 0 | 0.169 | 1.92 |
+| xwen prefill, same positions | 51 | 0 | 0.158 | 1.92 |
+| oracle CPU | 66 | 0 | 0.269 | 4.72 |
+| xwen decode `XWEN_ATTN_F32=1` | 48 | 0 | 0.165 | 1.87 |
+| xwen decode `XWEN_ATTN_DEQUANT=1` | 49 | 0 | 0.158 | 1.85 |
+| xwen decode `XWEN_DELTA_CLASSIC=1` | 50 | 0 | 0.168 | 2.12 |
+| xwen decode `XWEN_MV_CLASSIC=1` | 51 | 1 | 0.170 | 1.92 |
+| xwen decode `XWEN_HC_CLASSIC=1` | 55 | 0 | 0.159 | 2.22 |
+
+Decode equals prefill, every arm is within 48 to 55, and all are inside the oracle's CPU
+distance. On the 64-step `long-mixed` replay the same arms range from 6 to 12
+mismatches, and two xwen arms differ from each other by up to 2.3 logits on a top-5
+token. The checkpoint amplifies rounding through near-tie top-8 router flips, as Flint
+does, and a 64-step count swings by about 3 on rounding alone. No kernel was changed.
+
+### The fused gate never runs
+
+`XWEN_HC_GATE_CLASSIC=1` is bit-identical to the default. `hc_gate_fused_supported`
+needs the carrier to be a whole number of 160-block passes (`HC_GATE_THREADS`), fitted
+to Flash-Next's 320 blocks, and this model's carrier is 4 x 2048 / 32 = 256 blocks. So
+all 81 hyper-connection reads per token take the seven-dispatch split path, the Q8_0
+attention-side pair included, and the dump's provenance still says `"hc_gate":"fused"`.
+It is perf and not correctness; the fix is a thread partition that tiles 256 blocks, and
+the BF16 FFN-side planes need a dtype arm on top. `XWEN_MV_EXT_CLASSIC=1` is
+bit-identical too, one-token decode never reaching it.
+
+### The replay gate
+
+llama.cpp's CPU backend run as the candidate, teacher-forced along the Metal trajectory
+and graded by the near-tie rule alone, beside xwen, as off / near-tie / hard:
+
+| fixture | steps | CPU | xwen |
+| --- | --- | --- | --- |
+| code-short | 64 | 0 / 0 / 0 | 1 / 1 / 0 |
+| text-mixed | 64 | 2 / 2 / 0 | 2 / 2 / 0 |
+| long-mixed | 64 | 8 / 8 / 0 | 11 / 10 / 1 |
+| code-short | 256 | 0 / 0 / 0 | 2 / 2 / 0 |
+| text-mixed | 256 | 6 / 6 / 0 | 5 / 5 / 0 |
+| long-mixed | 256 | 17 / 16 / 1 | 19 / 18 / 1 |
+| total at 256 | 768 | 23 / 22 / 1 | 26 / 25 / 1 |
+
+The CPU backend's hard step is 125 (margin 1.19). xwen's is 38 (margin 1.48), where the
+CPU backend holds the oracle's token by only 0.49. Taken literally, "xwen at most the CPU
+backend" holds on hard steps and fails on near ties by 3 of 768, and on the 1500-step
+sample above the order is the other way, 52 against 66. The rule that shipped and the
+argument for it are in decisions/qwen4.md "The Qwen4 replay gate grades xwen against
+llama.cpp's CPU backend"; the runbook is docs/parity.md "The Qwen4 track". The documented
+check passed: 254/256, 251/256 and 237/256 with 19 excused and none hard, 26 against 23,
+allowance 14. Flash-Next's own gate against its own pin was rerun with the reworked
+script and its control arm and reads the counts it had.
+
+The script also keys its caches on the model path, reads `--name=value` like
+`--name value` (it used to pass the flag check and silently grade Flash-Next), and no
+longer crashes on `--rebuild-oracle`.
+
+### What the review changed
+
+- A file's vocabulary family comes from `tokenizer.ggml.pre`, and `Generator::load`
+  identifies once. Before, an unnamed Qwen4 conversion ran as Flash-Next and a batch
+  selection got the Qwen4 dialect on the 3.6 tokenizer.
+- Usable context is capped at 262,144. Codex's claim about the sparse-tile bitmap was
+  confirmed by reading: `ceil(n_kv / 4) > 65536` exactly when `n_kv >= 262,145`, so a
+  multi-token chunk ending there fails with "blocks exceed the bitmap's 65536".
+- One effort resolver, with an explicit effort turning thinking on for Qwen4.
+- On the OpenAI route for Qwen4: tool results in the template's order across an
+  intervening user or system message, the `reasoning` key, text parts concatenated
+  (`pass` and `word` render `password`), a 400 on audio, video and unknown parts and
+  on a tool that is not an object, and floats printed in full. A bare tool schema now
+  types the reply on every dialect.
+- The forced think close is tight on Qwen4. With `--max-think 40` the real model reads
+  `…directly now.</think>` and answers correctly.
+- The merged-tensor split checks its row arithmetic, refuses an empty half and an
+  unaligned second half, and looks in the raw-dtype table for a file storing both forms.
+  A merged file whose first half is not a multiple of 32 bytes is refused where it used
+  to load; the real file's halves are all aligned.
+- The grammar-trie tests assert the Qwen4 factory by identity and not the 3.6 one, both
+  being 248320 wide.
+
+After it: `cargo test --release` lib 1640 passed, 0 failed, 42 ignored, and
+`bun scripts/verify_chat_template_qwen4.ts` 42 of 42.
+
 ## Risks
 
-- The indexer's selection above 2048 tokens is unverified against this oracle.
-- The replay gate fails on `long-mixed` at Flash-Next's thresholds.
+- The indexer's selection is graded on one fixture of 3851 tokens, and there is no
+  wrong-selection bracket. Nothing longer is compared.
+- The replay gate's allowance is two standard errors and not a derivation; the plain
+  counts are printed beside it.
+- The dump's provenance says `"hc_gate":"fused"` on a checkpoint where the fused gate
+  never runs.
 - Memory admission's prefill transient (`96 B x chunk x ctx`) is Flash-Next's
   calibration at 24 heads, so an estimate at 16 heads and probably conservative. The
   registry's KV and snapshot figures are exact by formula and tested.
-- An unidentified `qwen4exp` GGUF, a Qwen4 finetune under another name for one, runs as
-  Flash-Next with the 3.6 tokenizer and the 3.8 dialect, under the logged warning.
+- A `qwen4exp` GGUF that names nothing and carries no `tokenizer.ggml.pre` still runs as
+  Flash-Next, under the logged warning.
+- The merged split's raw-dtype collision check has no test; the test writer cannot emit
+  a raw-dtype tensor.
 
 ## Not taken now
 
@@ -251,13 +393,29 @@ By reading the predicates, not by profiling:
   when a client sends either.
 - **The `special: true` flag on the think and tool markers.** xwen matches by text and
   ignores the flag on every vocabulary. Reopen if a consumer starts reading it.
-- **An unnamed `qwen4exp` file is assumed to be Flash-Next.** Reopen if someone runs a
-  Qwen4 finetune by path; the `tokenizer.ggml.pre` key (`qwen4`) would tell them apart.
+- **A context above 262,144 tokens.** The model trains to 1,048,576 and is capped at a
+  quarter of it. Lifting the cap needs the sparse-tile bitmap to hold more than 65,536
+  blocks and one oracle comparison above 262,144, plus a memory fit at that length.
+  Reopen when a user needs a longer prompt on this checkpoint.
+- **`reasoning` as a list of parts on the OpenAI route.** The template accepts a list
+  there and only a string is read. Reopen when a client sends one.
+- **Flint's tool-call floats.** Flint's pin has the same Python-`repr` float printing, so
+  its tool rendering on the CLI probably truncates floats to six digits. Not verified
+  with a render and not changed. Reopen with Flint's tool-call parser, which is the
+  first tools work Flint gets.
+- **llama.cpp's ids for literal special-token text.** `<think>.` ends `[29, 13]` here
+  and in the merged token 13867 in llama.cpp. Same policy question as the first bullet
+  and the same reopen condition.
+- **A wrong-selection bracket for the indexer.** It needs a switch that changes which
+  blocks are kept. Reopen if an indexer change is made, which is when the bracket would
+  say something the oracle comparison does not.
+- **Serve refusing to start on a `--context-length` above the cap.** It clamps with a
+  warning. Reopen if the warning is missed in practice.
+- **Other scripts' `--name=value` handling.** Only the replay script was fixed. Reopen
+  when one of them is next touched.
 
 ## Next
 
-The follow-up already running settles four things: the indexer above 2048 tokens on the
-3851-token ids, which decode kernel carries the extra disagreement, the replay
-thresholds for this checkpoint, and the tight think close. Then the perf arc, Front of
-TODO.md: a pinned bench for the first figures, a profile, and the levers it ranks, the
-BF16 hyper-connection planes first by reading.
+The perf arc, Front of TODO.md: a pinned bench for the first figures, a profile, and the
+levers it ranks. The first by reading is the hyper-connection gate, which runs split on
+all 81 reads per token here.

@@ -1199,7 +1199,7 @@ bash scripts/build-llamacpp.sh reference/llama.cpp-qwen4
 id. llama.cpp refuses a split shard without its siblings, so the script copies the
 metadata shard with its `split.*` keys renamed. This tokenizer has no normalizer, so the
 fixtures are valid for any input. `bun scripts/verify_chat_template_qwen4.ts` checks
-`tests/fixtures/qwen4-chat.json` (34 conversations, three of which must raise) against
+`tests/fixtures/qwen4-chat.json` (42 conversations, five of which must raise) against
 the upstream Jinja template, rendered by `scripts/llama-jinja-render.cpp`, a small
 harness over llama.cpp's `common/jinja` that the script compiles on first use, because
 llama-server cannot load a vocab-only file. `XWEN_LLAMACPP_QWEN4` names the checkout and
@@ -1216,36 +1216,81 @@ reference/llama.cpp-qwen4/build/bin/llama-logits-all --model <shard 1> \
   --ids <ids file> --out <prefix>.oracle -ngl 999
 ```
 
-The bar met on 2026-12-07 is the Flint one: at least as close to llama.cpp Metal as
-llama.cpp's own CPU backend is on the same ids. On the 612-token `long-mixed` ids xwen
-agrees on argmax at 589 positions with no hard mismatch and mean KL 0.0106, where the
-oracle's CPU backend against its Metal backend reads 574, two hard and 0.0207. The other
-rows are in the record. The comparison script and the id files of that run are scratch
-under `tmp/qwen4-parity/` and not in the tree; committing them as a fixture and a test
-is part of settling the gate.
+The bar is the Flint one: at least as close to llama.cpp Metal as llama.cpp's own CPU
+backend is on the same ids. Measured 2026-12-07, hard meaning a mismatch past a 1.0 logit
+margin:
 
-**Forced replay.**
+| ids | range | positions | pair | argmax agree | hard | mean KL |
+| --- | --- | --- | --- | --- | --- | --- |
+| long-mixed | all | 612 | oracle vs xwen | 589 | 0 | 0.0106 |
+| long-mixed | all | 612 | oracle Metal vs CPU | 574 | 2 | 0.0207 |
+| bench-prefill-4k | 0..2048 | 2048 | oracle vs xwen | 1980 | 0 | 0.0060 |
+| bench-prefill-4k | 2048..3851 | 1803 | oracle vs xwen | 1743 | 1 | 0.0070 |
+| bench-prefill-4k | 0..2048 | 2048 | oracle Metal vs CPU | 1952 | 0 | 0.0155 |
+| bench-prefill-4k | 2048..3851 | 1803 | oracle Metal vs CPU | 1713 | 3 | 0.0161 |
+
+The second fixture is the one that crosses the indexer's 2048-token budget, where block
+selection starts deciding something, and xwen is as close above it as below. The same
+rows at `XWEN_PREFILL_CHUNK=512` and `256` and on the forced sparse-tile route
+(`XWEN_QSA_SPARSE_MIN_KV=2048`) are in the record, with a 189-id prompt carrying the
+audio specials 248070-248076. These comparisons are a hand run: the comparison script and
+the dumps are scratch under `tmp/qwen4-1b/` and not in the tree, so the committed gate
+is the replay below.
+
+**Which control arms are real.** On this checkpoint `XWEN_QSA_CLASSIC=1`,
+`XWEN_QSA_HOST_MASK=1` and `XWEN_HC_GATE_CLASSIC=1` are bit-identical to the default, and
+so is `XWEN_PREFILL_CHUNK=512` at 3851 tokens and `XWEN_MV_EXT_CLASSIC=1` at one-token
+decode. An A/B against any of them compares a path with itself. The arms that are
+different code are `XWEN_QSA_SPARSE_MIN_KV=2048` at prefill and `XWEN_ATTN_F32`,
+`XWEN_ATTN_DEQUANT`, `XWEN_DELTA_CLASSIC`, `XWEN_MV_CLASSIC` and `XWEN_HC_CLASSIC` at
+decode.
+
+**Forced replay, the gate.**
 
 ```
-bun scripts/flashnext-replay.ts --model qwen4-35b
+bun scripts/flashnext-replay.ts --model qwen4-35b --control XWEN_ATTN_F32=1
 ```
 
-The script takes the checkpoint's own oracle checkout and caches under
-`/tmp/xwen-qwen4-replay`; `--oracle` and `--dir` override both. At Flash-Next's
-thresholds (64 steps, band 1.0, at most 8 excuses) `code-short` passes at 63/64 and
-`text-mixed` at 62/64, and **`long-mixed` fails**: 53/64, 10 excused and one hard step,
-on which llama.cpp's CPU backend and xwen's own prefill both pick xwen's token. **The
-thresholds for this checkpoint are not settled.** The follow-up to the correctness arc
-decides between a hard step judged by whether the oracle's CPU backend flips it too, a
-fixture whose continuation is less dense with near ties, and fixture ids made by the
-Qwen4 tokenizer; until it lands, the per-position logits above are the bar and the
-replay is a report.
+It needs the oracle built and the GPU to itself. The script takes this checkpoint's own
+oracle checkout and caches under `/tmp/xwen-qwen4-replay`; `--oracle` and `--dir`
+override both, and the caches are keyed on the model path as well as the pin, the fixture
+ids and the step count. The rules are this checkpoint's own and Flash-Next's are
+unchanged (decisions.md "The Qwen4 replay gate grades xwen against llama.cpp's CPU
+backend"):
 
-**Not covered yet.** Nothing above 2048 tokens has been compared, so the indexer's block
-selection is ungraded against this oracle, which restructured its indexer between the
-pins. Decode and prefill have not been separated by a control arm; decode disagreed with
-the oracle on 11 of the 64 replay positions where prefill disagreed on 6. Serve and batch
-were not run on the checkpoint.
+- The fixtures are `parity-code-short`, `parity-text-mixed` and `parity-long-mixed` of
+  `tests/fixtures/qwen4-prompts.json`, ids from this model's tokenizer.
+- Each runs 256 steps. The oracle free-runs greedy on Metal and xwen is teacher-forced
+  along that trajectory.
+- llama.cpp's CPU backend (`-ngl 0`) is teacher-forced along the same trajectory as a
+  witness, cached as `<id>.oraclecpu.json`.
+- A mismatch is excused when the oracle's own margin over xwen's pick is under the 1.0
+  band, when the control arm held the oracle's token by less than the band, or when the
+  witness did. Anything else is hard and fails the fixture, as does a non-finite logit.
+- There is no cap on excused steps. The run fails when xwen is off the trajectory on
+  more steps than the witness by over `2 * sqrt(xwen + cpu)`, summed over the fixtures.
+  Both counts are printed.
+
+Measured on 0cd7a8b, 2026-12-07, PASS:
+
+| fixture | agree | excused | hard | witness off trajectory |
+| --- | --- | --- | --- | --- |
+| code-short | 254/256 | 2 | 0 | 0 |
+| text-mixed | 251/256 | 5 | 0 | 6 |
+| long-mixed | 237/256 | 19 | 0 | 17 |
+| total | 742/768 | 26 | 0 | 23 |
+
+The spread line reads xwen 26, CPU 23, allowance 14. A 64-step count on this checkpoint
+is noise: it swings by about 3 on rounding alone, which is what the first arc's
+11-against-6 decode-against-prefill gap was. Over 1500 teacher-forced steps xwen's decode
+is off the oracle's argmax on 52, its prefill on 51 and the CPU backend on 66, with no
+hard step on any of them, and five decode kill switches read 48 to 55.
+
+**Not covered.** There is no wrong-selection bracket for the indexer, no switch changing
+which blocks are kept, so the table shows xwen with selection matching the oracle with
+selection and not how far a wrong selection would move it. Nothing past 3851 tokens is
+compared, and the checkpoint is capped at 262,144 tokens of its trained 1,048,576 for
+that reason among others. Serve and batch were not run on the checkpoint.
 
 ## Limitations
 

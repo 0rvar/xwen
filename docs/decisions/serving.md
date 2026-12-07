@@ -541,7 +541,10 @@ apart is what made it visible, and being visible is what got it fixed rather tha
 recorded. `Model::trained_context()` is a registry constant read off the cached files,
 capped by the configured limit, and the refusal names the checkpoint it applies to. The
 engine still re-derives its own limit at load, which stays authoritative for what runs
-(2026-09-07).
+(2026-09-07). Amended 2026-12-07: admission now reads `Model::usable_context()`, which is
+the trained context on every checkpoint but Qwen4-35B-A3B, capped at 262,144 of its
+1,048,576 (qwen4.md "Usable context is capped at 262,144"); the refusal appends the cap's
+sentence when the cap is what bound.
 
 
 **Resident memory ownership spans engines and processes (2026-09-09).**

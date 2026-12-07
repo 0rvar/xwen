@@ -3273,6 +3273,22 @@ blocks use of the feature; item (a) is the one with a known trigger.
 
 [Opened 2026-12-07 by the arc that brought Qwen4-35B-A3B up at Q8_0 on the qwen4exp path and compared it with llama.cpp Metal at aace1f5 (log.md "Qwen4-35B-A3B runs at Q8_0 on the qwen4exp path"; records/qwen4-35b-correctness.md). Nothing has closed under it yet; its open items are the first figures and the BF16 hyper-connection planes in TODO.md "Decode performance", MTP drafting in "Drafting" and the correctness follow-up in "Parity, provenance and tooling".]
 
+[Shipped 2026-12-07 (0cd7a8b), the same day it was opened, moved verbatim: (a) the 3851-token fixture agrees with the oracle above the indexer's 2048 budget as below it (mean KL 0.0070 and 0.0060, llama.cpp CPU against Metal 0.0161 and 0.0155), at chunks 2048, 512 and 256 and on the forced sparse-tile route; (b) the decode-against-prefill gap was sampling noise, 52 against 51 over 1500 steps with llama.cpp CPU at 66, and no kernel changed; (c) the replay gate has its own rule, own-tokenizer fixtures, 256 steps and llama.cpp CPU as a witness, and passes at 26 against 23 with an allowance of 14 (decisions.md "The Qwen4 replay gate grades xwen against llama.cpp's CPU backend"), though the per-position logits comparison is still a hand run and not in the tree; (d) the forced close is tight. Nothing of it stays open in TODO.md; what it found for the perf arc, the fused hc gate never running on this checkpoint, is a dated line on the hyper-connection item in "Decode performance", and what it did not take is in records/qwen4-35b-correctness.md "Not taken now".]
+
+- [x] [small] **Qwen4-35B-A3B's correctness follow-up: the indexer past 2048 tokens and the replay gate.**
+  In flight since 2026-12-07, the same session as the arc. (a) Nothing above 2048 tokens
+  is compared, so the QSA indexer's block selection is ungraded against the aace1f5
+  oracle, which restructured it; run all positions on the 3851-token `bench-prefill-4k`
+  ids of `tests/fixtures/qwen4-prompts.json`, split at 2048, at the default chunk and a
+  small one. (b) Decode disagreed with the oracle on 11 of 64 replay positions where
+  prefill disagreed on 6; a control-arm replay says which kernel. (c) The replay fails
+  Flash-Next's thresholds on `long-mixed` (10 excused, 1 hard that llama.cpp CPU also
+  flips); settle this checkpoint's thresholds, on fixture ids made by its own tokenizer,
+  and commit the logits comparison that is scratch today. (d) The think budget's forced
+  close writes a newline before `</think>`, the 3.6 shape; Qwen4's blocks are tight.
+  [Record](records/qwen4-35b-correctness.md), "Parity".
+  From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
+
 ## Retired: Image generation
 
 [Retired 2026-09-08: its basis was the profiler's buffer-pool eviction and not the f32 store. The bf16 store was built on the branch `zimage-ffn` (5e7a6ea), is bit-exact, and measured parity within 5% with an unstable sign; the f32-store gemm runs 37-45 TFLOP/s isolated, w2's own class, and bandwidth caps the lever at ~0.2 s per image (decisions.md "The bf16 SwiGLU store is REFUTED"). A half intermediate for w2 is disqualified by a measured activation max of 284,507 against f16's 65,504. Reopen if a future MPP release adds a converting cooperative-tensor store or documents the tile lane layout so a vectorized epilogue can skip the index math, or with a per-row scaled activation folded into w2's gemm, which is a different arc.]

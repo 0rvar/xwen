@@ -195,8 +195,9 @@ experts `ffn_{gate,up,down}_exps` Q4_K, 512-wide; shared expert `ffn_*_shexp` Q8
 scalar per token), added to routed output.
 
 Tokenizer/chat: ChatML. Specials: `<|im_start|>` 248045, `<|im_end|>` 248046,
-`<|endoftext|>` 248044, `<think>` 248068 / `</think>` 248069 (single tokens but
-`special: false` — handle by id in the gen loop), `<tool_call>` 248058/248059,
+`<|endoftext|>` 248044, `<think>` 248068 / `</think>` 248069 (single tokens, flagged
+`special: false` in the 3.6 vocabulary and `special: true` in Qwen4's — handle by id in
+the gen loop on both), `<tool_call>` 248058/248059,
 `<tool_response>` 248066/248067. No BOS, ever. Stop on 248046 OR 248044. Sampling
 defaults are MODE-KEYED per the official cards: thinking 1.0 / 0.95 / 20, non-thinking
 0.7 / 0.80 / 20 on every checkpoint, plus `presence_penalty` 1.5 non-thinking on every
@@ -288,6 +289,16 @@ edited ref costs a full re-download.
   identifies itself (disagreement on arch, name or `rope_theta` is a startup error) and
   settles one that identifies as nothing. `serve::engine::identify_checkpoint` is
   now only the mapping onto `Target` plus the startup log.
+  **On `qwen4exp` the file's `tokenizer.ggml.pre` also speaks, as of 2026-12-07**: it is
+  `qwen35` on Flash-Next and `qwen4` on Qwen4-35B-A3B, the two checkpoints sharing the
+  arch and not the vocabulary. A file that names nothing is assumed by that key
+  (`XwenConfig::declared_vocab_family`, `Model::by_qwen4exp_vocab_family`), so an
+  unnamed Qwen4 conversion runs as Qwen4-35B-A3B and not as `Arch::model()`; a
+  `general.name` or a batch selection that disagrees with the key is a load error
+  naming both (`check_declared_vocab`, inside `identify`). `Generator::load` identifies
+  ONCE and takes the tokenizer, the dialect and the think-close shape from that one
+  answer. Before the fix a batch selection could pair the Qwen4 dialect with the 3.6
+  tokenizer.
   Qwen3.8's tokenizer.json is NOT
   byte-identical to 3.6's — it adds seven audio/TTS specials at 248070-248076 over an
   identical base vocab and merge table — but the embedded 3.6 tokenizer is what ships
@@ -394,8 +405,8 @@ Traps, each of which has already cost someone time:
   pipeline, are still not a precedent for anything else.
 - **A GGUF whose arch string is `qwen3` is refused**, pointing at the safetensors
   directory. Safetensors is the form this architecture ships in here.
-- **Serve carries TWO vocabularies and they follow the request's target**, not the
-  process (Arc 3). `src/serve/vocab.rs` holds one tokenizer plus grammar trie per
+- **Serve carries one vocabulary per family and they follow the request's target**, not
+  the process (Arc 3; two families when this was written, four since Flint and Qwen4). `src/serve/vocab.rs` holds one tokenizer plus grammar trie per
   `VocabFamily`, built together so they cannot disagree, and `constrain::shared()` is off
   every serve request path. Build a trie from the file its tokenizer was parsed from
   (`constrain::for_tokenizer` asks the tokenizer, which remembers its source); a trie and
@@ -405,11 +416,15 @@ Traps, each of which has already cost someone time:
   then an ERROR naming the fetch. Never add a fallback to the embedded tokenizer: it would
   answer fluently in the wrong vocabulary. Mask width is `VocabFamily::logit_width()`,
   248320 against 151936, a registry constant because it is asked before any file is open.
+  Qwen 3.6 and Qwen4 are both 248320 wide and are still two families with two tries: a
+  width check cannot tell them apart, so the tests assert the factories by identity.
 - **Prompt admission uses the REQUEST TARGET's trained context, not the served
   checkpoint's** (fixed 2026-09-07, d48a3f4). `Model::trained_context()` is the registry
   constant, read off the cached files: 262144 everywhere except `Qwen/Qwen3-4B` and the
-  Z-Image encoder at 40960. The handler caps it by `--context-length` and names the
-  checkpoint in the refusal. Before the fix the check used `AppState.max_ctx`, the served
+  Z-Image encoder at 40960, and Qwen4-35B-A3B at 1,048,576. Admission reads
+  `Model::usable_context()`, which equals the trained context on every checkpoint but
+  Qwen4-35B-A3B, capped at 262,144 (its section below). The handler caps it by
+  `--context-length` and names the checkpoint in the refusal. Before the fix the check used `AppState.max_ctx`, the served
   checkpoint's, which on a base-default server clamped Instruct-2507's 262144 to 40960;
   do not reintroduce that by reaching for the served window in a handler. The engine
   re-derives its own limit at load and that stays authoritative for what actually runs.
@@ -771,7 +786,7 @@ The seams, so a change lands in one place:
   and on Flint serve's `push_turn` neither merges same-role turns nor demotes a late
   system message (`renders_turns_in_place`). Tools render on the CLI and are a 400 on serve
   until a parser for `<arg_key>`/`<arg_value>` exists.
-- **The oracle is `reference/llama.cpp-flint` at a37cc461**, a second submodule so the
+- **The oracle is `reference/llama.cpp-flint` at a37cc461**, its own submodule so the
   main pin's floors never move; `bash scripts/build-llamacpp.sh reference/llama.cpp-flint`
   builds it, and this revision needs `LLAMA_UI_GZIP=OFF`, which the script passes. Every
   Flint script defaults to its bin dir. The gate is `tests/flint_parity.rs`, the chunk
@@ -826,7 +841,8 @@ DeltaNet is 16 K-heads and 32 V-heads of 128 with the sigmoid z-gate. Every laye
 256 experts of 512, softmax, top-8, renormalized, plus a gated shared expert of 512. The
 residual is the hyper-connection carrier, 4 streams of 2048 at rank 256. The n-gram table
 sits on layer 1, `[160003584, 128]`, 16 hash heads of about 1e7 rows each. Vocab 248320,
-untied head, trained context 1,048,576. Stops are 248046 and 248044, as on 3.6.
+untied head, trained context 1,048,576 of which 262,144 is usable here. Stops are 248046
+and 248044, as on 3.6.
 
 The plane dtypes are not Flash-Next's. Routed and shared experts, attention, `ssm_out`,
 `token_embd`, `output`, `ple_key`, `ple_value`, `hc_attn_up` and `hc_attn_down_inject`
@@ -848,16 +864,20 @@ The seams, so a change lands in one place:
   file with both forms, or a merged plane whose rows disagree with the metadata, is
   refused by name. `GgufFile::merged_tensors()` lists them and `xwen inspect` prints
   them. A new merged pair goes in that one function.
-- **Two checkpoints share the arch, so the FILE says which it is.** `identify` tells
-  them apart by `general.name`, "Qwen4-35B-A3B" against Flash-Next's. `Arch::model()`
-  for `qwen4exp` is still Flash-Next, so an unnamed `qwen4exp` GGUF, a Qwen4 finetune
-  under another name included, runs with the 3.6 tokenizer and the 3.8 dialect and the
-  logged warning.
+- **Two checkpoints share the arch, so the FILE says which it is, twice.** `identify`
+  tells them apart by `general.name`, "Qwen4-35B-A3B" against Flash-Next's, and by
+  `tokenizer.ggml.pre`, `qwen4` against `qwen35`. An unnamed `qwen4exp` GGUF with
+  `pre = qwen4`, a Qwen4 finetune under another name included, is assumed to be
+  Qwen4-35B-A3B with the logged warning; with `qwen35` or no key it is Flash-Next, which
+  is still `Arch::model()`. A name or a selection that disagrees with the key is a load
+  error mentioning `tokenizer.ggml.pre` (the GGUF-facts identity paragraph above).
 - **The tokenizer is picked by vocab family, not by arch.**
   `LagunaTokenizer::embedded_for(VocabFamily)` is the one place a family maps to its
   compiled-in tokenizer, and `load_tokenizer` in `src/generate.rs` and `logits-dump`
-  both ask it with the family of the identified checkpoint. A new call site that picks
-  by arch gets the 3.6 tokenizer on this model.
+  both ask it with the family of the identified checkpoint. `Generator::load` identifies
+  once and passes that checkpoint down, so the tokenizer, the dialect and the tight
+  think close cannot come from three different answers. A new call site that picks by
+  arch gets the 3.6 tokenizer on this model.
 - **`VocabFamily::Qwen4`**, logit width 248320, is its own family with its own
   `tokenizer.json`, vendored verbatim from upstream's `tokenizer-compat/` under
   `reference/qwen4/` and embedded (`LagunaTokenizer::embedded_qwen4()`). The structural
@@ -865,7 +885,7 @@ The seams, so a change lands in one place:
   file equal to the GGUF's vocabulary and its ids equal to `llama-tokenize` on 25
   prompts (`scripts/qwen4-fixtures.ts`, `tests/fixtures/qwen4-prompts.json`).
 - **`ChatDialect::Qwen4`** is its own builder, `build_qwen4_parts` in `src/chat.rs`,
-  held byte-exact to the upstream Jinja template on 34 conversations
+  held byte-exact to the upstream Jinja template on 42 conversations
   (`scripts/verify_chat_template_qwen4.ts`, `tests/fixtures/qwen4-chat.json`). Every
   prompt opens with a system block `Reasoning effort is set to {effort}.`, and a client
   system message is a second system turn after it. The levels are low, high (the
@@ -873,15 +893,41 @@ The seams, so a change lands in one place:
   prompt-seeded and TIGHT: the generation prompt ends `<|im_start|>assistant\n<think>`
   with no newline, and `<think></think>` with thinking off. Tool results are a `tool`
   role turn. `preserve_thinking` defaults true. The tool-call XML is the one serve's
-  parser already reads. The per-dialect effort rules are `reasoning_efforts()`,
-  `default_reasoning_effort()`, `nearest_reasoning_effort()` and
-  `check_effort_with_thinking()` on `ChatDialect`.
+  parser already reads. Tool JSON prints floats in full (`tojson_text_repr`), because
+  the Jinja engine at this pin prints Python `repr` where the older pins print six
+  significant digits. `closes_thinking_tight()` is true for this dialect alone and is
+  what makes the think budget's forced close write no newline before `</think>`.
+- **`ChatDialect::resolve_effort` is the ONE effort resolver**, for the CLI, batch, the
+  native route and the OpenAI route, each keeping its own refusal wording. It takes the
+  request's thinking, its effort (`EffortRequest::Level` or `::Off`) and the defaults.
+  The level sets are `reasoning_efforts()` and `default_reasoning_effort()`, and
+  `supports_reasoning_effort()` is just "the set is not empty", true on 3.8 and Qwen4.
+  A table test holds the five older dialects to their old outcomes on all 900 inputs; a
+  new surface calls the resolver and does not re-derive the rules.
+- **The OpenAI normalizer has Qwen4-only rules, in `src/serve/openai.rs`**, each held to
+  the template by a fixture case. Tool results are put in the template's order
+  (`template_result_order`: call ids are kept until the next assistant turn, so results
+  after an intervening user or system message are still sorted, stably). `reasoning` is
+  read when `reasoning_content` is absent. Text parts of a content array are
+  concatenated, where the older dialects join with a newline. Audio, video and unknown
+  content parts are a 400, and so is a tool that is not an object (the renderer returns
+  `ChatError::MalformedToolSpec`, so the CLI and batch refuse too). One fix is shared
+  by every dialect: a bare tool schema with no `function` wrapper now types the reply's
+  arguments, where it used to declare no types.
+- **Usable context is 262,144, `Model::usable_context()`, and trained context is
+  1,048,576.** `Arch::verified_context()` holds the cap and
+  `config::context_cap_sentence` the one sentence every surface prints. A `--max-ctx`
+  above it is an error on the CLI; serve clamps `--context-length` with a warning and
+  starts. Two reasons, either sufficient: nothing above 262,144 is compared with the
+  oracle, and the sparse-tile bitmap holds 65,536 blocks of 4 (`QSA_TILES_MAX_BLOCKS`),
+  so a multi-token prefill chunk whose cache ends at 262,145 or later fails loudly with
+  "blocks exceed the bitmap's 65536". Lifting the cap needs both (decisions/qwen4.md).
 - **The oracle is `reference/llama.cpp-qwen4` at aace1f5**, a third submodule so the
   other pins' floors never move; `bash scripts/build-llamacpp.sh
   reference/llama.cpp-qwen4` builds it. The check is `bun scripts/flashnext-replay.ts
-  --model qwen4-35b`, which defaults to that checkout and to `/tmp/xwen-qwen4-replay`,
-  beside per-position logits from `logits-dump --all-positions` against
-  `llama-logits-all` (docs/parity.md "The Qwen4 track").
+  --model qwen4-35b --control XWEN_ATTN_F32=1`, which defaults to that checkout and to
+  `/tmp/xwen-qwen4-replay`, beside per-position logits from `logits-dump
+  --all-positions` against `llama-logits-all` (docs/parity.md "The Qwen4 track").
 
 Traps that are silent:
 
@@ -895,30 +941,61 @@ Traps that are silent:
   either way, so nothing changed, but a consumer that reads the flag will see a
   different answer per vocabulary.
 - **Thinking is tight.** The model closes `….</think>Answer` with no newline on either
-  side. Any consumer that assumes `<think>\n` or `</think>\n\n` is wrong here. As of
-  d0e4d77 the think budget's forced close still writes a newline before `</think>`, the
-  3.6 shape; it closes and answers correctly, and the follow-up is fixing the shape.
+  side. Any consumer that assumes `<think>\n` or `</think>\n\n` is wrong here. The
+  think budget's forced close is tight too since 0cd7a8b, set per `Generator` from the
+  dialect at load; a `Generator` built with `Generator::new` in a test defaults to the
+  loose shape. `PINNED_RESERVE` is 109, the MAXIMUM over the embedded vocabularies in
+  each one's own shape (Qwen 3.6 109, Qwen4 108, Flint 106), and a test asserts it is
+  their maximum; a new vocabulary adds a row there.
 - **Effort levels differ per dialect.** 3.8 has low, medium and xhigh; Qwen4 has low,
   high and xhigh. The OpenAI scale is nearest-mapped onto the target's set, `medium`
   to `high` here. The raw template parameter (CLI flag, native and batch fields, the
-  `chat_template_kwargs` effort) is strict: a level the template lacks, or on Qwen4 any
-  level beside thinking off, is an error or a 400, because the template raises on both.
-- **Literal special-token text in client content is not upstream's ids.** xwen keeps its
-  own policy, demoting the marker and encoding the fragments, which is the stream
-  upstream's README shows for a conventional tokenizer. Qwen's tiktoken encoder encodes
-  each data segment whole (decisions/qwen4.md).
+  `chat_template_kwargs` effort) is strict: a level the template lacks, or on Qwen4 a
+  level beside an EXPLICIT thinking off, is an error or a 400, because the template
+  raises on both.
+- **On Qwen4 an explicit request effort turns thinking ON**, as the template does,
+  whatever the server default; before 0cd7a8b it was silently dropped under a default
+  of thinking off. A DEFAULT level beside thinking off resolves to off. `off` is a
+  request value here (`reasoning_effort: "off"` on the native route and in the kwargs)
+  and is still refused on 3.8. In a batch the layer that names the level is the
+  request, so an item with only `reasoning_effort: low` thinks at low.
+- **Literal special-token text in client content is not upstream's ids, and not
+  llama.cpp's either.** xwen keeps its own policy, demoting the marker and encoding the
+  fragments, which is the stream upstream's README shows for a conventional tokenizer.
+  Qwen's tiktoken encoder encodes each data segment whole, and llama.cpp merges across
+  the marker's edge: `<think>.` ends `[29, 13]` here and in the merged token 13867 there
+  (decisions/qwen4.md).
 - **The oracle's L2 norm is the rsqrt form at this pin** and xwen's is the clamp form.
   They differ only for near-zero vectors and no comparison so far sees it.
-- **The indexer's selection is unverified against this oracle.** Every comparison as of
-  d0e4d77 is under 2048 tokens, where selection is dense and the indexer decides
-  nothing, and llama.cpp restructured its indexer between the two pins.
-- **The replay gate does not pass at Flash-Next's thresholds** on `long-mixed` (10
-  excused against a cap of 8, one hard step that llama.cpp's own CPU backend also
-  flips). The two short fixtures pass. The thresholds for this checkpoint are being
-  settled in the follow-up, and until then the per-position logits table is the bar.
-- **The FFN-side hyper-connection planes are BF16** and, by reading the predicates, miss
-  the fused decode gate and the dense gemm that take Q8_0 and the K quants, 41 of 81 hc
-  reads per token. Not profiled, and the first perf candidate.
+- **Several kill switches are bit-identical to the default on this checkpoint, so an
+  A/B with them proves nothing.** At 3851 tokens `XWEN_QSA_CLASSIC=1` and
+  `XWEN_QSA_HOST_MASK=1` match the default to the bit at every position, above the
+  indexer's 2048 budget included, and so does `XWEN_PREFILL_CHUNK=512` (still a valid
+  grade against the ORACLE, just not against the default). `XWEN_HC_GATE_CLASSIC=1` is
+  bit-identical because the fused gate never runs here (next trap), and
+  `XWEN_MV_EXT_CLASSIC=1` because one-token decode never reaches it. The arms that ARE
+  different code: `XWEN_QSA_SPARSE_MIN_KV=2048`, which forces the sparse-tile route and
+  differs above 2048, and at decode `XWEN_ATTN_F32`, `XWEN_ATTN_DEQUANT`,
+  `XWEN_DELTA_CLASSIC`, `XWEN_MV_CLASSIC` and `XWEN_HC_CLASSIC`. No switch changes
+  WHICH blocks the indexer keeps, so there is no wrong-selection bracket.
+- **The fused hyper-connection decode gate never runs on this checkpoint, and the dump
+  says it does.** `hc_gate_fused_supported` needs the carrier to be a whole number of
+  160-block passes (`HC_GATE_THREADS`), fitted to Flash-Next's 320 blocks; this model's
+  carrier is 4 x 2048 / 32 = 256. All 81 hc reads per token take the seven-dispatch
+  split path, the Q8_0 attention-side pair included, while `logits-dump`'s provenance
+  reads `"hc_gate":"fused"`. The FFN-side planes are also BF16, which the fused gate
+  and the dense gemm do not take. Both are perf, not correctness, and the first lever.
+- **This checkpoint amplifies rounding, so a short replay count is noise.** Two xwen arms
+  differ from each other by up to 2.3 logits on a top-5 token (a near-tie top-8 router
+  flip, as on Flint), and a 64-step mismatch count swings by about 3 on rounding alone.
+  The 11-against-6 decode-against-prefill gap of the first arc was that: over 1500
+  steps decode is off the oracle's argmax on 52, prefill on 51 and llama.cpp CPU on 66.
+  That is why the gate runs 256 steps a fixture and compares with a witness instead of
+  a fixed cap (Verification workflow, below).
+- **The indexer above its 2048-token budget is graded on ONE fixture.** On the
+  3851-token ids xwen is as close to the oracle above 2048 as below (mean KL 0.0070 and
+  0.0060, where llama.cpp CPU against Metal reads 0.0161 and 0.0155), at chunks 2048,
+  512 and 256 and on the forced sparse-tile route. Nothing longer is compared.
 - **MTP sidecars exist and none is wired.** ggml-org ships `mtp-Qwen4-35B-A3B-*.gguf`,
   each a full QSA and MoE layer with its own embedding and head. Qwen updated the MTP
   weights on 2026-12-07 and every published sidecar predates that.
@@ -938,13 +1015,21 @@ them. The harness is live as of 2026-07-28 (P7): `bun scripts/parity-gate.ts`
 nonzero on any failure. It needs the oracle built once —
 `bash scripts/build-llamacpp.sh` against the pinned clone in `reference/llama.cpp`.
 `cargo test --release` (ops tests need a Metal device) still covers the
-kernel-vs-reference invariants and is the fast pre-check. **Flash-Next cannot run that
-harness**; its check is `bun scripts/flashnext-replay.ts --control <kill switch>=1`
-(forced replay against llama-server over the committed fixtures, oracle cached under
-/tmp; a mismatch is excused when the oracle OR the control arm held the decision by
-less than the band, ≤8 excuses, everything else hard; docs/parity.md "Limitations").
-The same script grades the other `qwen4exp` checkpoint with `--model qwen4-35b`, against
-its own oracle checkout and its own cache directory (docs/parity.md "The Qwen4 track").
+kernel-vs-reference invariants and is the fast pre-check. **The two `qwen4exp`
+checkpoints cannot run that harness.** Flash-Next's check is `bun
+scripts/flashnext-replay.ts --control <kill switch>=1` (forced replay against
+llama-server over the committed fixtures, oracle cached under /tmp; a mismatch is excused
+when the oracle OR the control arm held the decision by less than the band, ≤8 excuses,
+everything else hard; docs/parity.md "Limitations"). Without `--control` it fails on a
+recorded engine near-tie, so the controlled form is the check. **Qwen4-35B-A3B's check is
+`bun scripts/flashnext-replay.ts --model qwen4-35b --control XWEN_ATTN_F32=1`**, against
+its own oracle checkout and cache directory, and its rules differ: fixtures from its own
+tokenizer, 256 steps each, and llama.cpp's CPU backend teacher-forced along the Metal
+trajectory as a witness. A mismatch is also excused when the witness held the decision by
+less than the band, there is no fixed cap, and the run fails when xwen is off the
+trajectory on more steps than the witness by over `2 * sqrt(xwen + cpu)`, summed over the
+fixtures (26 against 23 with an allowance of 14 on 2026-12-07; docs/parity.md "The Qwen4
+track", decisions.md "The Qwen4 replay gate grades xwen against llama.cpp's CPU backend").
 
 **A green `cargo test` does not mean the cache-backed tests ran.** A great many read the
 real checkpoints and self-skip when the HF cache lacks them. Every one of those skips goes
@@ -1114,7 +1199,12 @@ llama.cpp, which passes them raw and lets the template raise; `chat_template_kwa
 {enable_thinking, preserve_thinking, reasoning_effort} is STRICTLY validated with
 400s, the one exception to accept-and-drop, and a request-level template effort — the
 kwarg or the native field — on a 3.6 target is itself a 400; `[thinking] effort` /
-`serve --reasoning-effort` set a server-wide default, inert-but-legal on 3.6), and
+`serve --reasoning-effort` set a server-wide default, inert-but-legal on 3.6, and
+nearest-mapped onto the served checkpoint's levels with one startup log line when it is
+not one of them, `serve::remapped_effort_line`; every surface resolves through
+`ChatDialect::resolve_effort` since 2026-12-07, and on a Qwen4 target an explicit request
+effort turns thinking on, `"off"` is accepted on the native route and in the kwargs, and
+a batch naming a level the dialect lacks is refused before the load), and
 mode-keyed sampling resolved per request after thinking is known (the fixed
 DEFAULT_TEMPERATURE/TOP_K/TOP_P constants are gone; ServeSettings sampling keys are
 Options, and a pinned value pins both modes). Still open on thinking: the Anthropic
@@ -1149,7 +1239,8 @@ request's target"). They are listed and selectable only while cached, `auto_fetc
 false the way it is for Flash-Next. The Z-Image encoder is never listed and is refused on
 every surface. Their 400s: `enable_thinking` on Instruct-2507 (its template has no
 reasoning mode), a request-level `reasoning_effort` on either (the 3.6 rule, unchanged,
-`supports_reasoning_effort()` being Qwen38-only), and tools on either dialect (the call
+`supports_reasoning_effort()` being true only for a dialect with effort levels, 3.8 and
+Qwen4), and tools on either dialect (the call
 format is JSON and the serve parser reads `<function=`). A server-wide thinking default
 stays INERT rather than refusing every request, which is the same rule
 `reasoning_effort` already followed: the dialect drops the resolved value in chat.rs, so
