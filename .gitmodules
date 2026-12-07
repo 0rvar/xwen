@@ -6,3 +6,7 @@
 	path = reference/llama.cpp-flint
 	url = https://github.com/ggml-org/llama.cpp.git
 	shallow = true
+[submodule "reference/llama.cpp-qwen4"]
+	path = reference/llama.cpp-qwen4
+	url = https://github.com/ggml-org/llama.cpp.git
+	shallow = true

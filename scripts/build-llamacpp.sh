@@ -20,7 +20,7 @@ SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 # An optional first argument names a different checkout: reference/llama.cpp-flint
 # is the Flint oracle, pinned apart from the main one so moving it never moves the
 # calibrated floors of the other checkpoints.
-REPO="${1:-$SCRIPTS/../reference/llama.cpp}"
+REPO="$(cd "${1:-$SCRIPTS/../reference/llama.cpp}" && pwd)"
 cd "$REPO"
 
 SDK="$(xcrun --show-sdk-path)"
