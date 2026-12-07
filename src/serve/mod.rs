@@ -2034,7 +2034,8 @@ mod tests {
                 "Z-Image-Turbo",
                 "Qwen-Image-2.1-text-encoder",
                 "Qwen-Image-2.1",
-                "Flint"
+                "Flint",
+                "Qwen4-35B-A3B"
             ],
             "the served checkpoint leads and appears once"
         );

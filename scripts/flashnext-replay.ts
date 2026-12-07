@@ -28,8 +28,17 @@
 //
 // Usage:
 //   bun scripts/flashnext-replay.ts [--control XWEN_PLE_TAIL_CLASSIC=1[,K=V...]]
-//                                   [--model <gguf>] [--dir /tmp/xwen-flashnext-replay]
+//                                   [--model flash-next|qwen4-35b|<gguf>]
+//                                   [--oracle reference/llama.cpp-qwen4]
+//                                   [--dir /tmp/xwen-flashnext-replay]
 //                                   [--rebuild-oracle] [--port 18099] [--steps 64]
+//
+// Both qwen4exp checkpoints are graded here, each against its own oracle
+// checkout and into its own cache directory: Flash-Next against the main pin
+// (reference/llama.cpp), Qwen4-35B-A3B against reference/llama.cpp-qwen4, the
+// first revision that reads its merged tensors. --oracle and --dir override
+// either; a model given as a path takes the main pin unless --oracle says
+// otherwise.
 //
 // The oracle dumps are cached under --dir and reused while the llama.cpp pin,
 // the fixture tokens and the step count match; --rebuild-oracle forces a fresh
@@ -41,7 +50,7 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { modelPath, rejectUnknownFlags, resolveModelRef } from "./hf";
 
 const root = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
@@ -56,8 +65,7 @@ const fail = (msg: string): never => {
   process.exit(2);
 };
 
-rejectUnknownFlags("flashnext-replay", args, ["dir", "steps", "port", "control", "model", "rebuild-oracle"]);
-const dir = opt("dir", "/tmp/xwen-flashnext-replay");
+rejectUnknownFlags("flashnext-replay", args, ["dir", "steps", "port", "control", "model", "oracle", "rebuild-oracle"]);
 const steps = Number(opt("steps", "64"));
 const port = Number(opt("port", "18099"));
 const controlSpec = opt("control", "");
@@ -68,26 +76,32 @@ for (const kv of controlSpec ? controlSpec.split(",") : []) {
   control[kv.slice(0, eq)] = kv.slice(eq + 1);
 }
 const bin = join(root, "target/release/logits-dump");
-const oracleBin = join(root, "reference/llama.cpp/build/bin/llama-server");
 if (!existsSync(bin)) fail(`${bin} missing; cargo build --release --bin logits-dump`);
-if (!existsSync(oracleBin)) fail(`${oracleBin} missing; bash scripts/build-llamacpp.sh`);
 
 // `--model`, else $XWEN_MODEL, else the cached Flash-Next. Both consumers below
 // (logits-dump and llama-server's `-m`) get a PATH: llama-server knows no
-// aliases. The fixtures and the oracle cache are Flash-Next's, so another
-// registry checkpoint is refused by name; a path is the operator's word that the
-// file is a Flash-Next build.
-const model = (() => {
+// aliases. The fixtures are token ids of the vocabulary the qwen4exp
+// checkpoints share, so any other registry checkpoint is refused by name; a
+// path is the operator's word that the file is a qwen4exp build.
+const QWEN4EXP: Record<string, { oracle: string; dir: string }> = {
+  "flash-next": { oracle: "reference/llama.cpp", dir: "/tmp/xwen-flashnext-replay" },
+  "qwen4-35b": { oracle: "reference/llama.cpp-qwen4", dir: "/tmp/xwen-qwen4-replay" },
+};
+const { model, checkpoint } = (() => {
   try {
     const ref = resolveModelRef(opt("model", ""), "flash-next");
-    if (ref.kind === "registry" && ref.size !== "flash-next") {
-      return fail(`this replay grades Qwen3.8-Flash-Next only, not ${ref.size}; pass --model flash-next or a path to a Flash-Next GGUF`);
+    if (ref.kind === "registry" && !(ref.size in QWEN4EXP)) {
+      return fail(`this replay grades the qwen4exp checkpoints (${Object.keys(QWEN4EXP).join(", ")}), not ${ref.size}; name one of them or pass a path to a qwen4exp GGUF`);
     }
-    return modelPath(ref);
+    return { model: modelPath(ref), checkpoint: QWEN4EXP[ref.kind === "registry" ? ref.size : "flash-next"] };
   } catch (e) {
     return fail((e as Error).message);
   }
 })();
+const dir = opt("dir", checkpoint.dir);
+const oracleDir = resolve(root, opt("oracle", checkpoint.oracle));
+const oracleBin = join(oracleDir, "build/bin/llama-server");
+if (!existsSync(oracleBin)) fail(`${oracleBin} missing; bash scripts/build-llamacpp.sh ${oracleDir}`);
 
 // Every arm runs on a clean environment: no inherited kernel switch, no profiler.
 const baseEnv: Record<string, string> = {};
@@ -108,7 +122,7 @@ async function run(cmd: string[], env = baseEnv): Promise<string> {
 const sha256 = async (path: string) =>
   createHash("sha256").update(new Uint8Array(await Bun.file(path).arrayBuffer())).digest("hex");
 
-const pin = await run(["git", "-C", join(root, "reference/llama.cpp"), "rev-parse", "HEAD"]);
+const pin = await run(["git", "-C", oracleDir, "rev-parse", "HEAD"]);
 const oracleVersion = await run([oracleBin, "--version"]);
 if (!oracleVersion.includes(pin.slice(0, 7))) fail(`llama-server version "${oracleVersion}" is not the pinned ${pin.slice(0, 7)}; rebuild the oracle`);
 const fixturesPath = join(root, "tests/fixtures/parity-prompts.json");

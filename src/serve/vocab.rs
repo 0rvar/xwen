@@ -180,7 +180,12 @@ impl Vocabularies {
         self.for_family(family).with_context(|| {
             format!("loading the vocabulary {} speaks", served.model.full_name())
         })?;
-        for other in [VocabFamily::Qwen36, VocabFamily::Qwen3, VocabFamily::Flint] {
+        for other in [
+            VocabFamily::Qwen36,
+            VocabFamily::Qwen3,
+            VocabFamily::Flint,
+            VocabFamily::Qwen4,
+        ] {
             let reachable = hub::MODELS
                 .into_iter()
                 .any(|model| model.vocab_family() == other && super::checkpoint_selectable(model));
@@ -214,9 +219,10 @@ impl Vocabularies {
     }
 
     fn build(&self, family: VocabFamily) -> Result<Vocabulary> {
-        // The two embedded copies ARE their families' vocabularies — Qwen
-        // 3.6's the same bytes its GGUFs carry, Flint's the file its GGUF was
-        // converted from — so those families need no file and no search.
+        // The embedded copies ARE their families' vocabularies — Qwen 3.6's
+        // the same bytes its GGUFs carry, Flint's and Qwen4's the files their
+        // GGUFs were converted from — so those families need no file and no
+        // search.
         // Every other family is read from disk, and a family with nothing to
         // read from is an error rather than a silent fall back to an embedded
         // one, which is the single worst outcome available here: it would run
@@ -224,6 +230,7 @@ impl Vocabularies {
         let embedded = match family {
             VocabFamily::Qwen36 => Some(LagunaTokenizer::embedded()?),
             VocabFamily::Flint => Some(LagunaTokenizer::embedded_flint()?),
+            VocabFamily::Qwen4 => Some(LagunaTokenizer::embedded_qwen4()?),
             VocabFamily::Qwen3 => None,
         };
         if let Some(tokenizer) = embedded {
@@ -254,8 +261,8 @@ impl Vocabularies {
 
     /// Where this family's `tokenizer.json` is, or `None` when this machine
     /// holds no copy of it. Only asked for a family that has a file at all —
-    /// [`Vocabularies::build`] answers Qwen 3.6 and Flint from the embedded
-    /// bytes before it gets here.
+    /// [`Vocabularies::build`] answers Qwen 3.6, Flint and Qwen4 from the
+    /// embedded bytes before it gets here.
     ///
     /// Two places, in order. The SERVED file's own, when the server was
     /// started on a checkpoint of this family — that file is the one running,
@@ -284,10 +291,15 @@ impl std::fmt::Debug for Vocabularies {
             .field("served", &self.served)
             .field(
                 "built",
-                &[VocabFamily::Qwen36, VocabFamily::Qwen3, VocabFamily::Flint]
-                    .into_iter()
-                    .filter(|family| self.is_built(*family))
-                    .collect::<Vec<VocabFamily>>(),
+                &[
+                    VocabFamily::Qwen36,
+                    VocabFamily::Qwen3,
+                    VocabFamily::Flint,
+                    VocabFamily::Qwen4,
+                ]
+                .into_iter()
+                .filter(|family| self.is_built(*family))
+                .collect::<Vec<VocabFamily>>(),
             )
             .finish()
     }
@@ -629,6 +641,37 @@ mod tests {
         assert!(Arc::ptr_eq(
             &flint,
             &vocabs.for_family(VocabFamily::Flint).unwrap()
+        ));
+    }
+
+    /// Qwen4's vocabulary is embedded too. It shares the 3.6 family's marker
+    /// ids, stops and mask width, and is still a different object: the same
+    /// text encodes to different ids under it, so a request must never be
+    /// handed the other family's tokenizer.
+    #[test]
+    fn the_qwen4_family_is_its_own_vocabulary_beside_the_36_one() {
+        let vocabs = Vocabularies::hub_only();
+        let qwen4 = vocabs.for_family(VocabFamily::Qwen4).unwrap();
+        let qwen36 = vocabs.for_family(VocabFamily::Qwen36).unwrap();
+        assert!(qwen4.source().is_none(), "the embedded one");
+        assert_eq!(qwen4.family(), VocabFamily::Qwen4);
+        assert!(!Arc::ptr_eq(qwen4.tokenizer(), qwen36.tokenizer()));
+
+        assert_eq!(qwen4.tokenizer().specials(), qwen36.tokenizer().specials());
+        assert_eq!(mask_width(&qwen4), mask_width(&qwen36));
+
+        // A decomposed spelling: 3.6 composes it before encoding, Qwen4 does
+        // not, and only Qwen4 reads it back as written.
+        let decomposed = "Cafe\u{301} Ame\u{301}lie";
+        let a = qwen4.tokenizer().encode(decomposed).unwrap();
+        let b = qwen36.tokenizer().encode(decomposed).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(qwen4.tokenizer().decode(&a).unwrap(), decomposed);
+        assert_ne!(qwen36.tokenizer().decode(&b).unwrap(), decomposed);
+
+        assert!(Arc::ptr_eq(
+            &qwen4,
+            &vocabs.for_family(VocabFamily::Qwen4).unwrap()
         ));
     }
 

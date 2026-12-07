@@ -53,6 +53,18 @@ export const CHECKPOINTS = {
     model: "Flint-Q4_K_M.gguf",
     drafter: null,
   },
+  // Qwen4-35B-A3B (`qwen4exp`), ggml-org's Q8_0 conversion: a split set of
+  // three whose first shard is metadata only. No drafter registered (hub.rs).
+  "qwen4-35b": {
+    repo: "ggml-org/Qwen4-35B-A3B-GGUF",
+    model: "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+    shards: [
+      "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+      "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+      "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+    ],
+    drafter: null,
+  },
   // The three SAFETENSORS checkpoints. `model` is `config.json` rather than a
   // weight file, because that is what the Rust registry lists first and what
   // `CheckpointSource` resolves the checkpoint DIRECTORY from — a safetensors
@@ -170,6 +182,8 @@ export const SPELLINGS: Record<string, string> = {
   "qwen-image-2.1-text-encoder": "qwen-image-2.1-encoder",
   "qwen-image-2.1": "qwen-image-2.1",
   "flint": "flint",
+  "qwen4-35b": "qwen4-35b",
+  "qwen4-35b-a3b": "qwen4-35b",
 };
 
 /** What `--model` and `$XWEN_MODEL` name, read the way the binary reads its

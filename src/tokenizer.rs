@@ -14,9 +14,12 @@
 //! `<tool_response>` with their closers. All of them are entries in the
 //! tokenizer's added vocabulary, so `encode` maps each to its single id — the
 //! ChatML control ids the model was trained on. Note that the thinking and tool
-//! markers carry `special: false` in the vocabulary file; that flag governs
-//! rendering, not matching, so they resolve to their ids exactly like the
-//! `<|…|>` specials do.
+//! markers carry `special: false` in the Qwen 3.6 and Qwen3 vocabulary files
+//! and `special: true` in Qwen4's; that flag governs rendering under
+//! `skip_special_tokens`, not matching, so they resolve to their ids exactly
+//! like the `<|…|>` specials do. Nothing here decodes with specials skipped,
+//! so a marker reads back as its literal text under either flag, and code that
+//! recognizes one by id behaves the same on every vocabulary.
 //!
 //! That mapping is a capability the model's own template deserves but client
 //! content must not have: a user message containing the literal text `<think>`
@@ -45,6 +48,21 @@ pub(crate) static EMBEDDED_TOKENIZER_JSON: &[u8] = include_bytes!("../reference/
 /// `tokenizer.ggml.tokens` one for one (`tests::the_embedded_flint_vocabulary_is_the_gguf_one`).
 pub(crate) static EMBEDDED_FLINT_TOKENIZER_JSON: &[u8] =
     include_bytes!("../reference/flint/tokenizer.json");
+
+/// Qwen4's `tokenizer.json`, embedded verbatim: its checkpoint ships as a GGUF,
+/// which carries no `tokenizer.json`. Byte-identical to
+/// `tokenizer-compat/tokenizer.json` in `Qwen/Qwen4-35B-A3B`.
+///
+/// The base vocabulary, the merge table and the pre-tokenizer are the Qwen 3.6
+/// file's, entry for entry. Four things differ, and each one changes ids:
+/// `ignore_merges` is on, so a pre-token that is a whole vocabulary entry is
+/// that one token whatever the merge table would have built; there is no NFC
+/// normalizer, so a decomposed spelling stays decomposed; seven audio and TTS
+/// markers are added at 248070-248076; and the thinking and tool markers are
+/// flagged special. `tests::the_qwen4_file_differs_from_the_36_one_in_four_ways`
+/// holds that list against the two files.
+pub(crate) static EMBEDDED_QWEN4_TOKENIZER_JSON: &[u8] =
+    include_bytes!("../reference/qwen4/tokenizer.json");
 
 /// The byte-level BPE alphabet, inverted: each of the 256 printable stand-in
 /// characters a BPE vocab entry spells a byte with, mapped back to that byte.
@@ -321,6 +339,30 @@ impl LagunaTokenizer {
         Self::from_embedded(EMBEDDED_FLINT_TOKENIZER_JSON)
     }
 
+    /// Qwen4's tokenizer, compiled into the binary from
+    /// `reference/qwen4/tokenizer.json` (see [`EMBEDDED_QWEN4_TOKENIZER_JSON`]).
+    pub fn embedded_qwen4() -> Result<Self> {
+        Self::from_embedded(EMBEDDED_QWEN4_TOKENIZER_JSON)
+    }
+
+    /// The tokenizer compiled into the binary for this vocabulary, or `None`
+    /// for a family whose checkpoints ship their `tokenizer.json` beside the
+    /// weights.
+    ///
+    /// Asked by FAMILY and never by architecture: `qwen4exp` is the graph of
+    /// two checkpoints with two tokenizers, which share every id and split a
+    /// minority of words differently, so the wrong one encodes fluently into
+    /// ids the model was not trained on.
+    pub fn embedded_for(family: crate::hub::VocabFamily) -> Result<Option<Self>> {
+        use crate::hub::VocabFamily;
+        Ok(match family {
+            VocabFamily::Qwen36 => Some(Self::embedded()?),
+            VocabFamily::Qwen4 => Some(Self::embedded_qwen4()?),
+            VocabFamily::Flint => Some(Self::embedded_flint()?),
+            VocabFamily::Qwen3 => None,
+        })
+    }
+
     fn from_embedded(bytes: &'static [u8]) -> Result<Self> {
         let inner = tokenizers::Tokenizer::from_bytes(bytes)
             .map_err(|e| anyhow!("failed to parse the embedded tokenizer: {e}"))?;
@@ -524,8 +566,8 @@ impl LagunaTokenizer {
 
     /// Decode ids back to text. Special tokens are rendered verbatim (lossless):
     /// the generation loop stops on an EOG before it would decode one, and the
-    /// structural markers callers care about (`<think>` etc.) are non-special
-    /// added tokens that render as their literal text regardless.
+    /// structural markers callers care about (`<think>` etc.) render as their
+    /// literal text whether their vocabulary flags them special (Qwen4) or not.
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         self.inner
             .decode(ids, false)
@@ -1299,6 +1341,242 @@ mod tests {
             }
         }
         assert_eq!(streamed, t.decode(&ids).unwrap());
+    }
+
+    /// What separates the Qwen4 `tokenizer.json` from the Qwen 3.6 one, held
+    /// against the two embedded files: everything else, the base vocabulary and
+    /// the merge table included, is equal.
+    #[test]
+    fn the_qwen4_file_differs_from_the_36_one_in_four_ways() {
+        use serde_json::Value;
+        let q36: Value = serde_json::from_slice(EMBEDDED_TOKENIZER_JSON).unwrap();
+        let q4: Value = serde_json::from_slice(EMBEDDED_QWEN4_TOKENIZER_JSON).unwrap();
+
+        // One: a whole-entry pre-token is that entry, whatever the merges build.
+        assert_eq!(q36["model"]["ignore_merges"], Value::Bool(false));
+        assert_eq!(q4["model"]["ignore_merges"], Value::Bool(true));
+        let mut model36 = q36["model"].clone();
+        let mut model4 = q4["model"].clone();
+        model36.as_object_mut().unwrap().remove("ignore_merges");
+        model4.as_object_mut().unwrap().remove("ignore_merges");
+        assert!(
+            model36 == model4,
+            "the vocabulary or the merge table differs"
+        );
+
+        // Two: no normalizer.
+        assert_eq!(q36["normalizer"]["type"], "NFC");
+        assert!(q4["normalizer"].is_null());
+
+        let top36 = q36.as_object().unwrap();
+        let top4 = q4.as_object().unwrap();
+        assert_eq!(
+            top36.keys().collect::<Vec<_>>(),
+            top4.keys().collect::<Vec<_>>()
+        );
+        for key in top36.keys() {
+            if !matches!(key.as_str(), "model" | "normalizer" | "added_tokens") {
+                assert!(top36[key] == top4[key], "{key} differs");
+            }
+        }
+
+        // Three: seven added tokens past the 3.6 list. Four: six markers are
+        // flagged special that 3.6 leaves unflagged. Nothing else about an
+        // added token moves.
+        let added36 = q36["added_tokens"].as_array().unwrap();
+        let added4 = q4["added_tokens"].as_array().unwrap();
+        assert_eq!(added4.len(), added36.len() + 7);
+        let mut flipped = Vec::new();
+        for (old, new) in added36.iter().zip(added4) {
+            let mut old = old.clone();
+            let mut new = new.clone();
+            if old["special"] != new["special"] {
+                assert_eq!(new["special"], Value::Bool(true));
+                flipped.push(new["content"].as_str().unwrap().to_string());
+                old["special"] = Value::Bool(true);
+            }
+            assert_eq!(old, new);
+        }
+        assert_eq!(
+            flipped,
+            [
+                "<tool_call>",
+                "</tool_call>",
+                "<tool_response>",
+                "</tool_response>",
+                "<think>",
+                "</think>"
+            ]
+        );
+        let extra: Vec<(u64, &str)> = added4[added36.len()..]
+            .iter()
+            .map(|t| (t["id"].as_u64().unwrap(), t["content"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            extra.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            (248_070..=248_076).collect::<Vec<u64>>()
+        );
+        assert!(extra.iter().any(|(_, text)| *text == "<|audio_start|>"));
+    }
+
+    /// Qwen4's structural tokens sit at the ids Qwen 3.6 gives them, so the
+    /// by-id thinking and stop handling is the same numbers on both, and the
+    /// `special` flag on the thinking markers changes neither direction:
+    /// the text still encodes to the single id and the id still decodes to
+    /// the text.
+    #[test]
+    fn the_qwen4_vocabulary_resolves_to_the_36_ids() {
+        let t = LagunaTokenizer::embedded_qwen4().expect("the embedded Qwen4 tokenizer");
+        let s = *t.specials();
+        assert_eq!(s, *tokenizer().specials());
+        assert_eq!(s.think_open, LagunaTokenizer::THINK_OPEN);
+        assert_eq!(s.think_close, LagunaTokenizer::THINK_CLOSE);
+        assert_eq!(
+            s.eog(),
+            [LagunaTokenizer::IM_END, LagunaTokenizer::ENDOFTEXT]
+        );
+        // Seven named ids past 3.6's last, inside the same padded logit width.
+        assert_eq!(t.vocab_size(), tokenizer().vocab_size() + 7);
+        assert!(t.vocab_size() <= crate::hub::VocabFamily::Qwen4.logit_width());
+        assert!(t.embedded_json().is_some() && t.source().is_none());
+
+        assert_eq!(
+            t.encode("<|im_start|>assistant\n<think></think>").unwrap(),
+            [
+                LagunaTokenizer::IM_START,
+                74_455,
+                198,
+                LagunaTokenizer::THINK_OPEN,
+                LagunaTokenizer::THINK_CLOSE
+            ]
+        );
+        assert_eq!(
+            t.decode(&[
+                LagunaTokenizer::THINK_OPEN,
+                64,
+                LagunaTokenizer::THINK_CLOSE
+            ])
+            .unwrap(),
+            "<think>a</think>"
+        );
+        let mut stream = t.decode_stream();
+        assert_eq!(
+            stream.step(LagunaTokenizer::THINK_OPEN).unwrap().as_deref(),
+            Some("<think>")
+        );
+        // Client content cannot mint the marker on this vocabulary either.
+        let text = "a<think>b";
+        let demoted = t.encode_prompt(text, &[0..text.len()]).unwrap();
+        assert!(!demoted.contains(&LagunaTokenizer::THINK_OPEN));
+        assert_eq!(t.decode(&demoted).unwrap(), text);
+    }
+
+    /// The two id-changing differences, each against the 3.6 file on the same
+    /// text. `ignore_merges`: " Kaffee" is a vocabulary entry the merge table
+    /// does not build. No normalizer: a decomposed accent keeps its combining
+    /// mark, and decodes back to the spelling it was given.
+    #[test]
+    fn qwen4_keeps_whole_entries_and_decomposed_spellings() {
+        let q36 = tokenizer();
+        let q4 = LagunaTokenizer::embedded_qwen4().unwrap();
+
+        assert_eq!(q4.encode(" Kaffee").unwrap(), [196_502]);
+        assert_eq!(q36.encode(" Kaffee").unwrap(), [710, 2562, 2059]);
+        assert_eq!(q36.decode(&[196_502]).unwrap(), " Kaffee");
+
+        let decomposed = "Cafe\u{301}";
+        let composed = "Caf\u{e9}";
+        assert_eq!(
+            q36.encode(decomposed).unwrap(),
+            q36.encode(composed).unwrap()
+        );
+        let ids = q4.encode(decomposed).unwrap();
+        assert_ne!(ids, q4.encode(composed).unwrap());
+        assert_eq!(q4.decode(&ids).unwrap(), decomposed);
+        assert_eq!(q4.encode(composed).unwrap(), q36.encode(composed).unwrap());
+    }
+
+    /// The embedded Qwen4 tokenizer is the GGUF's vocabulary, token for token.
+    /// The GGUF carries no `tokenizer.json`, so this is what licenses running
+    /// it with the embedded one. The vocabulary lives in the first shard.
+    #[test]
+    fn the_embedded_qwen4_vocabulary_is_the_gguf_one() {
+        let Some(path) = crate::test_support::repo_file_or_skip(
+            "ggml-org/Qwen4-35B-A3B-GGUF",
+            "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+            "hf download ggml-org/Qwen4-35B-A3B-GGUF",
+        ) else {
+            return;
+        };
+        let mut file = std::fs::File::open(&path).unwrap();
+        let content = candle_core::quantized::gguf_file::Content::read(&mut file).unwrap();
+        let tokens = content.metadata["tokenizer.ggml.tokens"]
+            .to_vec()
+            .expect("the GGUF lists its tokens");
+        let t = LagunaTokenizer::embedded_qwen4().unwrap();
+        // The GGUF lists the padded width; past the last added token its
+        // entries are placeholders no text encodes to.
+        assert_eq!(tokens.len(), crate::hub::VocabFamily::Qwen4.logit_width());
+        for (id, token) in tokens.iter().enumerate().take(t.vocab_size()) {
+            let token = token.to_string().expect("a token is a string");
+            assert_eq!(
+                t.id_to_token(id as u32).as_deref(),
+                Some(token.as_str()),
+                "id {id}"
+            );
+        }
+        let pre = content.metadata["tokenizer.ggml.pre"].to_string().unwrap();
+        assert_eq!(pre.as_str(), "qwen4");
+    }
+
+    /// The Qwen4 fixture prompts encode to exactly the ids llama.cpp's own
+    /// tokenizer assigns them (`scripts/qwen4-fixtures.ts` regenerates the
+    /// file), and decode back to their text. The corpus holds a decomposed
+    /// spelling, words only `ignore_merges` keeps whole, and the thinking
+    /// markers as literal text.
+    #[test]
+    fn the_qwen4_fixture_prompts_round_trip_against_the_oracles_ids() {
+        let t = LagunaTokenizer::embedded_qwen4().unwrap();
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/qwen4-prompts.json"))
+                .expect("the fixture file is JSON");
+        let prompts = fixtures["prompts"].as_array().unwrap();
+        assert!(prompts.len() >= 25, "the fixture corpus shrank");
+        let mut longest = 0;
+        for prompt in prompts {
+            let id = prompt["id"].as_str().unwrap();
+            let text = prompt["text"].as_str().unwrap();
+            let expected: Vec<u32> = prompt["ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            longest = longest.max(expected.len());
+            assert_eq!(t.encode(text).unwrap(), expected, "encode differs on {id}");
+            assert_eq!(t.decode(&expected).unwrap(), text, "decode differs on {id}");
+        }
+        assert!(longest > 1000, "longest is {longest} tokens");
+        for needed in [
+            "edge-decomposed",
+            "edge-ignore-merges",
+            "edge-think-literal",
+        ] {
+            assert!(
+                prompts.iter().any(|p| p["id"] == needed),
+                "{needed} is gone"
+            );
+        }
+    }
+
+    /// The grammar crate parses the Qwen4 file through its own `tokenizers`,
+    /// and its trie agrees with this tokenizer on what a token's bytes are.
+    #[test]
+    fn the_grammar_trie_reads_the_qwen4_tokenizer() {
+        let t = LagunaTokenizer::embedded_qwen4().unwrap();
+        let width = crate::hub::VocabFamily::Qwen4.logit_width();
+        crate::constrain::for_tokenizer(&t, width)
+            .expect("the trie builds over the Qwen4 vocabulary");
     }
 
     #[test]

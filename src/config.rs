@@ -245,8 +245,9 @@ impl Arch {
     /// The checkpoint to assume for this architecture when nothing else
     /// identifies the file. Unambiguous for `qwen35moe`, which only one official
     /// checkpoint ships; a coin-flip for `qwen35`, which the Qwen3.6-27B and
-    /// Qwen3.8-27B releases share graph-for-graph; and unambiguous again for
-    /// `qwen4exp`, whose one registry checkpoint is Qwen3.8-Flash-Next. Ask
+    /// Qwen3.8-27B releases share graph-for-graph; and a convention for
+    /// `qwen4exp`, which Qwen3.8-Flash-Next and Qwen4-35B-A3B both ship at
+    /// different sizes: the first one entered answers. Ask
     /// [`XwenConfig::checkpoint`] first — it reads what the file says about
     /// itself — and reach for this only when that comes back `None`, which is a
     /// conversion that names no checkpoint, and say so when you do.

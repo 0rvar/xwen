@@ -869,6 +869,50 @@ mod tests {
         }
     }
 
+    /// The tensor layout ggml-org's Qwen4-35B-A3B file uses (`attn_qkv_gate`,
+    /// `ssm_beta_alpha`, `hc_*_down_inject`, each `[a | b]`) computes exactly
+    /// what the separate layout computes: the two fixtures hold byte-identical
+    /// weights, so the logits agree to the bit, through a prefill and through
+    /// single-token decode.
+    ///
+    /// Bitwise is the bar because it is the claim: the split hands every
+    /// loader the same bytes under the names it already asks for. A half taken
+    /// from the wrong end, or a split one row off, is a model that runs and is
+    /// wrong, and no tolerance would be tight enough to mean anything on
+    /// random weights. The fixture is also the only thing in the suite that
+    /// runs this file's dtype spread: Q8_0 routed experts, BF16 `hc_ffn` and
+    /// tail gates, a quantized injection head.
+    #[test]
+    fn the_merged_tensor_layout_computes_what_the_separate_one_does() {
+        use crate::qwen4exp::tiny_gguf::{Layout, write_tiny_qwen4exp_qwen4};
+        let Some(device) = device_or_skip("the_merged_tensor_layout") else {
+            return;
+        };
+        let run = |layout: Layout, tag: &str| -> (Vec<f32>, Vec<Vec<f32>>, usize) {
+            let dir = fixture_dir(tag);
+            let path = dir.join("tiny-qwen4.gguf");
+            write_tiny_qwen4exp_qwen4(&path, &TinyGeometry::quantizable(), layout).unwrap();
+            let gguf = crate::gguf::open(&path, &device).unwrap();
+            let merged = gguf.merged_tensors().len();
+            let mut model =
+                XwenModel::load(CheckpointSource::Gguf(gguf), ExpertRunner::Reference, 128)
+                    .unwrap();
+            let prefill = host(&model.forward(&ids(&device, &SEQ[..12]), 0).unwrap());
+            let decode = decode_from(&mut model, &device, 12, &SEQ[12..]);
+            let _ = std::fs::remove_dir_all(&dir);
+            (prefill, decode, merged)
+        };
+        let (want_prefill, want_decode, none) = run(Layout::Separate, "layout_separate");
+        let (got_prefill, got_decode, merged) = run(Layout::Merged, "layout_merged");
+        assert_eq!(none, 0);
+        // Three DeltaNet layers carry four merged tensors each, the one
+        // full-attention layer its two hyper-connection pairs.
+        assert_eq!(merged, 3 * 4 + 2);
+        assert!(want_prefill.iter().all(|v| v.is_finite()));
+        assert_eq!(got_prefill, want_prefill, "prefill logits");
+        assert_eq!(got_decode, want_decode, "decode logits");
+    }
+
     /// The two bounds `chunked_prefill_and_decode_match_a_single_prefill`
     /// applies, factored out so both fixtures are graded by exactly the same
     /// rule rather than by two copies of it that could drift.
@@ -1148,6 +1192,167 @@ mod tests {
             .map(|(i, _)| i)
             .unwrap();
         assert!(top < vocab, "argmax {top} is outside the vocabulary");
+    }
+
+    /// The shipped Qwen4-35B-A3B file is what the registry and the loaders
+    /// take it for: the geometry in its metadata, the tensor layout (every
+    /// DeltaNet layer's two merged projections and every layer's two merged
+    /// hyper-connection pairs, presented as halves), the dtype of each kind of
+    /// plane, and a name that identifies it as itself and not as Flash-Next.
+    ///
+    /// Opened on the CPU device, so nothing is mapped or uploaded: this reads
+    /// three headers and runs wherever the checkpoint is cached.
+    #[test]
+    fn the_real_qwen4_file_is_laid_out_as_the_loaders_expect() {
+        use crate::gguf::{RawDtype, StoredDtype};
+        use candle_core::quantized::GgmlDType;
+        let model = crate::hub::Model::Qwen4_35BA3B;
+        let Some(path) = crate::test_support::checkpoint_or_skip(model) else {
+            return;
+        };
+        let gguf = crate::gguf::open(&path, &Device::Cpu).unwrap();
+        let cfg = XwenConfig::from_gguf(&gguf.content).unwrap();
+        assert_eq!(cfg.arch, crate::config::Arch::Qwen4Exp);
+        assert_eq!(cfg.checkpoint(&path), Some(model));
+        assert_eq!(
+            (
+                cfg.n_layer,
+                cfg.hidden,
+                cfg.n_head(3),
+                cfg.n_kv_head,
+                cfg.head_dim
+            ),
+            (40, 2048, 16, 2, 256)
+        );
+        assert_eq!(
+            (
+                cfg.n_expert,
+                cfg.n_expert_used,
+                cfg.expert_ff,
+                cfg.shared_expert_ff
+            ),
+            (256, 8, 512, 512)
+        );
+        assert_eq!(
+            (
+                cfg.linear_k_heads,
+                cfg.linear_v_heads,
+                cfg.linear_head_dim,
+                cfg.conv_dim()
+            ),
+            (16, 32, 128, 8192)
+        );
+        assert_eq!(cfg.n_ctx_train, model.trained_context());
+        assert_eq!(cfg.vocab, 248_320);
+        assert_eq!((0..40).filter(|&il| cfg.is_full_attn(il)).count(), 10);
+        assert!(cfg.eog_tokens.contains(&248046) && cfg.eog_tokens.contains(&248044));
+        let q4 = cfg.qwen4exp.as_ref().unwrap();
+        assert_eq!((q4.hc_count, q4.hc_low_rank), (4, 256));
+        assert_eq!(
+            (
+                q4.indexer_heads,
+                q4.indexer_head_dim,
+                q4.indexer_top_k,
+                q4.indexer_compress_ratio
+            ),
+            (4, 128, 2048, 4)
+        );
+        let ple = q4.ple.as_ref().unwrap();
+        assert_eq!(
+            (ple.layers.as_slice(), ple.row_dim, ple.ngram_size),
+            (&[1][..], 128, 3)
+        );
+        assert_eq!(ple.head_vocab_sizes.len(), 16);
+        assert_eq!(ple.head_vocab_sizes[0], 10_000_019);
+        // The table holds the head ranges and the converter's padding.
+        let rows: u64 = ple.head_vocab_sizes.iter().sum();
+        assert!(rows <= 160_003_584, "{rows}");
+
+        assert_eq!(gguf.tensor_count(), 882);
+        // 30 DeltaNet layers x (qkv|gate, beta|alpha) + 40 layers x 2 gates.
+        assert_eq!(gguf.merged_tensors().len(), 30 * 2 + 40 * 2);
+        let dtype = |name: &str| gguf.stored_dtype_of(name).unwrap();
+        let q8 = StoredDtype::Ggml(GgmlDType::Q8_0);
+        let bf16 = StoredDtype::Ggml(GgmlDType::BF16);
+        for name in [
+            "token_embd.weight",
+            "output.weight",
+            "blk.0.attn_qkv.weight",
+            "blk.0.attn_gate.weight",
+            "blk.0.ssm_out.weight",
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+            "blk.0.ffn_gate_shexp.weight",
+            "blk.0.hc_attn_down.weight",
+            "blk.0.hc_attn_inject.weight",
+            "blk.0.hc_attn_up.weight",
+            "blk.1.ple_key.weight",
+            "blk.1.ple_value.weight",
+            "blk.3.attn_q.weight",
+            "blk.3.attn_output.weight",
+        ] {
+            assert_eq!(dtype(name), q8, "{name}");
+        }
+        for name in [
+            "blk.0.hc_ffn_down.weight",
+            "blk.0.hc_ffn_inject.weight",
+            "blk.0.hc_ffn_up.weight",
+            "output_hc_down.weight",
+            "output_hc_up.weight",
+            "blk.0.ssm_beta.weight",
+            "blk.0.ssm_alpha.weight",
+            "blk.1.ple_conv1d.weight",
+            "blk.3.indexer.q_proj.weight",
+            "blk.3.indexer.k_proj.weight",
+        ] {
+            assert_eq!(dtype(name), bf16, "{name}");
+        }
+        assert_eq!(
+            dtype("per_layer_token_embd.weight"),
+            StoredDtype::Raw(RawDtype::Iq4Nl)
+        );
+        let info = |name: &str| gguf.content.tensor_infos[name].shape.dims().to_vec();
+        assert_eq!(info("blk.0.attn_qkv.weight"), [8192, 2048]);
+        assert_eq!(info("blk.0.attn_gate.weight"), [4096, 2048]);
+        assert_eq!(info("blk.0.ssm_beta.weight"), [32, 2048]);
+        assert_eq!(info("blk.0.hc_ffn_down.weight"), [256, 8192]);
+        assert_eq!(info("blk.0.hc_ffn_inject.weight"), [4, 8192]);
+    }
+
+    /// The Qwen4-35B-A3B twin of `real_flash_next_file_loads_and_prefills`, on
+    /// the same double opt-in.
+    #[test]
+    fn real_qwen4_35b_file_loads_and_prefills() {
+        if std::env::var_os("XWEN_QWEN4EXP_SMOKE").is_none() {
+            eprintln!(
+                "skipping real_qwen4_35b_file_loads_and_prefills: set XWEN_QWEN4EXP_SMOKE to run it"
+            );
+            return;
+        }
+        let Some(path) = crate::test_support::checkpoint_or_skip(crate::hub::Model::Qwen4_35BA3B)
+        else {
+            return;
+        };
+        let Some(device) = device_or_skip("real_qwen4_35b_file_loads_and_prefills") else {
+            return;
+        };
+        let gguf = crate::gguf::open(&path, &device).unwrap();
+        let mut model =
+            XwenModel::load(CheckpointSource::Gguf(gguf), ExpertRunner::Fused, 8192).unwrap();
+        let vocab = model.config().vocab;
+        let prompt: Vec<u32> = vec![9707, 11, 1879, 0, 358, 1079, 264, 1273];
+        let prefill = host(&model.forward(&ids(&device, &prompt), 0).unwrap());
+        assert_eq!(prefill.len(), vocab);
+        assert!(
+            prefill.iter().all(|v| v.is_finite()),
+            "non-finite prefill logits"
+        );
+        let step = host(&model.forward(&ids(&device, &[1879]), prompt.len()).unwrap());
+        assert!(
+            step.iter().all(|v| v.is_finite()),
+            "non-finite decode logits"
+        );
     }
 
     // ---------------------------------------------------- cache images (P4) ---

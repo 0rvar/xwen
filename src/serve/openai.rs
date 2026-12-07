@@ -515,10 +515,15 @@ pub(crate) fn normalize(
 pub(crate) struct TemplateKwargs {
     enable_thinking: Option<bool>,
     preserve_thinking: Option<bool>,
-    /// The raw template parameter, so only the template's own three levels
-    /// (`low`/`medium`/`xhigh`) are valid here — no budget semantics, unlike
-    /// the top-level field's wider scale.
+    /// The raw template parameter, so only a template's own levels are valid
+    /// here — no budget semantics, unlike the top-level field's wider scale.
+    /// Which levels the TARGET's template takes is checked once the target is
+    /// known ([`check_template_kwargs`]).
     reasoning_effort: Option<ReasoningEffort>,
+    /// `reasoning_effort: "off"`, Qwen4's spelling of thinking disabled. Kept
+    /// apart from the levels because it is not one: it resolves into
+    /// `enable_thinking` in [`check_template_kwargs`].
+    effort_off: bool,
 }
 
 /// Validate a request's `chat_template_kwargs` into the three parameters this
@@ -549,13 +554,14 @@ fn template_kwargs(
                 }
             },
             "reasoning_effort" => match value.as_str() {
+                Some("off") => out.effort_off = true,
                 Some(text) => {
                     out.reasoning_effort = Some(text.parse().map_err(|_| {
                         bad_request(format!(
                             "chat_template_kwargs.reasoning_effort {text:?} is not a template \
-                             level: expected \"low\", \"medium\" or \"xhigh\" (the wider \
-                             none/minimal/high/max scale belongs to the top-level \
-                             reasoning_effort field)"
+                             level: expected \"low\", \"medium\", \"high\", \"xhigh\" or \
+                             \"off\" (the wider none/minimal/max scale belongs to the \
+                             top-level reasoning_effort field)"
                         ))
                     })?);
                 }
@@ -576,19 +582,90 @@ fn template_kwargs(
     Ok(out)
 }
 
+/// Check a request's template kwargs against the template that will render
+/// them, and fold Qwen4's `reasoning_effort: "off"` into `enable_thinking`.
+///
+/// The effort kwarg is the raw template parameter, so everything the target's
+/// template would raise on is a 400 here rather than a prompt the client did
+/// not ask for: a template with no such parameter (the 3.6 pair, Qwen3,
+/// Flint), a level outside the template's own set (`high` on 3.8, `medium` on
+/// Qwen4, `off` anywhere but Qwen4), and on Qwen4 the two conflicting pairs,
+/// `enable_thinking: true` with `off` and `enable_thinking: false` with a
+/// level. The 3.8 template renders its effort sentence only inside thinking,
+/// so there `enable_thinking: false` beside a level stays what it always was:
+/// thinking off, level dropped.
+///
+/// `model` is the name the refusal quotes. The TOP-LEVEL field is not this
+/// function's: it carries budget semantics on every checkpoint, and so does a
+/// server-wide configured effort, which is an operator default, not a request.
+pub(crate) fn check_template_kwargs(
+    kwargs: &mut TemplateKwargs,
+    dialect: ChatDialect,
+    model: &str,
+) -> Result<(), ApiError> {
+    if !kwargs.effort_off && kwargs.reasoning_effort.is_none() {
+        return Ok(());
+    }
+    if !dialect.supports_reasoning_effort() {
+        return Err(bad_request(format!(
+            "chat_template_kwargs.reasoning_effort: {model} renders a chat template with no \
+             reasoning_effort parameter (it is a Qwen 3.8 and Qwen4 template feature); \
+             for a reasoning budget on this model, use the top-level reasoning_effort field",
+        )));
+    }
+    if kwargs.effort_off {
+        if !dialect.effort_conflicts_with_thinking_off() {
+            return Err(bad_request(format!(
+                "chat_template_kwargs.reasoning_effort \"off\" is not a level of the chat \
+                 template {model} renders; to answer without thinking, send \
+                 chat_template_kwargs.enable_thinking false or the top-level \
+                 reasoning_effort \"none\"",
+            )));
+        }
+        if kwargs.enable_thinking == Some(true) {
+            return Err(bad_request(
+                "chat_template_kwargs: conflicting thinking settings, enable_thinking true \
+                 with reasoning_effort \"off\"",
+            ));
+        }
+        kwargs.enable_thinking = Some(false);
+    }
+    if let Some(level) = kwargs.reasoning_effort {
+        dialect.check_reasoning_effort(level).map_err(|error| {
+            bad_request(format!(
+                "chat_template_kwargs.reasoning_effort on {model}: {error} (the wider \
+                 none/minimal/max scale belongs to the top-level reasoning_effort field)"
+            ))
+        })?;
+        if let Some(thinking) = kwargs.enable_thinking {
+            dialect
+                .check_effort_with_thinking(level, thinking)
+                .map_err(|error| {
+                    bad_request(format!("chat_template_kwargs on {model}: {error}"))
+                })?;
+        }
+    }
+    Ok(())
+}
+
 /// Map the request's reasoning controls onto this engine's thinking switch,
-/// thinking budget, and the template effort level a 3.8 prompt renders.
+/// thinking budget, and the template effort level a 3.8 or Qwen4 prompt
+/// renders.
 ///
 /// The top-level `reasoning_effort` field speaks this API's wider scale and
 /// wins over the template kwarg (llama.cpp's precedence); a kwarg
 /// `enable_thinking: false` is this API's "none". The budget scale is this
-/// server's own. `minimal`, `high` and `max` are not template levels — upstream
-/// llama.cpp passes them raw into the template, which raises — so they are
-/// accepted here and mapped to the nearest official level instead.
+/// server's own. Not every step of that scale is a level of every template —
+/// upstream llama.cpp passes them raw into the template, which raises — so
+/// they are accepted here and mapped to the nearest level `dialect`'s template
+/// has ([`ChatDialect::nearest_reasoning_effort`]): `minimal` is `low`
+/// everywhere, `high` is Qwen4's own level and `xhigh` on 3.8, `medium` is
+/// 3.8's own level and `high` on Qwen4, and `max` is `xhigh`.
 pub(crate) fn resolve_reasoning(
     effort: Option<&str>,
     kwargs: &TemplateKwargs,
     settings: &ServeSettings,
+    dialect: ChatDialect,
 ) -> Result<(bool, Option<usize>, Option<ReasoningEffort>), ApiError> {
     let (enabled, budget, level) = match effort {
         // No top-level field: the kwarg speaks next, then the server's
@@ -603,7 +680,8 @@ pub(crate) fn resolve_reasoning(
         Some("low") => (true, Some(EFFORT_LOW), Some(ReasoningEffort::Low)),
         Some("medium") => (true, Some(EFFORT_MEDIUM), Some(ReasoningEffort::Medium)),
         // The top of the scale means "think as long as you need to".
-        Some("high") | Some("xhigh") | Some("max") => (true, None, Some(ReasoningEffort::Xhigh)),
+        Some("high") => (true, None, Some(ReasoningEffort::High)),
+        Some("xhigh") | Some("max") => (true, None, Some(ReasoningEffort::Xhigh)),
         Some(other) => {
             return Err(bad_request(format!(
                 "unknown reasoning_effort {other:?}: expected \"none\", \"minimal\", \"low\", \"medium\", \"high\", \"xhigh\" or \"max\""
@@ -619,7 +697,11 @@ pub(crate) fn resolve_reasoning(
     // resolver has carried the same guard all along. The effort level is
     // dropped with them: the template renders it only inside thinking.
     Ok(if enabled {
-        (true, budget, level)
+        (
+            true,
+            budget,
+            level.map(|level| dialect.nearest_reasoning_effort(level)),
+        )
     } else {
         (false, None, None)
     })
@@ -842,23 +924,16 @@ pub(crate) fn prepare(
     }
 
     let messages = normalize(&request, settings.tools_mode, target.model.chat_dialect())?;
-    let kwargs = template_kwargs(request.chat_template_kwargs.as_ref())?;
-    // The kwarg is the raw template parameter, and only the 3.8 template takes
-    // one: honoring the request is impossible on every other target, and
-    // dropping it is the silent-prompt-change this module's strict kwargs
-    // exist to prevent (the CLI's --reasoning-effort applies the same rule).
-    // The TOP-LEVEL field stays accepted here — it carries budget semantics on
-    // every checkpoint — and so does a server-wide configured effort, which is
-    // an operator default, not a request.
-    if kwargs.reasoning_effort.is_some() && !target.model.chat_dialect().supports_reasoning_effort()
-    {
-        return Err(bad_request(format!(
-            "chat_template_kwargs.reasoning_effort: {} renders a chat template with no \
-             reasoning_effort parameter (it is a Qwen 3.8 template feature); \
-             for a reasoning budget on this model, use the top-level reasoning_effort field",
-            request.model.as_deref().unwrap_or(default_model),
-        )));
-    }
+    let mut kwargs = template_kwargs(request.chat_template_kwargs.as_ref())?;
+    // The effort kwarg is the raw template parameter: honoring one the target's
+    // template does not take is impossible, and dropping it is the
+    // silent-prompt-change this module's strict kwargs exist to prevent (the
+    // CLI's --reasoning-effort applies the same rule).
+    check_template_kwargs(
+        &mut kwargs,
+        target.model.chat_dialect(),
+        request.model.as_deref().unwrap_or(default_model),
+    )?;
     // A template with no reasoning mode cannot be asked to reason. Both
     // spellings this API has are refused, and only when the REQUEST is what
     // asked: a server-wide thinking_force stays inert here as it does
@@ -881,8 +956,12 @@ pub(crate) fn prepare(
             )));
         }
     }
-    let (enable_thinking, budget, reasoning_effort) =
-        resolve_reasoning(request.reasoning_effort.as_deref(), &kwargs, settings)?;
+    let (enable_thinking, budget, reasoning_effort) = resolve_reasoning(
+        request.reasoning_effort.as_deref(),
+        &kwargs,
+        settings,
+        target.model.chat_dialect(),
+    )?;
     // The ceiling has to leave the reply room to conclude in: it is lowered to
     // the largest one that fits, or dropped when none does. A `reasoning_effort`
     // this server cannot express as a ceiling still has to answer, and
@@ -1516,6 +1595,177 @@ mod tests {
         }
     }
 
+    /// Every Qwen4 chat fixture that renders, sent as an OpenAI request and
+    /// run through this module's normalizer and reasoning resolver for the
+    /// Qwen4 dialect, renders to the fixture's bytes, which
+    /// `scripts/verify_chat_template_qwen4.ts` holds to the vendored template.
+    /// That covers what this module could change on the way: a late system
+    /// message stays in place, consecutive same-role messages stay separate
+    /// turns, tool results become `tool` turns in call order, and the template
+    /// kwargs reach the renderer as the options they name.
+    #[test]
+    fn the_qwen4_fixtures_render_byte_exact_through_the_normalizer() {
+        let file: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/qwen4-chat.json")).unwrap();
+        let dialect = ChatDialect::Qwen4;
+        let mut rendered = 0;
+        for case in file["cases"].as_array().unwrap() {
+            let name = &case["name"];
+            let mut kwargs = template_kwargs(case["kwargs"].as_object())
+                .unwrap_or_else(|e| panic!("{name}: {}", message(&e)));
+            let checked = check_template_kwargs(&mut kwargs, dialect, "Qwen4-35B-A3B");
+            // What the template raises on is a 400 here.
+            if case["raises"].is_string() {
+                let error = checked.expect_err("the template raises on this case");
+                assert_eq!(error.status, StatusCode::BAD_REQUEST, "{name}");
+                continue;
+            }
+            checked.unwrap_or_else(|e| panic!("{name}: {}", message(&e)));
+            let (enable_thinking, _, effort) =
+                resolve_reasoning(None, &kwargs, &settings(), dialect).unwrap();
+
+            let request: ChatRequest =
+                serde_json::from_value(serde_json::json!({ "messages": case["messages"] }))
+                    .unwrap();
+            let messages = normalize(&request, ToolsMode::Native, dialect)
+                .unwrap_or_else(|e| panic!("{name}: {}", message(&e)));
+            let mut opts = crate::chat::ChatOptions {
+                tools: case["tools"].as_array().cloned().unwrap_or_default(),
+                enable_thinking,
+                ..crate::chat::ChatOptions::for_dialect(dialect)
+            };
+            if let Some(preserve) = kwargs.preserve_thinking {
+                opts.preserve_thinking = preserve;
+            }
+            if let Some(effort) = effort {
+                opts.reasoning_effort = effort;
+            }
+            assert_eq!(
+                crate::chat::build_prompt(&messages, &opts).unwrap(),
+                case["expected"].as_str().unwrap(),
+                "{name}"
+            );
+            rendered += 1;
+        }
+        assert!(rendered >= 30, "the fixture corpus shrank to {rendered}");
+    }
+
+    /// The top-level `reasoning_effort` scale on a Qwen4 target: `high` is the
+    /// template's own level there, `medium` has none and takes `high` with its
+    /// budget, and the rest land where they do on 3.8.
+    #[test]
+    fn the_effort_scale_maps_onto_qwen4s_own_levels() {
+        let settings = settings();
+        let resolve = |effort: &str| {
+            resolve_reasoning(Some(effort), &no_kwargs(), &settings, ChatDialect::Qwen4).unwrap()
+        };
+        assert_eq!(resolve("none"), (false, None, None));
+        assert_eq!(
+            resolve("minimal"),
+            (true, Some(1024), Some(ReasoningEffort::Low))
+        );
+        assert_eq!(
+            resolve("low"),
+            (true, Some(4096), Some(ReasoningEffort::Low))
+        );
+        assert_eq!(
+            resolve("medium"),
+            (true, Some(16384), Some(ReasoningEffort::High))
+        );
+        assert_eq!(resolve("high"), (true, None, Some(ReasoningEffort::High)));
+        assert_eq!(resolve("xhigh"), (true, None, Some(ReasoningEffort::Xhigh)));
+        assert_eq!(resolve("max"), (true, None, Some(ReasoningEffort::Xhigh)));
+
+        // A server-wide default written for 3.8 renders as the nearest level,
+        // and silence is the template's own default.
+        let mut configured = settings.clone();
+        configured.reasoning_effort = Some(ReasoningEffort::Medium);
+        assert_eq!(
+            resolve_reasoning(None, &no_kwargs(), &configured, ChatDialect::Qwen4).unwrap(),
+            (true, None, Some(ReasoningEffort::High))
+        );
+        assert_eq!(
+            resolve_reasoning(None, &no_kwargs(), &settings, ChatDialect::Qwen4).unwrap(),
+            (true, None, None)
+        );
+        // ...and stays inert with thinking off, which that template renders as
+        // `off`: an operator default is not a request, so there is no conflict
+        // to refuse.
+        assert_eq!(
+            resolve_reasoning(Some("none"), &no_kwargs(), &configured, ChatDialect::Qwen4).unwrap(),
+            (false, None, None)
+        );
+    }
+
+    /// The effort kwarg is the raw template parameter, so each template takes
+    /// its own levels and refuses the rest, and Qwen4's `off` and its two
+    /// conflicting pairs are that template's alone.
+    #[test]
+    fn the_effort_kwarg_is_checked_against_the_targets_template() {
+        let check = |body: &str, dialect: ChatDialect| {
+            let mut kwargs = template_kwargs(
+                serde_json::from_str::<Value>(body)
+                    .expect("kwargs parse")
+                    .as_object(),
+            )
+            .expect("kwargs validate");
+            check_template_kwargs(&mut kwargs, dialect, "the-model").map(|()| kwargs)
+        };
+        let refused = |body: &str, dialect: ChatDialect| {
+            let error = check(body, dialect).expect_err("must be refused");
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            message(&error)
+        };
+        let (q4, q38) = (ChatDialect::Qwen4, ChatDialect::Qwen38);
+
+        for level in ["low", "high", "xhigh"] {
+            let kwargs = check(&format!(r#"{{"reasoning_effort":"{level}"}}"#), q4).unwrap();
+            assert_eq!(kwargs.reasoning_effort, Some(level.parse().unwrap()));
+        }
+        let error = refused(r#"{"reasoning_effort":"medium"}"#, q4);
+        assert!(
+            error.contains("the-model") && error.contains("\"high\""),
+            "{error}"
+        );
+        let error = refused(r#"{"reasoning_effort":"high"}"#, q38);
+        assert!(error.contains("\"medium\""), "{error}");
+
+        // `off` is thinking disabled on Qwen4, and nothing anywhere else.
+        let off = check(r#"{"reasoning_effort":"off"}"#, q4).unwrap();
+        assert_eq!(off.enable_thinking, Some(false));
+        assert_eq!(
+            resolve_reasoning(None, &off, &settings(), q4).unwrap(),
+            (false, None, None)
+        );
+        check(r#"{"enable_thinking":false,"reasoning_effort":"off"}"#, q4)
+            .expect("saying it twice is not a conflict");
+        assert!(refused(r#"{"reasoning_effort":"off"}"#, q38).contains("\"off\""));
+
+        // The two pairs the Qwen4 template raises on.
+        let error = refused(r#"{"enable_thinking":true,"reasoning_effort":"off"}"#, q4);
+        assert!(error.contains("conflicting"), "{error}");
+        let error = refused(r#"{"enable_thinking":false,"reasoning_effort":"low"}"#, q4);
+        assert!(error.contains("conflicting"), "{error}");
+        // 3.8 renders its effort sentence only inside thinking: the same pair
+        // there is thinking off with the level dropped.
+        let kwargs = check(r#"{"enable_thinking":false,"reasoning_effort":"low"}"#, q38).unwrap();
+        assert_eq!(
+            resolve_reasoning(None, &kwargs, &settings(), q38).unwrap(),
+            (false, None, None)
+        );
+
+        // No effort kwarg, nothing to check, on any template.
+        check(r#"{"enable_thinking":false}"#, ChatDialect::Qwen36).unwrap();
+        for dialect in [ChatDialect::Qwen36, ChatDialect::Qwen3, ChatDialect::Flint] {
+            for body in [
+                r#"{"reasoning_effort":"low"}"#,
+                r#"{"reasoning_effort":"off"}"#,
+            ] {
+                assert!(refused(body, dialect).contains("top-level"));
+            }
+        }
+    }
+
     /// The Qwen normalization is unchanged: on a Qwen target a developer
     /// message is a system message, a late one demotes to a user turn, and
     /// consecutive same-role messages merge.
@@ -1795,54 +2045,74 @@ mod tests {
     fn reasoning_effort_maps_onto_thinking_budgets_and_template_levels() {
         let settings = settings();
         assert_eq!(
-            resolve_reasoning(Some("none"), &no_kwargs(), &settings).unwrap(),
+            resolve_reasoning(Some("none"), &no_kwargs(), &settings, ChatDialect::Qwen38).unwrap(),
             (false, None, None)
         );
         // minimal/high/max are not template levels: each maps to the nearest
         // official one, the way llama.cpp would not (it raises in the template).
         assert_eq!(
-            resolve_reasoning(Some("minimal"), &no_kwargs(), &settings).unwrap(),
+            resolve_reasoning(
+                Some("minimal"),
+                &no_kwargs(),
+                &settings,
+                ChatDialect::Qwen38
+            )
+            .unwrap(),
             (true, Some(1024), Some(ReasoningEffort::Low))
         );
         assert_eq!(
-            resolve_reasoning(Some("low"), &no_kwargs(), &settings).unwrap(),
+            resolve_reasoning(Some("low"), &no_kwargs(), &settings, ChatDialect::Qwen38).unwrap(),
             (true, Some(4096), Some(ReasoningEffort::Low))
         );
         assert_eq!(
-            resolve_reasoning(Some("medium"), &no_kwargs(), &settings).unwrap(),
+            resolve_reasoning(Some("medium"), &no_kwargs(), &settings, ChatDialect::Qwen38)
+                .unwrap(),
             (true, Some(16384), Some(ReasoningEffort::Medium))
         );
         for uncapped in ["high", "xhigh", "max"] {
             assert_eq!(
-                resolve_reasoning(Some(uncapped), &no_kwargs(), &settings).unwrap(),
+                resolve_reasoning(Some(uncapped), &no_kwargs(), &settings, ChatDialect::Qwen38)
+                    .unwrap(),
                 (true, None, Some(ReasoningEffort::Xhigh))
             );
         }
         // Absent: the server's configuration decides, and with no configured
         // effort the template's own default level stands (None).
         assert_eq!(
-            resolve_reasoning(None, &no_kwargs(), &settings).unwrap(),
+            resolve_reasoning(None, &no_kwargs(), &settings, ChatDialect::Qwen38).unwrap(),
             (true, None, None)
         );
         let mut configured = settings.clone();
         configured.reasoning_effort = Some(ReasoningEffort::Low);
         assert_eq!(
-            resolve_reasoning(None, &no_kwargs(), &configured).unwrap(),
+            resolve_reasoning(None, &no_kwargs(), &configured, ChatDialect::Qwen38).unwrap(),
             (true, None, Some(ReasoningEffort::Low))
         );
         // ...but an explicit request level beats the configured one.
         assert_eq!(
-            resolve_reasoning(Some("medium"), &no_kwargs(), &configured).unwrap(),
+            resolve_reasoning(
+                Some("medium"),
+                &no_kwargs(),
+                &configured,
+                ChatDialect::Qwen38
+            )
+            .unwrap(),
             (true, Some(16384), Some(ReasoningEffort::Medium))
         );
         let mut off = settings.clone();
         off.thinking_force = false;
         assert_eq!(
-            resolve_reasoning(None, &no_kwargs(), &off).unwrap(),
+            resolve_reasoning(None, &no_kwargs(), &off, ChatDialect::Qwen38).unwrap(),
             (false, None, None)
         );
 
-        let error = resolve_reasoning(Some("gigantic"), &no_kwargs(), &settings).unwrap_err();
+        let error = resolve_reasoning(
+            Some("gigantic"),
+            &no_kwargs(),
+            &settings,
+            ChatDialect::Qwen38,
+        )
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
         assert!(
             message(&error).contains("reasoning_effort"),
@@ -1870,26 +2140,50 @@ mod tests {
         };
 
         assert_eq!(
-            resolve_reasoning(None, &kwargs(r#"{"enable_thinking":false}"#), &settings).unwrap(),
+            resolve_reasoning(
+                None,
+                &kwargs(r#"{"enable_thinking":false}"#),
+                &settings,
+                ChatDialect::Qwen38
+            )
+            .unwrap(),
             (false, None, None)
         );
         // An explicit true forces thinking on even with the server default off.
         let mut off = settings.clone();
         off.thinking_force = false;
         assert_eq!(
-            resolve_reasoning(None, &kwargs(r#"{"enable_thinking":true}"#), &off).unwrap(),
+            resolve_reasoning(
+                None,
+                &kwargs(r#"{"enable_thinking":true}"#),
+                &off,
+                ChatDialect::Qwen38
+            )
+            .unwrap(),
             (true, off.thinking_budget, None)
         );
         // The kwarg effort is the raw template parameter, no budget attached.
         assert_eq!(
-            resolve_reasoning(None, &kwargs(r#"{"reasoning_effort":"low"}"#), &settings).unwrap(),
+            resolve_reasoning(
+                None,
+                &kwargs(r#"{"reasoning_effort":"low"}"#),
+                &settings,
+                ChatDialect::Qwen38
+            )
+            .unwrap(),
             (true, settings.thinking_budget, Some(ReasoningEffort::Low))
         );
         // ...and it beats the server-wide configured level.
         let mut configured = settings.clone();
         configured.reasoning_effort = Some(ReasoningEffort::Xhigh);
         assert_eq!(
-            resolve_reasoning(None, &kwargs(r#"{"reasoning_effort":"low"}"#), &configured).unwrap(),
+            resolve_reasoning(
+                None,
+                &kwargs(r#"{"reasoning_effort":"low"}"#),
+                &configured,
+                ChatDialect::Qwen38
+            )
+            .unwrap(),
             (true, configured.thinking_budget, Some(ReasoningEffort::Low))
         );
         // The top-level field wins over the kwarg, for both the thinking
@@ -1898,7 +2192,8 @@ mod tests {
             resolve_reasoning(
                 Some("medium"),
                 &kwargs(r#"{"enable_thinking":false,"reasoning_effort":"low"}"#),
-                &settings
+                &settings,
+                ChatDialect::Qwen38
             )
             .unwrap(),
             (true, Some(16384), Some(ReasoningEffort::Medium))
@@ -1907,7 +2202,8 @@ mod tests {
             resolve_reasoning(
                 Some("none"),
                 &kwargs(r#"{"reasoning_effort":"low"}"#),
-                &settings
+                &settings,
+                ChatDialect::Qwen38
             )
             .unwrap(),
             (false, None, None)
@@ -1929,8 +2225,12 @@ mod tests {
         assert!(reject(r#"{"preserve_thinking":1}"#).contains("preserve_thinking"));
         assert!(reject(r#"{"reasoning_effort":3}"#).contains("reasoning_effort"));
         // The kwarg is the raw template parameter: the top-level field's wider
-        // scale ("none"/"minimal"/"high"/"max") is not valid here.
-        assert!(reject(r#"{"reasoning_effort":"high"}"#).contains("reasoning_effort"));
+        // scale ("none"/"minimal"/"max") is not valid here, and neither is a
+        // level that belongs to another template ("high" and "off" are
+        // Qwen4's, and the default target renders 3.8's).
+        assert!(reject(r#"{"reasoning_effort":"max"}"#).contains("reasoning_effort"));
+        assert!(reject(r#"{"reasoning_effort":"high"}"#).contains("\"medium\""));
+        assert!(reject(r#"{"reasoning_effort":"off"}"#).contains("enable_thinking false"));
 
         // The valid shape reaches the job: the kwarg preserve and effort ride
         // it to the renderer.

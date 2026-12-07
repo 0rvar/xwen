@@ -57,8 +57,9 @@ struct ModelArgs {
     /// The checkpoint: a registry name, or a path. Names are the aliases
     /// `flash-next` (Qwen3.8-Flash-Next, EXPERIMENTAL and without a drafter),
     /// `27b`, `35b`, `35b-uncensored`, `3.8-27b`, `qwen3-4b` (hybrid thinking),
-    /// `qwen3-4b-instruct-2507` (no thinking) and `flint` (Recursive's Flint,
-    /// without a drafter), plus `zimage-turbo-encoder` and
+    /// `qwen3-4b-instruct-2507` (no thinking), `flint` (Recursive's Flint,
+    /// without a drafter) and `qwen4-35b` (Qwen4-35B-A3B at Q8_0, without a
+    /// drafter), plus `zimage-turbo-encoder` and
     /// `qwen-image-2.1-encoder` (text encoders: `xwen encode-text` only) and
     /// `zimage-turbo` and `qwen-image-2.1` (diffusion pipelines: `xwen image`).
     /// Each checkpoint's full name works too. A named checkpoint is ensured in
@@ -135,11 +136,14 @@ impl SamplingArgs {
     }
 }
 
-/// A [`ReasoningEffort`] as a CLI value: the 3.8 template's three levels.
+/// A [`ReasoningEffort`] as a CLI value: the levels the 3.8 and Qwen4 templates
+/// take between them. Which of them a checkpoint's own template has is checked
+/// once the checkpoint is known ([`ThinkArgs::chat_options`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum EffortArg {
     Low,
     Medium,
+    High,
     Xhigh,
 }
 
@@ -148,6 +152,7 @@ impl From<EffortArg> for ReasoningEffort {
         match effort {
             EffortArg::Low => Self::Low,
             EffortArg::Medium => Self::Medium,
+            EffortArg::High => Self::High,
             EffortArg::Xhigh => Self::Xhigh,
         }
     }
@@ -161,11 +166,13 @@ struct ThinkArgs {
     /// (temp 0.7 / top_p 0.80).
     #[arg(long)]
     no_think: bool,
-    /// Reasoning-effort level rendered into the Qwen 3.8 chat template
-    /// (default: xhigh, the template's own). A system-preamble instruction
-    /// with no budget semantics. The 3.6 template has no such parameter, so
-    /// the flag is a startup error on a 3.6 checkpoint.
-    #[arg(long, value_name = "low|medium|xhigh")]
+    /// Reasoning-effort level rendered into the chat template (default: the
+    /// template's own, xhigh on Qwen 3.8 and high on Qwen4). A system-preamble
+    /// instruction with no budget semantics. Qwen 3.8 takes low, medium and
+    /// xhigh; Qwen4 takes low, high and xhigh, and refuses a level together
+    /// with --no-think. The 3.6 template has no such parameter, so the flag is
+    /// a startup error on a 3.6 checkpoint.
+    #[arg(long, value_name = "low|medium|high|xhigh")]
     reasoning_effort: Option<EffortArg>,
 }
 
@@ -176,18 +183,40 @@ impl ThinkArgs {
     /// such parameter is refused rather than ignored — the flag would change
     /// nothing, and this repo's flags cross-check instead of shrugging. Unset, the default level renders nothing on 3.6
     /// anyway, so there is nothing to refuse.
+    ///
+    /// On a template that does take one, the two things it raises on are
+    /// startup errors here: a level outside its own set (`high` on 3.8,
+    /// `medium` on Qwen4), and on Qwen4 a level together with `--no-think`,
+    /// which that template renders as the effort `off`.
     fn chat_options(&self, size: Model) -> Result<ChatOptions> {
-        let mut opts = ChatOptions::for_dialect(size.chat_dialect());
+        self.chat_options_for(size.chat_dialect(), size.full_name())
+    }
+
+    /// [`ThinkArgs::chat_options`] for a dialect, `name` being the checkpoint
+    /// the errors name.
+    fn chat_options_for(
+        &self,
+        dialect: xwen::chat::ChatDialect,
+        name: &str,
+    ) -> Result<ChatOptions> {
+        let mut opts = ChatOptions::for_dialect(dialect);
         opts.enable_thinking = !self.no_think;
         if let Some(effort) = self.reasoning_effort {
+            let effort = ReasoningEffort::from(effort);
             ensure!(
-                size.chat_dialect() == xwen::chat::ChatDialect::Qwen38,
-                "--reasoning-effort {}: {} renders the Qwen 3.6 chat template, which has no \
-                 reasoning_effort parameter (it is a Qwen 3.8 template feature)",
-                ReasoningEffort::from(effort),
-                size.full_name(),
+                dialect.supports_reasoning_effort(),
+                "--reasoning-effort {effort}: {name} renders a chat template with no \
+                 reasoning_effort parameter (it is a Qwen 3.8 template feature, and Qwen4's)",
             );
-            opts.reasoning_effort = effort.into();
+            dialect
+                .check_reasoning_effort(effort)
+                .with_context(|| format!("--reasoning-effort {effort} on {name}"))?;
+            dialect
+                .check_effort_with_thinking(effort, opts.enable_thinking)
+                .with_context(|| {
+                    format!("--reasoning-effort {effort} with --no-think on {name}")
+                })?;
+            opts.reasoning_effort = effort;
         }
         Ok(opts)
     }
@@ -732,9 +761,10 @@ struct ServeArgs {
     #[arg(long)]
     presence_penalty: Option<f64>,
     /// Default template reasoning-effort for requests that name none
-    /// (low|medium|xhigh; default: the template's own, xhigh). Rendered by
-    /// the Qwen 3.8 chat template; inert on the 3.6 checkpoints.
-    #[arg(long, value_name = "low|medium|xhigh")]
+    /// (low|medium|high|xhigh; default: the template's own, xhigh on Qwen 3.8
+    /// and high on Qwen4). Rendered by the Qwen 3.8 and Qwen4 chat templates,
+    /// each as the nearest level it has; inert on the 3.6 checkpoints.
+    #[arg(long, value_name = "low|medium|high|xhigh")]
     reasoning_effort: Option<String>,
     /// KV snapshots kept for turn-boundary prefix reuse.
     #[arg(long)]
@@ -3769,6 +3799,48 @@ mod tests {
             .expect("the default level renders nothing on 3.6, so nothing to refuse");
         assert!(!opts.enable_thinking);
         assert_eq!(opts.reasoning_effort, ReasoningEffort::Xhigh);
+    }
+
+    // Each template takes its own levels and raises on the other's: `high` is
+    // Qwen4's and `medium` is 3.8's. Qwen4 also raises on a level together with
+    // thinking off, which it renders as the effort `off`; 3.8 drops the level.
+    #[test]
+    fn reasoning_effort_is_checked_against_the_templates_own_levels() {
+        let args = |effort, no_think| ThinkArgs {
+            no_think,
+            reasoning_effort: Some(effort),
+        };
+        let qwen4 = |args: ThinkArgs| args.chat_options_for(ChatDialect::Qwen4, "Qwen4-35B-A3B");
+        let qwen38 = |args: ThinkArgs| args.chat_options_for(ChatDialect::Qwen38, "Qwen3.8-27B");
+
+        for effort in [EffortArg::Low, EffortArg::High, EffortArg::Xhigh] {
+            let opts = qwen4(args(effort, false)).unwrap();
+            assert_eq!(opts.reasoning_effort, ReasoningEffort::from(effort));
+        }
+        let error = format!("{:#}", qwen4(args(EffortArg::Medium, false)).unwrap_err());
+        assert!(error.contains("Qwen4-35B-A3B"), "{error}");
+        assert!(
+            error.contains("\"high\""),
+            "names the levels it takes: {error}"
+        );
+
+        let error = format!("{:#}", qwen38(args(EffortArg::High, false)).unwrap_err());
+        assert!(error.contains("\"medium\""), "{error}");
+
+        let error = format!("{:#}", qwen4(args(EffortArg::Low, true)).unwrap_err());
+        assert!(error.contains("--no-think"), "{error}");
+        assert!(error.contains("conflicting"), "{error}");
+        qwen38(args(EffortArg::Low, true)).expect("3.8 renders no preamble with thinking off");
+
+        let unset = ThinkArgs {
+            no_think: false,
+            reasoning_effort: None,
+        };
+        let opts = unset
+            .chat_options_for(ChatDialect::Qwen4, "Qwen4-35B-A3B")
+            .unwrap();
+        assert_eq!(opts.reasoning_effort, ReasoningEffort::High);
+        assert!(opts.preserve_thinking);
     }
 
     // The think budgets govern the <think> block that --no-think closes before

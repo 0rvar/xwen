@@ -412,6 +412,10 @@ pub struct GgufFile {
     /// resident VRAM would make every footprint line wrong. `raw_tensor_bytes`
     /// reports them separately for anyone who does want the file-size total.
     raw_of: HashMap<String, RawTensorInfo>,
+    /// The merged `[a | b]` weights this file stores (`split_merged_tensors`),
+    /// each presented in `content.tensor_infos` as its two halves instead of
+    /// under its own name. Kept for `tensor_count` and the listing.
+    merged: Vec<MergedTensor>,
 }
 
 /// One tensor's bytes as a location in a mapped shard rather than a loaded
@@ -564,7 +568,14 @@ impl GgufFile {
 
     /// Total tensor count across both halves — what the file's header declared.
     pub fn tensor_count(&self) -> usize {
-        self.content.tensor_infos.len() + self.raw_of.len()
+        // Each merged weight sits in the table as two halves.
+        self.content.tensor_infos.len() + self.raw_of.len() - self.merged.len()
+    }
+
+    /// The merged `[a | b]` weights the file stores and the two names each is
+    /// read under, sorted by merged name.
+    pub fn merged_tensors(&self) -> &[MergedTensor] {
+        &self.merged
     }
 
     /// Names and stored dtypes of the tensors candle could not name, for
@@ -1116,6 +1127,169 @@ fn read_gguf_header(file: &mut File) -> Result<ParsedGguf> {
     })
 }
 
+/// A weight the file stores as one `[a | b]` tensor and this loader reads as
+/// two. See [`split_merged_tensors`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedTensor {
+    /// The name in the file, e.g. `blk.0.attn_qkv_gate.weight`.
+    pub name: String,
+    /// The two names its halves are read under, `a` first.
+    pub parts: [String; 2],
+    /// Output rows of each half.
+    pub rows: [usize; 2],
+}
+
+/// The merged weights llama.cpp's converter writes for projections that read
+/// the same input (`create_merged` in `src/models/qwen4exp.cpp`, and the same
+/// rule on the qwen35 archs): suffix of the merged tensor, then the suffixes of
+/// its `a` and `b` halves. The stored order is always `[a | b]` along the
+/// OUTPUT axis.
+const MERGED_TENSORS: [(&str, &str, &str); 4] = [
+    ("attn_qkv_gate", "attn_qkv", "attn_gate"),
+    ("ssm_beta_alpha", "ssm_beta", "ssm_alpha"),
+    ("hc_attn_down_inject", "hc_attn_down", "hc_attn_inject"),
+    ("hc_ffn_down_inject", "hc_ffn_down", "hc_ffn_inject"),
+];
+
+/// Present every merged `[a | b]` weight as the two tensors the loaders ask
+/// for, by replacing its table entry with two entries over the same bytes.
+///
+/// A merged weight is `{n_in, n_a + n_b}` in GGUF order, which reads here as
+/// `[n_a + n_b, n_in]` row-major: the `a` rows, then the `b` rows. Every
+/// stored dtype is blocked along a row, so each half is a contiguous byte range
+/// and a complete tensor of the same dtype in its own right. The split
+/// therefore costs no copy and no dequantization, and every consumer (the
+/// `QMatMul` upload, the q8_0 planes, the mmap alias views) reads a half
+/// exactly as it reads a tensor the file stored separately.
+///
+/// Where the halves divide comes from the file's own metadata, never from the
+/// tensor's shape alone: `b` is `ssm.inner_size` rows of `attn_qkv_gate`,
+/// half of `ssm_beta_alpha`, and `hyper_connection.count` rows of
+/// `hc_*_down_inject`. A file that carries a merged weight AND one of its
+/// halves is refused, as llama.cpp reads the merged one and ignores the other.
+///
+/// `shard_of` gains the two names beside the merged one (a split GGUF only).
+fn split_merged_tensors(
+    content: &mut Content,
+    shard_of: &mut HashMap<String, usize>,
+) -> Result<Vec<MergedTensor>> {
+    let mut found: Vec<(String, &'static str, &'static str, &'static str)> = Vec::new();
+    for name in content.tensor_infos.keys() {
+        let Some(stem) = name.strip_suffix(".weight") else {
+            continue;
+        };
+        for (merged, a, b) in MERGED_TENSORS {
+            if let Some(prefix) = stem.strip_suffix(merged) {
+                if prefix.is_empty() || prefix.ends_with('.') {
+                    found.push((prefix.to_string(), merged, a, b));
+                }
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    found.sort();
+
+    let arch = match content.metadata.get("general.architecture") {
+        Some(Value::String(s)) => s.clone(),
+        _ => bail!("merged tensors need general.architecture to read their split from"),
+    };
+    let uint = |key: &str| -> Result<usize> {
+        let full = format!("{arch}.{key}");
+        let v = metadata_uint(content, &full)?
+            .with_context(|| format!("a merged tensor needs {full} to be split"))?;
+        usize::try_from(v).with_context(|| format!("{full} = {v} is past usize"))
+    };
+
+    let mut out = Vec::with_capacity(found.len());
+    let mut edits = Vec::with_capacity(found.len());
+    for (prefix, merged, a, b) in found {
+        let name = format!("{prefix}{merged}.weight");
+        let info = &content.tensor_infos[&name];
+        let dims = info.shape.dims();
+        let [rows, in_dim] = dims[..] else {
+            bail!("{name} is not a rank-2 weight: {dims:?}");
+        };
+        let rows_b = match merged {
+            "attn_qkv_gate" => {
+                let (inner, keys) = (
+                    uint("ssm.inner_size")?,
+                    uint("ssm.group_count")? * uint("ssm.state_size")?,
+                );
+                ensure!(
+                    rows == 2 * keys + 2 * inner,
+                    "{name} has {rows} rows, expected q + k + v + gate = 2 * {keys} + 2 * {inner}"
+                );
+                inner
+            }
+            "ssm_beta_alpha" => {
+                let v_heads = uint("ssm.time_step_rank")?;
+                ensure!(
+                    rows == 2 * v_heads,
+                    "{name} has {rows} rows, expected beta + alpha = 2 * {v_heads}"
+                );
+                v_heads
+            }
+            _ => {
+                let (hc, low_rank) = (
+                    uint("hyper_connection.count")?,
+                    uint("hyper_connection.low_rank")?,
+                );
+                ensure!(
+                    rows == low_rank + hc,
+                    "{name} has {rows} rows, expected down + inject = {low_rank} + {hc}"
+                );
+                hc
+            }
+        };
+        let rows_a = rows - rows_b;
+        let dtype = info.ggml_dtype;
+        ensure!(
+            in_dim.is_multiple_of(dtype.block_size()),
+            "{name}: a row of {in_dim} is not whole {dtype:?} blocks, so its halves are not \
+             separate tensors"
+        );
+        let row_bytes = (in_dim / dtype.block_size() * dtype.type_size()) as u64;
+        let parts = [format!("{prefix}{a}.weight"), format!("{prefix}{b}.weight")];
+        for part in &parts {
+            ensure!(
+                !content.tensor_infos.contains_key(part),
+                "the file stores both {name} and {part}"
+            );
+        }
+        let halves = [
+            TensorInfo {
+                ggml_dtype: dtype,
+                shape: Shape::from(vec![rows_a, in_dim]),
+                offset: info.offset,
+            },
+            TensorInfo {
+                ggml_dtype: dtype,
+                shape: Shape::from(vec![rows_b, in_dim]),
+                offset: info.offset + rows_a as u64 * row_bytes,
+            },
+        ];
+        edits.push((name.clone(), parts.clone(), halves));
+        out.push(MergedTensor {
+            name,
+            parts,
+            rows: [rows_a, rows_b],
+        });
+    }
+    for (name, parts, halves) in edits {
+        content.tensor_infos.remove(&name);
+        let shard = shard_of.remove(&name);
+        for (part, half) in parts.into_iter().zip(halves) {
+            if let Some(idx) = shard {
+                shard_of.insert(part.clone(), idx);
+            }
+            content.tensor_infos.insert(part, half);
+        }
+    }
+    Ok(out)
+}
+
 pub fn metal_device() -> Result<Device> {
     Ok(Device::new_metal(0)?)
 }
@@ -1167,6 +1341,9 @@ pub fn open(path: impl AsRef<Path>, device: &Device) -> Result<Arc<GgufFile>> {
     } else {
         None
     };
+    let mut content = content;
+    let merged = split_merged_tensors(&mut content, &mut HashMap::new())
+        .with_context(|| format!("splitting the merged tensors of {}", path.display()))?;
     Ok(Arc::new(GgufFile {
         content,
         device: device.clone(),
@@ -1182,6 +1359,7 @@ pub fn open(path: impl AsRef<Path>, device: &Device) -> Result<Arc<GgufFile>> {
         }],
         shard_of: HashMap::new(),
         raw_of: raw,
+        merged,
     }))
 }
 
@@ -1416,12 +1594,14 @@ fn open_split(handed: &Path, device: &Device, split_count: u64) -> Result<Arc<Gg
         handed.display(),
     );
 
-    let content = Content {
+    let mut content = Content {
         magic: parts[0].2.content.magic,
         metadata: std::mem::take(&mut parts[0].2.content.metadata),
         tensor_infos,
         tensor_data_offset: 0,
     };
+    let merged = split_merged_tensors(&mut content, &mut shard_of)
+        .with_context(|| format!("splitting the merged tensors of {}", handed.display()))?;
     let mmap_wanted = matches!(device, Device::Metal(_)) && !load_classic();
     let mut shards = Vec::with_capacity(parts.len());
     for (path, file, _) in parts {
@@ -1447,6 +1627,7 @@ fn open_split(handed: &Path, device: &Device, split_count: u64) -> Result<Arc<Gg
         shards,
         shard_of,
         raw_of,
+        merged,
     }))
 }
 
@@ -2446,6 +2627,20 @@ pub fn describe(content: &Content) -> String {
 /// silently omits the 28.8 GB IQ4_NL PLE table.
 pub fn describe_file(gguf: &GgufFile) -> String {
     let mut out = describe(&gguf.content);
+    if !gguf.merged.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n{} merged tensors, listed above as their two halves:",
+            gguf.merged.len()
+        );
+        for m in &gguf.merged {
+            let _ = writeln!(
+                out,
+                "{}  = {} [{} rows] | {} [{} rows]",
+                m.name, m.parts[0], m.rows[0], m.parts[1], m.rows[1]
+            );
+        }
+    }
     let mut raw = gguf.raw_tensor_names();
     if raw.is_empty() {
         return out;
@@ -2783,6 +2978,176 @@ mod tests {
         assert_eq!(via_last.checkpoint_id(), gguf.checkpoint_id());
         let loaded = Weights::from_gguf(via_last).qtensor("a").unwrap();
         assert_eq!(dequant(&loaded), dequant(&a));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The metadata a merged tensor's split is read from, at a toy geometry:
+    /// one K-head of 2 (so q and k are 2 rows each), value width 3, three
+    /// V-heads, two hyper-connection streams at rank 3.
+    fn merged_kvs() -> Vec<(&'static str, Value)> {
+        vec![
+            ("general.architecture", Value::String("qwen4exp".into())),
+            ("qwen4exp.ssm.group_count", Value::U32(1)),
+            ("qwen4exp.ssm.state_size", Value::U32(2)),
+            ("qwen4exp.ssm.inner_size", Value::U32(3)),
+            ("qwen4exp.ssm.time_step_rank", Value::U32(3)),
+            ("qwen4exp.hyper_connection.count", Value::U32(2)),
+            ("qwen4exp.hyper_connection.low_rank", Value::U32(3)),
+        ]
+    }
+
+    /// Rows `r0..r1` of a dequantized `[rows, cols]` tensor.
+    fn rows_of(qt: &QTensor, cols: usize, r0: usize, r1: usize) -> Vec<f32> {
+        dequant(qt)[r0 * cols..r1 * cols].to_vec()
+    }
+
+    /// A merged `[a | b]` weight reads as its two halves, under the names a
+    /// file that stored them separately would use, with the rows of each half
+    /// exactly the merged tensor's own: the `a` rows first. Covers all four
+    /// merged kinds, a quantized and a dense dtype, and a split GGUF, where the
+    /// halves must resolve to the shard holding the merged tensor.
+    #[test]
+    fn merged_tensors_read_as_their_two_halves() {
+        let dir = split_dir("merged");
+        let cols = 64;
+        // q + k + v + gate = 2 + 2 + 3 + 3; beta + alpha = 3 + 3; down + inject = 3 + 2.
+        let qkv_gate = q8_tensor(10, cols, 0x4D45_5247);
+        let beta_alpha = {
+            let w = Tensor::from_vec(fill(6 * cols, 0xBE7A), (6, cols), &Device::Cpu).unwrap();
+            QTensor::quantize(&w, GgmlDType::F32).unwrap()
+        };
+        let hc_attn = q8_tensor(5, cols, 0xA77);
+        let hc_ffn = q8_tensor(5, cols, 0xFF);
+        let plain = q8_tensor(3, cols, 0x9);
+
+        let mut meta = split_kvs(0, 3, 5);
+        meta.extend(merged_kvs());
+        write_gguf(&dir.join("m-00001-of-00003.gguf"), &meta, &[]);
+        write_gguf(
+            &dir.join("m-00002-of-00003.gguf"),
+            &split_kvs(1, 3, 5),
+            &[
+                ("blk.0.attn_qkv_gate.weight", &qkv_gate),
+                ("blk.0.ssm_out.weight", &plain),
+            ],
+        );
+        write_gguf(
+            &dir.join("m-00003-of-00003.gguf"),
+            &split_kvs(2, 3, 5),
+            &[
+                ("blk.0.ssm_beta_alpha.weight", &beta_alpha),
+                ("blk.0.hc_attn_down_inject.weight", &hc_attn),
+                ("blk.0.hc_ffn_down_inject.weight", &hc_ffn),
+            ],
+        );
+
+        let gguf = open(dir.join("m-00001-of-00003.gguf"), &Device::Cpu).unwrap();
+        assert_eq!(gguf.tensor_count(), 5, "the count is the file's own");
+        assert_eq!(gguf.merged_tensors().len(), 4);
+        let w = Weights::from_gguf(gguf.clone()).pp("blk.0");
+        for (merged, src, a, b, rows_a) in [
+            ("attn_qkv_gate", &qkv_gate, "attn_qkv", "attn_gate", 7),
+            ("ssm_beta_alpha", &beta_alpha, "ssm_beta", "ssm_alpha", 3),
+            (
+                "hc_attn_down_inject",
+                &hc_attn,
+                "hc_attn_down",
+                "hc_attn_inject",
+                3,
+            ),
+            (
+                "hc_ffn_down_inject",
+                &hc_ffn,
+                "hc_ffn_down",
+                "hc_ffn_inject",
+                3,
+            ),
+        ] {
+            let rows = src.shape().dims()[0];
+            assert!(!w.has(merged), "{merged} is presented as its halves only");
+            let (ta, tb) = (w.qtensor(a).unwrap(), w.qtensor(b).unwrap());
+            assert_eq!(ta.shape().dims(), [rows_a, cols], "{a}");
+            assert_eq!(tb.shape().dims(), [rows - rows_a, cols], "{b}");
+            assert_eq!(ta.dtype(), src.dtype(), "{a} keeps the stored dtype");
+            assert_eq!(dequant(&ta), rows_of(src, cols, 0, rows_a), "{a}");
+            assert_eq!(dequant(&tb), rows_of(src, cols, rows_a, rows), "{b}");
+        }
+        // The buffer-retaining loader the hyper-connection gate uses reads the
+        // same half.
+        let (down, _, dtype) = w.qlinear_with_buffer("hc_attn_down").unwrap();
+        assert_eq!(
+            (down.out_dim, down.in_dim, dtype),
+            (3, cols, GgmlDType::Q8_0)
+        );
+        // A tensor that is not merged is untouched.
+        assert_eq!(dequant(&w.qtensor("ssm_out").unwrap()), dequant(&plain));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The separate form still loads, in a single file, and a file carrying a
+    /// merged weight beside one of its halves is refused: llama.cpp would read
+    /// the merged one and never look at the other.
+    #[test]
+    fn merged_and_separate_forms_do_not_mix() {
+        let dir = split_dir("merged_mix");
+        let cols = 32;
+        let (qkv, gate, qkv_gate) = (
+            q8_tensor(7, cols, 1),
+            q8_tensor(3, cols, 2),
+            q8_tensor(10, cols, 3),
+        );
+        let separate = dir.join("separate.gguf");
+        write_gguf(
+            &separate,
+            &merged_kvs(),
+            &[
+                ("blk.0.attn_qkv.weight", &qkv),
+                ("blk.0.attn_gate.weight", &gate),
+            ],
+        );
+        let gguf = open(&separate, &Device::Cpu).unwrap();
+        assert!(gguf.merged_tensors().is_empty());
+        assert_eq!(gguf.tensor_count(), 2);
+        let w = Weights::from_gguf(gguf).pp("blk.0");
+        assert_eq!(dequant(&w.qtensor("attn_qkv").unwrap()), dequant(&qkv));
+
+        // Single file, merged: the halves read back with no shard table.
+        let merged = dir.join("merged.gguf");
+        write_gguf(
+            &merged,
+            &merged_kvs(),
+            &[("blk.0.attn_qkv_gate.weight", &qkv_gate)],
+        );
+        let w = Weights::from_gguf(open(&merged, &Device::Cpu).unwrap()).pp("blk.0");
+        assert_eq!(
+            dequant(&w.qtensor("attn_gate").unwrap()),
+            rows_of(&qkv_gate, cols, 7, 10)
+        );
+
+        let both = dir.join("both.gguf");
+        write_gguf(
+            &both,
+            &merged_kvs(),
+            &[
+                ("blk.0.attn_qkv_gate.weight", &qkv_gate),
+                ("blk.0.attn_gate.weight", &gate),
+            ],
+        );
+        let err = open_err(both);
+        assert!(err.contains("stores both"), "{err}");
+
+        // A merged weight whose rows disagree with the metadata is refused
+        // rather than split somewhere plausible.
+        let wrong = dir.join("wrong.gguf");
+        write_gguf(
+            &wrong,
+            &merged_kvs(),
+            &[("blk.0.attn_qkv_gate.weight", &q8_tensor(12, cols, 4))],
+        );
+        let err = open_err(wrong);
+        assert!(err.contains("has 12 rows"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -68,7 +68,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::time::Instant;
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use rand::SeedableRng;
 use rand::distr::Distribution;
 use rand::distr::weighted::WeightedIndex;
@@ -172,10 +172,12 @@ pub struct BatchItem {
     pub schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingSpec>,
-    /// The 3.8 template's `reasoning_effort` level, as its own spelling
-    /// (`"low"` / `"medium"` / `"xhigh"`). Read by the template only with
-    /// thinking on; refused on a 3.6 checkpoint, whose template has no such
-    /// parameter. Absent, the template's default (`xhigh`) stands.
+    /// The template's `reasoning_effort` level, as its own spelling: `"low"`,
+    /// `"medium"` or `"xhigh"` on Qwen 3.8, `"low"`, `"high"` or `"xhigh"` on
+    /// Qwen4. Read by the template only with thinking on; refused on a
+    /// checkpoint whose template has no such parameter or not that level, and
+    /// on Qwen4 beside thinking off. Absent, the template's default stands
+    /// (`xhigh` on 3.8, `high` on Qwen4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Assistant text the answer continues from, rendered into the generation
@@ -1928,11 +1930,17 @@ fn resolve_render(
     dialect: ChatDialect,
 ) -> Result<(ChatOptions, Option<Continuation>)> {
     let effort = item.reasoning_effort.or(defaults.reasoning_effort);
-    if effort.is_some() && !dialect.supports_reasoning_effort() {
-        bail!(
-            "reasoning_effort: {label} renders a chat template with no reasoning_effort \
-             parameter (it is a Qwen 3.8 template feature)"
-        );
+    if let Some(effort) = effort {
+        if !dialect.supports_reasoning_effort() {
+            bail!(
+                "reasoning_effort: {label} renders a chat template with no reasoning_effort \
+                 parameter (it is a Qwen 3.8 template feature, and Qwen4's)"
+            );
+        }
+        // A level the template does not have is one it raises on.
+        dialect
+            .check_reasoning_effort(effort)
+            .with_context(|| format!("reasoning_effort on {label}"))?;
     }
     let thinking = item
         .thinking
@@ -1948,6 +1956,15 @@ fn resolve_render(
         ThinkingSpec::Injected(text) if text.is_empty() => (true, None),
         ThinkingSpec::Injected(text) => (true, Some(text.clone())),
     };
+    // Qwen4's template names the effort in every prompt and calls thinking
+    // disabled `off`, so a level beside thinking off is a contradiction it
+    // raises on. 3.8 renders its effort sentence only inside thinking and
+    // drops the level.
+    if let Some(effort) = effort {
+        dialect
+            .check_effort_with_thinking(effort, enable_thinking)
+            .with_context(|| format!("reasoning_effort on {label}"))?;
+    }
     if enable_thinking && prefill.is_some() && injected.is_none() {
         bail!(
             "prefill needs the thinking span closed: set thinking to false, or to the reasoning \
@@ -2613,11 +2630,65 @@ mod tests {
         assert_eq!(again.items[1].id, "topic");
     }
 
-    // The wire spelling is the template's own three; the OpenAI dialect's wider
-    // effort scale ("none"/"minimal"/"high"/...) does not parse here.
+    // A level is checked against the template that will render it: `high` is
+    // Qwen4's and `medium` is 3.8's, and Qwen4 refuses a level beside thinking
+    // off, which it renders as the effort `off`.
+    #[test]
+    fn a_reasoning_effort_is_checked_against_the_templates_own_levels() {
+        let with = |effort, thinking: bool| {
+            let mut spec = item("a");
+            spec.reasoning_effort = Some(effort);
+            spec.thinking = Some(ThinkingSpec::Enabled(thinking));
+            spec
+        };
+        let defaults = ItemDefaults::default();
+        let qwen4 =
+            |spec: &BatchItem| resolve_render(spec, &defaults, "Qwen4-35B-A3B", ChatDialect::Qwen4);
+        let (opts, _) = qwen4(&with(ReasoningEffort::High, true)).unwrap();
+        assert_eq!(opts.reasoning_effort, ReasoningEffort::High);
+        assert!(opts.preserve_thinking);
+        let error = format!(
+            "{:#}",
+            qwen4(&with(ReasoningEffort::Medium, true)).unwrap_err()
+        );
+        assert!(
+            error.contains("Qwen4-35B-A3B") && error.contains("\"high\""),
+            "{error}"
+        );
+        let error = format!(
+            "{:#}",
+            qwen4(&with(ReasoningEffort::Low, false)).unwrap_err()
+        );
+        assert!(error.contains("conflicting"), "{error}");
+        // Unset, the template's own default level stands.
+        let (opts, _) = qwen4(&item("a")).unwrap();
+        assert_eq!(opts.reasoning_effort, ReasoningEffort::High);
+
+        let error = format!(
+            "{:#}",
+            resolve_render(
+                &with(ReasoningEffort::High, true),
+                &defaults,
+                "Qwen3.8-27B",
+                ChatDialect::Qwen38
+            )
+            .unwrap_err()
+        );
+        assert!(error.contains("\"medium\""), "{error}");
+        resolve_render(
+            &with(ReasoningEffort::Low, false),
+            &defaults,
+            "Qwen3.8-27B",
+            ChatDialect::Qwen38,
+        )
+        .expect("3.8 drops the level with thinking off");
+    }
+
+    // The wire spelling is the templates' own; the OpenAI dialect's wider
+    // effort scale ("none"/"minimal"/"max"/...) does not parse here.
     #[test]
     fn a_reasoning_effort_outside_the_templates_spellings_is_refused() {
-        let text = r#"{ "items": [], "defaults": { "reasoning_effort": "high" } }"#;
+        let text = r#"{ "items": [], "defaults": { "reasoning_effort": "max" } }"#;
         let error = serde_json::from_str::<BatchRequest>(text)
             .expect_err("only the template's own spellings parse")
             .to_string();

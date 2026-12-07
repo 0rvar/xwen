@@ -24,7 +24,8 @@
 //!   added-vocabulary marker.
 //!
 //!   That last property does NOT come from the `special` flag in the
-//!   vocabulary file — the thinking and tool markers carry `special: false`.
+//!   vocabulary file — the thinking and tool markers carry `special: false`
+//!   in every vocabulary here but Qwen4's, which flags them.
 //!   `toktrie_hf_tokenizers` marks an added token special if that flag is set
 //!   OR its text is `<…>`-shaped, and every marker in this vocabulary is
 //!   angle-bracketed, so all 26 are covered. A future marker spelled without
@@ -57,7 +58,8 @@ use toktrie_hf_tokenizers::{ByteTokenizer, ByteTokenizerEnv};
 use crate::chat::ThinkingEntry;
 use crate::hub::VocabFamily;
 use crate::tokenizer::{
-    EMBEDDED_FLINT_TOKENIZER_JSON, EMBEDDED_TOKENIZER_JSON, LagunaTokenizer, Specials,
+    EMBEDDED_FLINT_TOKENIZER_JSON, EMBEDDED_QWEN4_TOKENIZER_JSON, EMBEDDED_TOKENIZER_JSON,
+    LagunaTokenizer, Specials,
 };
 
 /// Token trie + parser factory over the embedded vocabulary. Build once and
@@ -92,6 +94,23 @@ fn shared_flint() -> Result<Arc<ConstraintFactory>> {
             EMBEDDED_FLINT_TOKENIZER_JSON,
             tokenizer.specials().eog(),
             VocabFamily::Flint.logit_width(),
+        )
+    })
+}
+
+/// The process-wide factory over the embedded QWEN4 vocabulary, built on first
+/// use and kept. Reached only through [`for_tokenizer`], for the reason
+/// [`shared`] is. Its own trie and not the 3.6 one, although the two
+/// vocabularies agree on every base token's bytes: this file carries seven
+/// more markers, and the stop ids are read from its own specials.
+fn shared_qwen4() -> Result<Arc<ConstraintFactory>> {
+    static SHARED: SharedFactory = OnceLock::new();
+    shared_in(&SHARED, || {
+        let tokenizer = LagunaTokenizer::embedded_qwen4()?;
+        ConstraintFactory::new(
+            EMBEDDED_QWEN4_TOKENIZER_JSON,
+            tokenizer.specials().eog(),
+            VocabFamily::Qwen4.logit_width(),
         )
     })
 }
@@ -140,6 +159,8 @@ pub fn for_tokenizer(
                 (LagunaTokenizer::PADDED_VOCAB, shared)
             } else if std::ptr::eq(embedded, EMBEDDED_FLINT_TOKENIZER_JSON) {
                 (VocabFamily::Flint.logit_width(), shared_flint)
+            } else if std::ptr::eq(embedded, EMBEDDED_QWEN4_TOKENIZER_JSON) {
+                (VocabFamily::Qwen4.logit_width(), shared_qwen4)
             } else {
                 bail!(
                     "constrain: this tokenizer's embedded bytes are no vocabulary this build knows"

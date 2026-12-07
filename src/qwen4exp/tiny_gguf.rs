@@ -1061,40 +1061,173 @@ fn write_raw_gguf(path: &Path, kv: &[(String, Value)], tensors: &[RawEntry]) -> 
 /// whose quantized planes are not a whole number of blocks wide is refused here
 /// rather than written out.
 pub(crate) fn write_tiny_qwen4exp_mixed(path: &Path, geo: &TinyGeometry) -> Result<()> {
+    let planes = tensor_specs(geo)
+        .into_iter()
+        .map(|spec| {
+            let dtype = mixed_stored_dtype(&spec.name);
+            Plane::of(spec, dtype)
+        })
+        .collect();
+    write_planes(path, geo, planes)
+}
+
+/// One tensor on its way into a raw-written file: its values, already final,
+/// and the dtype it is stored at.
+struct Plane {
+    name: String,
+    dims: Vec<usize>,
+    values: Vec<f32>,
+    dtype: StoredDtype,
+}
+
+impl Plane {
+    fn of(spec: Spec, dtype: StoredDtype) -> Self {
+        Self {
+            values: spec.values(),
+            name: spec.name,
+            dims: spec.dims,
+            dtype,
+        }
+    }
+}
+
+/// Packs each plane at its dtype and writes the file. A plane whose row is not
+/// a whole number of its dtype's blocks is refused rather than written out.
+fn write_planes(path: &Path, geo: &TinyGeometry, planes: Vec<Plane>) -> Result<()> {
     let kv = metadata(geo);
     let mut entries = Vec::new();
-    for spec in tensor_specs(geo) {
-        let dtype = mixed_stored_dtype(&spec.name);
-        let row = *spec.dims.last().expect("every fixture tensor has a shape");
-        let data = match dtype {
+    for plane in planes {
+        let row = *plane.dims.last().expect("every fixture tensor has a shape");
+        let data = match plane.dtype {
             StoredDtype::Raw(RawDtype::Iq4Nl) => {
                 ensure!(
                     row.is_multiple_of(QK4_NL),
                     "{}: a {row}-wide row is not a whole number of {QK4_NL}-element IQ4_NL blocks",
-                    spec.name
+                    plane.name
                 );
-                quantize_iq4nl(&spec.values())
+                quantize_iq4nl(&plane.values)
             }
             StoredDtype::Ggml(d) => {
                 ensure!(
                     row.is_multiple_of(d.block_size()),
                     "{}: a {row}-wide row is not a whole number of {:?} blocks ({})",
-                    spec.name,
+                    plane.name,
                     d,
                     d.block_size()
                 );
-                QTensor::quantize(&spec.tensor()?, d)?.data()?.into_owned()
+                let t = Tensor::from_vec(plane.values, plane.dims.clone(), &Device::Cpu)?;
+                QTensor::quantize(&t, d)?.data()?.into_owned()
             }
-            StoredDtype::Raw(other) => bail!("{}: no packer for {other:?}", spec.name),
+            StoredDtype::Raw(other) => bail!("{}: no packer for {other:?}", plane.name),
         };
         entries.push(RawEntry {
-            name: spec.name,
-            dims: spec.dims,
-            type_id: ggml_type_id(dtype),
+            name: plane.name,
+            dims: plane.dims,
+            type_id: ggml_type_id(plane.dtype),
             data,
         });
     }
     write_raw_gguf(path, &kv, &entries)
+}
+
+/// The dtype ggml-org's Q8_0 conversion of Qwen4-35B-A3B stores `name` at, read
+/// out of that file's tensor table. `name` is the SEPARATE name of a plane the
+/// file stores merged, and both halves of a merged tensor answer alike.
+///
+/// It differs from the Unsloth Flash-Next mix ([`mixed_stored_dtype`]) in four
+/// ways that each reach a different loader arm: the routed experts are Q8_0,
+/// the `hc_ffn` and tail gates are BF16 where `hc_attn` is Q8_0 (the
+/// converter's `attn_` rule caught the latter), the injection heads are
+/// quantized with the down projection they are merged into, and
+/// `ssm_beta`/`ssm_alpha` and `ple_conv1d` are BF16.
+pub(crate) fn qwen4_stored_dtype(name: &str) -> StoredDtype {
+    let q8 = StoredDtype::Ggml(GgmlDType::Q8_0);
+    let bf16 = StoredDtype::Ggml(GgmlDType::BF16);
+    let plane = match name.strip_prefix("blk.") {
+        Some(rest) => rest.split_once('.').map_or(rest, |(_, plane)| plane),
+        None => name,
+    };
+    match plane {
+        "hc_attn_down.weight" | "hc_attn_inject.weight" | "hc_attn_up.weight" => q8,
+        "hc_ffn_down.weight"
+        | "hc_ffn_inject.weight"
+        | "hc_ffn_up.weight"
+        | "output_hc_down.weight"
+        | "output_hc_up.weight" => bf16,
+        "ssm_beta.weight" | "ssm_alpha.weight" | "ple_conv1d.weight" => bf16,
+        "ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight" => q8,
+        _ => mixed_stored_dtype(name),
+    }
+}
+
+/// Whether [`write_tiny_qwen4exp_qwen4`] stores the projections that read one
+/// input as the converter's merged `[a | b]` tensors or as separate ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    Merged,
+    Separate,
+}
+
+/// Writes the fixture at the dtypes of ggml-org's Qwen4-35B-A3B Q8_0 file
+/// ([`qwen4_stored_dtype`]) and, under [`Layout::Merged`], in its tensor layout:
+/// `attn_qkv_gate`, `ssm_beta_alpha` and `hc_{attn,ffn}_down_inject` each hold
+/// the rows of their `a` plane followed by the rows of their `b` plane.
+///
+/// The two layouts hold the same floats at the same dtypes, and a row-blocked
+/// dtype quantizes a row independently of its neighbours, so the two files
+/// carry byte-identical weights and a model loaded from either must compute the
+/// same thing. `geo` must be block-friendly ([`TinyGeometry::quantizable`]).
+pub(crate) fn write_tiny_qwen4exp_qwen4(
+    path: &Path,
+    geo: &TinyGeometry,
+    layout: Layout,
+) -> Result<()> {
+    const MERGED: [(&str, &str, &str); 4] = [
+        ("attn_qkv_gate", "attn_qkv", "attn_gate"),
+        ("ssm_beta_alpha", "ssm_beta", "ssm_alpha"),
+        ("hc_attn_down_inject", "hc_attn_down", "hc_attn_inject"),
+        ("hc_ffn_down_inject", "hc_ffn_down", "hc_ffn_inject"),
+    ];
+    let mut planes: Vec<Plane> = tensor_specs(geo)
+        .into_iter()
+        .map(|spec| {
+            let dtype = qwen4_stored_dtype(&spec.name);
+            Plane::of(spec, dtype)
+        })
+        .collect();
+    if layout == Layout::Merged {
+        for il in 0..geo.n_layer {
+            for (merged, a, b) in MERGED {
+                let name = |plane: &str| format!("blk.{il}.{plane}.weight");
+                let Some(ia) = planes.iter().position(|p| p.name == name(a)) else {
+                    continue;
+                };
+                let pb = {
+                    let ib = planes
+                        .iter()
+                        .position(|p| p.name == name(b))
+                        .expect("a merged pair is written together");
+                    planes.remove(ib)
+                };
+                let ia = if planes[ia].name == name(a) {
+                    ia
+                } else {
+                    ia - 1
+                };
+                let pa = &mut planes[ia];
+                ensure!(
+                    pa.dtype == pb.dtype && pa.dims[1] == pb.dims[1],
+                    "{} and {} cannot share a tensor",
+                    pa.name,
+                    pb.name
+                );
+                pa.name = name(merged);
+                pa.dims[0] += pb.dims[0];
+                pa.values.extend(pb.values);
+            }
+        }
+    }
+    write_planes(path, geo, planes)
 }
 
 #[cfg(test)]

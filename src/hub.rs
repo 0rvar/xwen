@@ -129,6 +129,19 @@ pub enum Model {
     /// attention, 35 of them sliding at window 513, so a conversation's state
     /// is its 14 full layers' KV rows plus 35 fixed-size rings. Ships no drafter.
     Flint,
+    /// Qwen4-35B-A3B (`qwen4exp`), as ggml-org's Q8_0 conversion: the
+    /// Flash-Next graph at the 35B-A3B's size. 40 layers at hidden 2048, 256
+    /// routed experts of 512 with eight used, four hyper-connection streams at
+    /// rank 256, QSA attention on every fourth layer and a 128-wide PLE n-gram
+    /// table on layer 1. A gguf-split set of three, whose first shard holds
+    /// the metadata alone.
+    ///
+    /// The first file here that stores MERGED projections
+    /// (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`), which
+    /// [`crate::gguf`] presents as the halves every loader already asks for.
+    /// Not fetched inside a request and not drafted for
+    /// ([`Model::auto_fetch`], [`Model::supports_drafting`]).
+    Qwen4_35BA3B,
 }
 
 /// Which tokenizer vocabulary a checkpoint speaks — see
@@ -158,6 +171,15 @@ pub enum VocabFamily {
     /// compiled into the binary (reference/flint/tokenizer.json), because the
     /// checkpoint ships as a GGUF and a GGUF carries no `tokenizer.json`.
     Flint,
+    /// Qwen4 — 248320 ids padded, real tokens to 248076. The Qwen 3.6 base
+    /// vocabulary, merge table and marker ids, and still a family of its own,
+    /// because the same text does not encode to the same ids: this tokenizer
+    /// ignores merges for a pre-token that is a whole vocabulary entry and
+    /// applies no NFC normalizer, where 3.6 does neither. A prompt encoded with
+    /// the other family's tokenizer runs and reads as a slightly different
+    /// prompt, with no error. The tokenizer is compiled into the binary
+    /// (reference/qwen4/tokenizer.json) for the reason Flint's is.
+    Qwen4,
 }
 
 impl VocabFamily {
@@ -184,13 +206,16 @@ impl VocabFamily {
             // `vocab_size` in Flint's `config.json` and the row count of its
             // `output.weight`: unpadded, so the mask and the tokenizer agree.
             VocabFamily::Flint => 150_144,
+            // `vocab_size` in Qwen4's `config.json`: the 3.6 width, with the
+            // same padded tail past the last added token.
+            VocabFamily::Qwen4 => 248_320,
         }
     }
 }
 
 /// Every checkpoint this build knows, in the order surfaces that enumerate them
 /// (`/v1/models`, an unknown-model error's list of valid names) print them.
-pub const MODELS: [Model; 12] = [
+pub const MODELS: [Model; 13] = [
     Model::Qwen27B,
     Model::Qwen35BA3B,
     Model::Qwen35BA3BUncensored,
@@ -203,6 +228,7 @@ pub const MODELS: [Model; 12] = [
     Model::QwenImage21Encoder,
     Model::QwenImage21,
     Model::Flint,
+    Model::Qwen4_35BA3B,
 ];
 
 /// The hub coordinates of one checkpoint: the repo, the Q4_K_M target (the
@@ -502,6 +528,53 @@ const QWEN_38_27B: Checkpoint = Checkpoint {
         p_min: 0.7,
     }),
     geometry: DENSE_27B_GEOMETRY,
+    format: Format::Gguf,
+};
+
+/// Qwen4-35B-A3B, the second `qwen4exp` checkpoint: `ggml-org/Qwen4-35B-A3B-GGUF`
+/// at Q8_0, the repo the release announcement points llama.cpp users at (Qwen
+/// published no GGUF of its own). `general.file_type` 7.
+///
+/// Three shards, and the first carries no tensor at all: the metadata and the
+/// tokenizer, 10.9 MB. Nearly a quarter of the 49.0 GB is not Q8_0 and never
+/// reaches the device: the PLE n-gram table, `[128, 160003584]` at IQ4_NL,
+/// 11.5 GB, mapped and read a row at a time.
+///
+/// No drafter is registered. The release ships an MTP block
+/// (`mtp-Qwen4-35B-A3B-*.gguf`), which this graph has no verify seam for yet.
+const QWEN4_35B_A3B: Checkpoint = Checkpoint {
+    repo: "ggml-org/Qwen4-35B-A3B-GGUF",
+    files: &[
+        "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+        "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+        "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+    ],
+    full_name: "Qwen4-35B-A3B",
+    arch: Arch::Qwen4Exp,
+    model_size: "49.00 GB",
+    drafter: None,
+    // 40 layers, full attention every fourth. The ssm keys mislead as they do
+    // everywhere: `group_count` 16 is K-heads, `time_step_rank` 32 is V-heads,
+    // `state_size` 128 is the head dim.
+    geometry: CacheGeometry {
+        full_attn_layers: 10,
+        linear_layers: 30,
+        n_kv_head: 2,
+        head_dim: 256,
+        linear_k_heads: 16,
+        linear_v_heads: 32,
+        linear_head_dim: 128,
+        conv_kernel: 4,
+        swa_layers: 0,
+        swa_window: 0,
+        extras: Some(Qwen4ExpCaches {
+            indexer_head_dim: 128,
+            indexer_compress_ratio: 4,
+            ple_layers: 1,
+            ple_conv_cols: 9,
+            ple_conv_width: 4 * 2048,
+        }),
+    },
     format: Format::Gguf,
 };
 
@@ -843,6 +916,7 @@ impl Model {
             Model::QwenImage21Encoder => &QWEN_IMAGE_21_ENCODER,
             Model::QwenImage21 => &QWEN_IMAGE_21,
             Model::Flint => &FLINT,
+            Model::Qwen4_35BA3B => &QWEN4_35B_A3B,
         }
     }
 
@@ -930,7 +1004,8 @@ impl Model {
             | Model::Qwen38FlashNext
             | Model::ZImageTurbo
             | Model::QwenImage21
-            | Model::Flint => None,
+            | Model::Flint
+            | Model::Qwen4_35BA3B => None,
         }
     }
 
@@ -985,6 +1060,7 @@ impl Model {
             | Model::QwenImage21
             | Model::Flint => 262_144,
             Model::Qwen34B | Model::ZImageTurboEncoder | Model::ZImageTurbo => 40_960,
+            Model::Qwen4_35BA3B => 1_048_576,
         }
     }
 
@@ -1002,6 +1078,7 @@ impl Model {
             | Model::Qwen35BA3BUncensored
             | Model::Qwen3827B
             | Model::Qwen38FlashNext => VocabFamily::Qwen36,
+            Model::Qwen4_35BA3B => VocabFamily::Qwen4,
             Model::Qwen34B
             | Model::Qwen34BInstruct2507
             | Model::ZImageTurboEncoder
@@ -1068,6 +1145,7 @@ impl Model {
                 crate::chat::ChatDialect::Qwen36
             }
             Model::Qwen3827B | Model::Qwen38FlashNext => crate::chat::ChatDialect::Qwen38,
+            Model::Qwen4_35BA3B => crate::chat::ChatDialect::Qwen4,
             // The encoder renders the base template: Z-Image's own
             // `tokenizer_config.json` carries Qwen3-4B's chat template
             // character for character, and the pipeline renders one user turn
@@ -1110,7 +1188,7 @@ impl Model {
     pub const fn recommended_presence_penalty(self, thinking: bool) -> f64 {
         match self {
             Model::Qwen35BA3B | Model::Qwen35BA3BUncensored => 1.5,
-            Model::Qwen27B | Model::Qwen3827B | Model::Qwen38FlashNext => {
+            Model::Qwen27B | Model::Qwen3827B | Model::Qwen38FlashNext | Model::Qwen4_35BA3B => {
                 if thinking {
                     0.0
                 } else {
@@ -1175,6 +1253,8 @@ impl Model {
             Model::QwenImage21Encoder | Model::QwenImage21 => false,
             // 23.4 GB, and a new architecture: fetched when an operator names it.
             Model::Flint => false,
+            // 49.0 GB: listed and selectable when it is in the cache.
+            Model::Qwen4_35BA3B => false,
         }
     }
 
@@ -1218,7 +1298,8 @@ impl Model {
             | Model::Qwen35BA3B
             | Model::Qwen35BA3BUncensored
             | Model::Qwen3827B
-            | Model::Qwen38FlashNext => None,
+            | Model::Qwen38FlashNext
+            | Model::Qwen4_35BA3B => None,
             // Every layer is softmax attention, and both kinds of cache it
             // holds (the full layers' rows, the sliding layers' rings) already
             // had snapshot, rewind, page-out and disk images.
@@ -1319,7 +1400,8 @@ impl Model {
             | Model::ZImageTurbo
             | Model::QwenImage21Encoder
             | Model::QwenImage21
-            | Model::Flint => false,
+            | Model::Flint
+            | Model::Qwen4_35BA3B => false,
         }
     }
 
@@ -1358,7 +1440,8 @@ impl Model {
             | Model::ZImageTurbo
             | Model::QwenImage21Encoder
             | Model::QwenImage21
-            | Model::Flint => false,
+            | Model::Flint
+            | Model::Qwen4_35BA3B => false,
         }
     }
 
@@ -1819,6 +1902,7 @@ impl std::fmt::Display for Model {
             Model::QwenImage21Encoder => "qwen-image-2.1-encoder",
             Model::QwenImage21 => "qwen-image-2.1",
             Model::Flint => "flint",
+            Model::Qwen4_35BA3B => "qwen4-35b",
         })
     }
 }
@@ -1869,6 +1953,8 @@ pub const ALIASES: &[(&str, Model)] = &[
     ("qwen-image-2.1-encoder", Model::QwenImage21Encoder),
     ("qwen-image-2.1", Model::QwenImage21),
     ("flint", Model::Flint),
+    ("qwen4-35b", Model::Qwen4_35BA3B),
+    ("qwen4-35b-a3b", Model::Qwen4_35BA3B),
 ];
 
 /// The aliases [`Model`]'s `FromStr` answers to, one per checkpoint, in
@@ -2439,6 +2525,67 @@ mod tests {
             delta_net + 9 * 10240 * 4
         );
         assert_eq!(Model::Qwen38FlashNext.snapshot_bytes(), 118_038_528);
+
+        // Qwen4-35B-A3B is the same graph at 10 full-attention layers and 30
+        // DeltaNet layers of 32 V-heads over a conv width of 8192.
+        assert_eq!(Model::Qwen4_35BA3B.kv_bytes_per_token(), 10 * 2688);
+        assert_eq!(
+            Model::Qwen4_35BA3B.snapshot_bytes(),
+            30 * (3 * 8192 + 32 * 128 * 128) * 4 + 9 * 8192 * 4
+        );
+    }
+
+    /// The second qwen4exp checkpoint is registered beside the first, on the
+    /// same gates, and is told apart from it by the name its file carries: the
+    /// architecture alone names Flash-Next (`Arch::model`), so a Qwen4 file
+    /// that lost its name would run as an assumed Flash-Next, never the
+    /// reverse.
+    #[test]
+    fn the_qwen4_checkpoint_is_registered_on_the_flash_next_gates() {
+        let m = Model::Qwen4_35BA3B;
+        assert_eq!(m.arch(), Arch::Qwen4Exp);
+        assert_eq!(m.full_name(), "Qwen4-35B-A3B");
+        assert_eq!(m.to_string(), "qwen4-35b");
+        assert_eq!(m.repo(), "ggml-org/Qwen4-35B-A3B-GGUF");
+        assert_eq!(m.trained_context(), 1_048_576);
+        assert!(m.servable() && !m.auto_fetch() && !m.supports_drafting());
+        assert!(!m.draft_default_on());
+        assert_eq!(m.drafter_kind(), None);
+        assert_ne!(Model::default(), m);
+        assert_eq!(Arch::Qwen4Exp.model(), Some(Model::Qwen38FlashNext));
+        // The 3.8 card: the penalty is for the non-thinking mode alone.
+        assert_eq!(m.recommended_presence_penalty(true), 0.0);
+        assert_eq!(m.recommended_presence_penalty(false), 1.5);
+
+        let shard = Path::new("Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf");
+        assert_eq!(
+            Model::identify(Arch::Qwen4Exp, Some("Qwen4-35B-A3B"), Some(shard)),
+            Some(m)
+        );
+        // The file name alone is enough, and so is the name alone.
+        assert_eq!(Model::identify(Arch::Qwen4Exp, None, Some(shard)), Some(m));
+        assert_eq!(
+            Model::identify(Arch::Qwen4Exp, Some("Qwen4-35B-A3B"), None),
+            Some(m)
+        );
+        // Flash-Next still identifies as itself under both of its spellings,
+        // and neither name reaches the other entry.
+        for name in ["Qwen3.8 Flash Next", "Qwen3.8-Flash-Next"] {
+            assert_eq!(
+                Model::identify(Arch::Qwen4Exp, Some(name), None),
+                Some(Model::Qwen38FlashNext)
+            );
+        }
+        // A name is read within its architecture: the 3.6 35B-A3B is a
+        // different graph, and a qwen4exp file named after it is nobody's.
+        assert_eq!(
+            Model::identify(Arch::Qwen4Exp, Some("Qwen3.6-35B-A3B"), None),
+            None
+        );
+        assert_eq!(
+            Model::identify(Arch::Moe, Some("Qwen4-35B-A3B"), None),
+            None
+        );
     }
 
     /// The two remaining capability gates on the qwen4exp checkpoint, and the
@@ -2674,25 +2821,28 @@ mod tests {
         }
     }
 
-    /// The split checkpoint's hub coordinates: four shards named the way
+    /// The split checkpoints' hub coordinates: every shard named the way
     /// `gguf::open` expects to find their siblings, with `file()` handing back
     /// the first — the only one the loader is ever opened on.
     #[test]
     fn the_split_checkpoint_names_every_shard_in_order() {
-        let files = Model::Qwen38FlashNext.files();
-        assert_eq!(files.len(), 4);
-        assert_eq!(Model::Qwen38FlashNext.file(), files[0]);
-        for (i, file) in files.iter().enumerate() {
-            assert!(
-                file.ends_with(&format!("-{:05}-of-00004.gguf", i + 1)),
-                "shard {i} is named {file}"
-            );
+        let split = [(Model::Qwen38FlashNext, 4), (Model::Qwen4_35BA3B, 3)];
+        for (model, count) in split {
+            let files = model.files();
+            assert_eq!(files.len(), count, "{model:?}");
+            assert_eq!(model.file(), files[0]);
+            for (i, file) in files.iter().enumerate() {
+                assert!(
+                    file.ends_with(&format!("-{:05}-of-{count:05}.gguf", i + 1)),
+                    "{model:?} shard {i} is named {file}"
+                );
+            }
         }
         // Every other GGUF checkpoint is one file, and `file()` is that file.
         // A safetensors set is many files by nature and is covered by
         // `the_qwen3_entries_name_every_file_of_their_set`.
         for model in MODELS {
-            if model != Model::Qwen38FlashNext && model.is_gguf() {
+            if split.iter().all(|(s, _)| *s != model) && model.is_gguf() {
                 assert_eq!(model.files(), &[model.file()], "{model:?}");
             }
         }
@@ -2805,15 +2955,16 @@ mod tests {
         assert!(!crate::serve::checkpoint_selectable(
             Model::ZImageTurboEncoder
         ));
-        // Nothing else moved family: the Qwen GGUF checkpoints still speak the
-        // 3.6 vocabulary, which is what makes this a checkpoint property worth
-        // keying a tokenizer on rather than a constant. Flint is a GGUF with a
-        // vocabulary of its own.
+        // Nothing else moved family: the Qwen 3.6 and 3.8 GGUF checkpoints
+        // speak the 3.6 vocabulary, which is what makes this a checkpoint
+        // property worth keying a tokenizer on rather than a constant. Flint is
+        // a GGUF with a vocabulary of its own, and Qwen4-35B-A3B shares its
+        // architecture with Flash-Next and its tokenizer with nothing.
         for model in MODELS.into_iter().filter(|m| m.is_gguf()) {
-            let want = if model.arch() == Arch::Flint {
-                VocabFamily::Flint
-            } else {
-                VocabFamily::Qwen36
+            let want = match model {
+                Model::Flint => VocabFamily::Flint,
+                Model::Qwen4_35BA3B => VocabFamily::Qwen4,
+                _ => VocabFamily::Qwen36,
             };
             assert_eq!(model.vocab_family(), want, "{model:?}");
         }

@@ -592,9 +592,11 @@ pub struct ServeSettings {
     /// `None` is uncapped.
     pub thinking_budget: Option<usize>,
     /// The template `reasoning_effort` rendered when a request names none, or
-    /// `None` for the template's own default (xhigh). A system-preamble knob of
-    /// Qwen 3.8's chat template — inert on the 3.6 checkpoints, whose template
-    /// has no such parameter, which is why serving one is not a config error.
+    /// `None` for the template's own default (xhigh on Qwen 3.8, high on
+    /// Qwen4). A system-preamble knob of those two chat templates, each of
+    /// which renders the nearest level it has — inert on the 3.6 checkpoints,
+    /// whose template has no such parameter, which is why serving one is not a
+    /// config error.
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Server-wide sampling defaults for requests that omit a value, or `None`
     /// for the per-request mode default (`SamplerOptions::recommended`): the
@@ -1666,11 +1668,13 @@ force = {think_force}
 # over this; 0 is uncapped.
 default_budget = {think_budget}
 
-# Reasoning-effort level rendered into Qwen 3.8's chat template when a request
-# names none: "low", "medium" or "xhigh" (the template's own default). A
-# system-preamble instruction only — no token-budget semantics — and inert on
-# the 3.6 checkpoints, whose template has no such parameter. A request's own
-# reasoning_effort wins over this.
+# Reasoning-effort level rendered into the Qwen 3.8 and Qwen4 chat templates
+# when a request names none: "low", "medium", "high" or "xhigh". Unset, each
+# template renders its own default (xhigh on 3.8, high on Qwen4); a level one
+# of them lacks renders as its nearest ("high" is xhigh on 3.8, "medium" is
+# high on Qwen4). A system-preamble instruction only — no token-budget
+# semantics — and inert on the 3.6 checkpoints, whose template has no such
+# parameter. A request's own reasoning_effort wins over this.
 # effort = "xhigh"
 
 [sampling]
@@ -2845,13 +2849,22 @@ mod tests {
             ]
         );
 
-        // A level neither the template nor the flag defines is refused, naming
-        // the side it came from.
+        // `high` is Qwen4's level, legal here whatever the server serves: a
+        // template without it renders its nearest.
+        let cli = CliOverrides {
+            reasoning_effort: Some("high".into()),
+            ..model_only()
+        };
+        let (settings, _) = resolve(&file, None, &cli).unwrap();
+        assert_eq!(settings.reasoning_effort, Some(ReasoningEffort::High));
+
+        // A level no template defines is refused, naming the side it came
+        // from.
         let err = resolve(
             &file,
             None,
             &CliOverrides {
-                reasoning_effort: Some("high".into()),
+                reasoning_effort: Some("max".into()),
                 ..model_only()
             },
         )

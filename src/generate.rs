@@ -1485,11 +1485,19 @@ impl Generator {
                 format!("reading this checkpoint's own tokenizer {}", path.display())
             }),
             // A GGUF carries no tokenizer.json; the binary embeds one per GGUF
-            // vocabulary, chosen by the file's architecture.
-            None => match source.config()?.arch {
-                crate::config::Arch::Flint => LagunaTokenizer::embedded_flint(),
-                _ => LagunaTokenizer::embedded(),
-            },
+            // vocabulary. Which one follows the identity that decides the chat
+            // dialect, so a file nothing identifies gets the tokenizer of the
+            // checkpoint it is run as.
+            None => {
+                let cfg = source.config()?;
+                let model = source.identify(&cfg, None, "")?.model();
+                LagunaTokenizer::embedded_for(model.vocab_family())?.with_context(|| {
+                    format!(
+                        "{model} ships its tokenizer.json beside its weights and {} has none",
+                        source.path().display()
+                    )
+                })
+            }
         }
     }
 
@@ -4572,6 +4580,46 @@ mod tests {
         let overridden = Generator::load_tokenizer(&source, Some(&override_path))
             .expect("an explicit tokenizer path");
         assert_eq!(overridden.specials().im_end, Some(151645));
+    }
+
+    /// The two `qwen4exp` checkpoints run one graph over one id space with two
+    /// tokenizers. A file that names itself Qwen4-35B-A3B gets the Qwen4 one,
+    /// Flash-Next and a file that names nothing get the 3.6 one.
+    #[test]
+    fn a_qwen4exp_file_gets_the_tokenizer_of_the_checkpoint_it_names() {
+        use crate::qwen4exp::tiny_gguf::{TinyGeometry, write_tiny_qwen4exp};
+        let dir = std::env::temp_dir().join(format!("xwen_tok_pick_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Qwen 3.6 normalizes to NFC and Qwen4 does not, so a decomposed
+        // spelling is one the two encode differently.
+        let probe = "cafe\u{301} nai\u{308}ve";
+        let qwen36 = LagunaTokenizer::embedded().unwrap().encode(probe).unwrap();
+        let qwen4 = LagunaTokenizer::embedded_qwen4()
+            .unwrap()
+            .encode(probe)
+            .unwrap();
+        assert_ne!(
+            qwen36, qwen4,
+            "the probe does not tell the tokenizers apart"
+        );
+
+        for (name, want) in [
+            ("Qwen4-35B-A3B", &qwen4),
+            ("Qwen3.8 Flash Next", &qwen36),
+            ("Somebody's finetune", &qwen36),
+        ] {
+            let geo = TinyGeometry {
+                general_name: name.to_string(),
+                ..TinyGeometry::default()
+            };
+            let path = dir.join(format!("{}.gguf", name.len()));
+            write_tiny_qwen4exp(&path, &geo).unwrap();
+            let source =
+                crate::checkpoint::CheckpointSource::open(&path, &Device::Cpu, None).unwrap();
+            let tok = Generator::load_tokenizer(&source, None).unwrap();
+            assert_eq!(&tok.encode(probe).unwrap(), want, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Drive `accept_drafts` with a fixed list of "target samples", tracking how

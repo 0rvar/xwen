@@ -125,7 +125,8 @@ impl SamplerOptions {
             | Model::Qwen35BA3B
             | Model::Qwen35BA3BUncensored
             | Model::Qwen3827B
-            | Model::Qwen38FlashNext => Self::recommended(thinking),
+            | Model::Qwen38FlashNext
+            | Model::Qwen4_35BA3B => Self::recommended(thinking),
             Model::Qwen34B | Model::ZImageTurboEncoder | Model::ZImageTurbo => Self {
                 temperature: if thinking { 0.6 } else { 0.7 },
                 top_p: if thinking { 0.95 } else { 0.80 },

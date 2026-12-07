@@ -590,7 +590,10 @@ fn main() -> Result<()> {
     };
     let source = CheckpointSource::open(&path, &device, named)?;
     let cfg = source.config()?;
-    source.identify(&cfg, named, "--model")?;
+    let family = source
+        .identify(&cfg, named, "--model")?
+        .model()
+        .vocab_family();
     // The checkpoint's own tokenizer, when it ships one (a safetensors set);
     // captured before the load consumes the source.
     let checkpoint_tokenizer = source.tokenizer_path().map(std::path::Path::to_path_buf);
@@ -626,6 +629,7 @@ fn main() -> Result<()> {
             vocab,
             &corpus,
             checkpoint_tokenizer.as_deref(),
+            family,
         );
     }
 
@@ -670,17 +674,17 @@ fn run_ppl(
     vocab: usize,
     corpus: &std::path::Path,
     checkpoint_tokenizer: Option<&std::path::Path>,
+    family: xwen::hub::VocabFamily,
 ) -> Result<()> {
     // The flag, else the checkpoint's own tokenizer.json (a safetensors set
     // ships one and it is a different vocabulary from the embedded Qwen 3.6
-    // one), else the embedded tokenizer — the rule `Generator::load` applies.
+    // one), else the tokenizer embedded for the checkpoint's vocabulary — the
+    // rule `Generator::load` applies.
     let tokenizer = match (cli.tokenizer.as_deref(), checkpoint_tokenizer) {
         (Some(path), _) | (None, Some(path)) => LagunaTokenizer::from_file(path)
             .with_context(|| format!("loading tokenizer {}", path.display()))?,
-        (None, None) if model.config().arch == xwen::config::Arch::Flint => {
-            LagunaTokenizer::embedded_flint()?
-        }
-        (None, None) => LagunaTokenizer::embedded()?,
+        (None, None) => LagunaTokenizer::embedded_for(family)?
+            .context("this checkpoint ships its tokenizer.json beside its weights")?,
     };
     let text = std::fs::read_to_string(corpus)
         .with_context(|| format!("reading corpus {}", corpus.display()))?;
