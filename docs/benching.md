@@ -16,6 +16,12 @@ already cost this project or laguna a wrong number. The figures themselves live 
   `pgrep` guard matches any command line containing `target/release/xwen`, so a `--bin`
   naming a worktree build makes the harness itself look like a running model process to
   every other bench on the machine.
+- **`longctx.ts` on Qwen4-35B-A3B needs its own `llama-tokenize`.** The harness counts
+  tokens with the main pin's binary, which cannot read that GGUF (merged tensors, the
+  `qwen4` pre-tokenizer). `XWEN_LONGCTX_TOKENIZE` names another one:
+  `reference/llama.cpp-qwen4/build/bin/llama-tokenize`. `/tmp/longctx` has to exist
+  before the first run. The harness reserves 1024 positions over the prompt, so the
+  longest prompt under the 262,144 cap is about 258k tokens.
 - **Take the GPU lock.** `/tmp/xwen-gpu.lock` is how concurrent agents on this machine
   take turns: wait until `pgrep` is clear AND the file is absent, write your name into
   it, run, delete it. `longctx.ts` does this per run rather than per sweep, so a long

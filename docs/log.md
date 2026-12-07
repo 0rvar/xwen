@@ -4,6 +4,23 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-07 — Qwen4-35B-A3B's first figures: 76.3-76.6 tok/s decode, 2776-2792 prefill at 3851
+
+Measurement only, on a pinned build of
+[0cd7a8b](https://github.com/0rvar/xwen/commit/0cd7a8b), `pmset -g` reading
+` lowpowermode         2`. Plain decode is 76.3-76.6 tok/s at 596 tokens, 72.5-72.6 at
+3851 and 66.7 at 258,057. Prefill is 2776-2792 tok/s at 3851, 1213 at 64k and 848 at
+258k. A token reads 4.13 GB of weights, so the bytes-only ceiling is 130-137 tok/s and
+decode runs at 56-59% of it. The hyper-connection split path is 567 of the token's 1294
+dispatches and about 4.6 ms of GPU time for 1.5 ms of bytes, which makes the fused gate
+at this model's carrier the first lever, estimated at +24-30%. Prefill runs 15.4 TFLOP/s
+end to end with attention, the candle f32 gemms and the strided copies off the tensor
+gemm. Two candidates are refuted: the Q8_0 head is byte-bound at 597 GB/s, and a
+per-checkpoint chunk or taper buys nothing. unsloth has re-converted the MTP sidecar
+from Qwen's 12-07 weights.
+[Record](records/qwen4-35b-perf-baseline.md), [figures](perf-state.md),
+[decisions](decisions/qwen4.md).
+
 ## 2026-12-07 — Qwen4-35B-A3B's review findings fixed and its replay gate settled
 
 Five reviewers read d0e4d77 and

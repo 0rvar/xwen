@@ -1214,7 +1214,14 @@ target/release/logits-dump --model qwen4-35b --moe-impl fused --all-positions \
   --ids <ids file> --out <prefix>.xwen
 reference/llama.cpp-qwen4/build/bin/llama-logits-all --model <shard 1> \
   --ids <ids file> --out <prefix>.oracle -ngl 999
+bun scripts/qwen4-logits-compare.ts <prefix>.oracle <prefix>.xwen --split 2048
 ```
+
+The first prefix is the reference side. `--split 2048` reports the positions below the
+indexer's budget and the ones above it as two rows; without it there is one row. The
+script reads the dumps a row at a time, a 3851-token dump being 3.8 GB a side. For the
+witness row run `llama-logits-all` again with `-ngl 0` into `<prefix>.oraclecpu` and
+compare the two oracle dumps. A perf lever re-runs this beside the replay gate.
 
 The bar is the Flint one: at least as close to llama.cpp Metal as llama.cpp's own CPU
 backend is on the same ids. Measured 2026-12-07, hard meaning a mismatch past a 1.0 logit
@@ -1233,9 +1240,10 @@ The second fixture is the one that crosses the indexer's 2048-token budget, wher
 selection starts deciding something, and xwen is as close above it as below. The same
 rows at `XWEN_PREFILL_CHUNK=512` and `256` and on the forced sparse-tile route
 (`XWEN_QSA_SPARSE_MIN_KV=2048`) are in the record, with a 189-id prompt carrying the
-audio specials 248070-248076. These comparisons are a hand run: the comparison script and
-the dumps are scratch under `tmp/qwen4-1b/` and not in the tree, so the committed gate
-is the replay below.
+audio specials 248070-248076. These comparisons are a hand run. The comparison script is
+`scripts/qwen4-logits-compare.ts` since the perf baseline; the dumps are scratch and not
+in the tree, and nothing asserts on the script's output, so the committed gate is the
+replay below.
 
 **Which control arms are real.** On this checkpoint `XWEN_QSA_CLASSIC=1`,
 `XWEN_QSA_HOST_MASK=1` and `XWEN_HC_GATE_CLASSIC=1` are bit-identical to the default, and

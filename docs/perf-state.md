@@ -43,6 +43,8 @@ reasoning behind the choice that produced it lives in [decisions](decisions.md).
 | Qwen3.8-27B | prefill | no figure of its own; it runs the dense 27B graph | | |
 | Flint | plain decode, short / @3654 / @38,024 | 122.7-134.1 / 121.0-127.0 / 77.6-94.4 tok/s; detail below, "Flint, a design target with no figure yet" | 2026-10-26, 91ef40a, shared machine | `lowpowermode         2` |
 | Flint | prefill @3654 / @38,024 | 2817-2891 / 1067-1415 tok/s (chunk 2048) | 2026-10-26, 91ef40a, shared machine | `lowpowermode         2` |
+| Qwen4-35B-A3B | plain decode @596 / @3851 / @131,411 | 76.3-76.6 / 72.5-72.6 / 69.8 tok/s; detail below, "Qwen4-35B-A3B, a design target with no figure yet" | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
+| Qwen4-35B-A3B | prefill @880 / @3851 / @131,411 | 2681-2695 / 2776-2792 / 1018 tok/s (chunk 2048) | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
 | Qwen3.8-Flash-Next | plain decode @596 | 52.9 tok/s | 2026-09-06, 24c4069; its `XWEN_ROUTER_MV_CLASSIC` arm read 50.5 in the same rounds, so +4.8%, ahead in all three | not recorded |
 | Qwen3.8-Flash-Next | plain decode by context | 46 tok/s below the 2048 indexer budget, 44-45 at 3.8k-32k | 2026-08-30, after the QSA block-key cache, fused gather and device-side selection | `powermode 0` |
 | Qwen3.8-Flash-Next | plain decode, 2..8-token forwards | 149.7 tok/s at chunk 8, 108.9 at 4, 68.1 at 2; the `XWEN_HC_GATE_CLASSIC` arm read 93.2 / 69.5 / 38.6, so +57-76% | 2026-09-06, every forward forced to n tokens with `XWEN_PREFILL_CHUNK` | not recorded |
@@ -544,28 +546,93 @@ wall; both are ranked in the record and ledgered in [TODO.md](../TODO.md).
 
 ## Qwen4-35B-A3B, a design target with no figure yet
 
-Qwen4-35B-A3B at Q8_0 is a tok/s target as of 2026-12-07 (decisions.md "Qwen4-35B-A3B is
-a design target"), and **no figure is fitted yet**. What exists are observations from the
-correctness arc, on an unpinned build with `pmset -g` reading ` lowpowermode         2`:
+The heading is older than the figures and stays as written, since headings are never
+renamed. Qwen4-35B-A3B at Q8_0 is a tok/s target as of 2026-12-07 (decisions.md
+"Qwen4-35B-A3B is a design target"), and its first figures were measured the same day.
+There is no drafter wired, so every row is plain decode. Method, raw rounds and the
+profile are in [records/qwen4-35b-perf-baseline.md](records/qwen4-35b-perf-baseline.md).
 
-| Observation | Value |
-| --- | --- |
-| plain decode, 34-36 token prompt, 41 and 400 tokens | 77.2 tok/s printed, both runs |
-| prefill of 34 tokens | 0.12 s |
-| weights resident | 34.9 GB |
-| peak memory footprint beyond the mapped weights, `/usr/bin/time -l` | 10.6-11.7 GB |
+| Figure | Value, range over rounds | Rounds |
+| --- | --- | --- |
+| plain decode at 596 tokens, 256 tokens | 76.3-76.6 tok/s | 4 |
+| plain decode at 3851 tokens, 256 tokens | 72.5-72.6 tok/s | 2 |
+| prefill @596 | 2425-2440 tok/s | 4 |
+| prefill @880 | 2681-2695 tok/s | 3 |
+| prefill @3851, chunk 2048 | 2776-2792 tok/s | 4, plus 12 later base runs at a median of 2776.5 |
+| peak footprint beyond the mapped weights, `/usr/bin/time -l` | 11.67-11.74 GB at 596 tokens, 12.15-12.19 GB at 3851 | |
+| weights resident | 34.9 GB | |
 
-The footprint is the process counter's peak and not `footprint <pid>` on a live process.
-There is no drafter wired, so decode is plain. The fitted figures follow from the perf arc
-on the [TODO.md](../TODO.md) Front: plain decode short and at ~4k context and prefill at
-~4k, on a pinned binary. No ceiling is measured. Method and the rest of the observations
-are in [records/qwen4-35b-correctness.md](records/qwen4-35b-correctness.md).
+Long context, `scripts/longctx.ts` with a raw prompt and 192 tokens decoded:
+
+| Prompt tokens | Prefill tok/s | Prefill wall | Decode tok/s | Peak footprint |
+| --- | --- | --- | --- | --- |
+| 16,415 | 1901-1931 | 8.50-8.64 s | 70.6-71.0 | 10-11 GB |
+| 65,509 | 1213-1214 | 54.0 s | 69.8-69.9 | 15 GB |
+| 131,411 | 1018 | 129.1 s | 69.8 | 21 GB |
+| 258,057 | 848 | 304.2 s | 66.7 | 25 GB |
+
+The binary is a release build of an unmodified detached worktree at
+[0cd7a8b](https://github.com/0rvar/xwen/commit/0cd7a8b). `pmset -g` read
+` lowpowermode         2` at the start and mid-session; nothing beyond that line is
+claimed. One model process at a time under the GPU lock, 45-60 s idle between rounds,
+arms interleaved, a fresh process per run with `XWEN_BENCH=1`. The decode anchor drifted
+0.4% between the first and the last run (76.6 to 76.3). A recheck an hour later on the
+same binary, one run each, read 77.6 decode at 596 and 2805 prefill at 3851. These rows
+supersede the unpinned observations in
+[records/qwen4-35b-correctness.md](records/qwen4-35b-correctness.md) (77.2 tok/s printed
+on a 34-token prompt).
+
+How to read the rows:
+
+- **Decode is nearly flat with context**: -5% at 3851 tokens, which is the step past the
+  indexer's 2048-key budget (1450 dispatches a token against 1294), then -9% at 131k and
+  -13% at 258k against the short figure.
+- **The 131k and 258k rows are one kept run each**, after a discarded first run that
+  read 1.4% and 1.1% lower on prefill. 258,057 is as near the 262,144 cap as the harness
+  goes, since it reserves 1024 positions.
+- **The long-context footprint column is `footprint`, in whole GB**, and the short rows
+  are the process counter's peak. Neither includes the mapped weights.
+- **Time to first token is the prefill time** for a loaded model: 0.25 s at 596 tokens,
+  1.39 s at 3851, 8.5 s at 16k, 54 s at 64k. A cold CLI adds about 4 s of load, estimated
+  by subtraction.
+- **2048 is the right prefill chunk** at 3851 tokens (512 reads 1926-2086, 1024
+  2230-2391, 4096 2439-2617), and the taper past 49,152 costs nothing measurable at 64k
+  (decisions.md "The Q8_0 head and a per-checkpoint prefill chunk are REFUTED as levers").
+
+**Decode ceiling.** A token reads **4.13 GB of weights** by the tensor table plus about
+0.1 GB of state and KV. The streaming rate that session was 548-578 GB/s, so bytes are
+7.3-7.7 ms of the 13.07 ms token and the bytes-only ceiling is **130-137 tok/s**. Decode
+runs at 56-59% of it. The largest byte class is the FFN-side hyper-connection planes,
+671 MB a token, which are BF16 on disk and read as f32; read as 16-bit the token is
+3.90 GB and the ceiling **141-148 tok/s** (an estimate from the same rate). The ~5.5 ms
+above the bytes is mostly the hyper-connection path: 567 of the token's **1294
+dispatches** and about 4.6 ms of GPU time for 1.5 ms of bytes, because the fused gate
+never runs on this carrier and its small kernels sit on 1 to 32 threadgroups. A small
+dependent launch costs **1.85 µs** here, measured by a 556-dispatch A/B
+(`XWEN_MOE_GLUE_CLASSIC`, +1.03 ms at both context lengths). The experts read 407 GB/s
+and the GDN and attention gemvs 467, both under the streaming rate. CPU is 1.97 ms a
+token, so decode is not CPU-bound, and per-kernel GPU time sums to 1.07x the wall, so
+decode on this model is close to a serial sum of its kernels.
+
+**Prefill ceiling.** At 3851 tokens it runs **15.4 TFLOP/s end to end on 5.55 GFLOP a
+token**. The same work at the ~30 TFLOP/s the dense cooperative-tensor gemm reaches
+would be ~5400 tok/s, a derived compute ceiling and not a measured one, so prefill runs
+at about half of it. 41% of GPU time is already on the tensor gemm (routed experts 20%,
+GDN and attention projections with hc_ffn_up 15.5%, shared expert and hc_attn 5.4%).
+What is not: full attention on candle's steel kernel 13%, the GDN scan 11%, hc glue
+10%, candle f32 gemms 10% and strided copies with broadcast multiplies 6%. Q8_0 costs
+the expert gemm 3% against Q4_K on gate/up and nothing on down, isolated.
+
+The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
+"Levers, ranked".
 
 ## History
 
 Narrative, protocol and the tables that produced these figures live in the log and its
 records, not here:
 
+- [records/qwen4-35b-perf-baseline.md](records/qwen4-35b-perf-baseline.md), the
+  2026-12-07 first figures, both budgets and the ranked levers for Qwen4-35B-A3B.
 - [records/zimage-perf.md](records/zimage-perf.md), the 2026-09-07 tensor-gemm arc and the
   three 2026-09-08 arcs (rope and norm, flash attention, then the VAE conv path and the
   tensor-op attention kernel): the microbench that priced the step, the kernel-class A/B,

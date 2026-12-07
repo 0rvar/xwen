@@ -998,7 +998,9 @@ Traps that are silent:
   512 and 256 and on the forced sparse-tile route. Nothing longer is compared.
 - **MTP sidecars exist and none is wired.** ggml-org ships `mtp-Qwen4-35B-A3B-*.gguf`,
   each a full QSA and MoE layer with its own embedding and head. Qwen updated the MTP
-  weights on 2026-12-07 and every published sidecar predates that.
+  weights on 2026-12-07 and ggml-org's sidecars predate that; unsloth re-converted the
+  same day (`unsloth/Qwen4-35B-A3B-GGUF`, `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB), so
+  that is the file a drafting arc registers.
 
 ## The candle situation
 
@@ -1084,12 +1086,14 @@ bar, which is the shape a reference arm's test should have.
 
 [docs/perf-state.md](docs/perf-state.md) is the single source for current figures; these
 are the headlines. Plain decode as of 2026-09-06, both at 24c4069: **35B-A3B 127.0 tok/s**
-and **Flash-Next 52.9 at 596 tokens** (it ships no drafter, so it decodes plain). The
+and **Flash-Next 52.9 at 596 tokens** (it ships no drafter, so it decodes plain).
+**Qwen4-35B-A3B 76.3-76.6 at 596 tokens** and 72.5-72.6 at 3851 (2026-12-07, 0cd7a8b,
+plain, no drafter wired), against a bytes-only ceiling of 130-137. The
 dense pair as last fitted: **27B 24.8-25.3 plain, 37.5-38.2 drafted on code**
 (2026-08-08), **3.8-27B 23.7-24.8 plain, 34.4-35.7 drafted on code** (2026-08-15).
 Prefill: **35B 3081-3090 at 3803 tokens** and **Flash-Next 1140 at 3851** (2026-08-30 and
 2026-09-05), **Flash-Next 428-456 at 131424** (2026-09-06, sparse-tile attention; 231 that
-morning), the dense **27B 702 at 880 tokens** (2026-07-29; recorded as "at 925" until
+morning), **Qwen4-35B-A3B 2776-2792 at 3851** and 1018 at 131,411 (2026-12-07), the dense **27B 702 at 880 tokens** (2026-07-29; recorded as "at 925" until
 2026-09-06, which is the bench fixture's NAME and not its token count). Read a drafted or an A/B figure
 only against the arm measured in its own session.
 

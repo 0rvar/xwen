@@ -191,7 +191,10 @@ process.on("SIGINT", () => {
 
 // ------------------------------------------------------------------- prompts
 
-const tokenizeBin = join(repo, "reference/llama.cpp/build/bin/llama-tokenize");
+// A checkpoint whose GGUF the main pin cannot read (Qwen4-35B-A3B's merged tensors
+// and `qwen4` pre-tokenizer) names its own oracle checkout's binary here.
+const tokenizeBin =
+  process.env.XWEN_LONGCTX_TOKENIZE ?? join(repo, "reference/llama.cpp/build/bin/llama-tokenize");
 
 /** Token count of `text` under the GGUF's own vocab. A vocab-only load, ~0.4 s,
  *  so a few of these per prompt is cheaper than one wrong prefill. */

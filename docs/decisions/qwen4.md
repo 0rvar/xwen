@@ -194,3 +194,29 @@ documented and tested as the maximum of each embedded vocabulary's count in its 
 (Qwen 3.6 109, Qwen4 108, Flint 106), which keeps `feasible_think_budget`'s signature and
 leaves serve alone at the cost of being up to three tokens conservative on Flint
 (0cd7a8b, 2026-12-07).
+
+**The Q8_0 head and a per-checkpoint prefill chunk are REFUTED as levers on
+Qwen4-35B-A3B.** Both were candidates by reading after the correctness arc, and the
+baseline measured both on a pinned 0cd7a8b with `pmset -g` reading
+` lowpowermode         2`. The lm head gemv takes 0.91 ms a token for its 540 MB, which is
+597 GB/s, above the 548-578 GB/s the streaming sweep read the same hour, so the head is
+byte-bound and a Q8_0-specific head kernel has nothing to recover; `token_embd` is one
+row a token. On the chunk, 2048 reads 2776 tok/s at 3851 tokens where 512 reads
+1926-2086, 1024 2230-2391 and 4096 2439-2617, so the `Arch` default fitted on Flash-Next
+is this model's best too. On the taper, at 65,509 tokens the default (which halves the
+chunk past 49,152) reads 1213-1223 tok/s and a pinned 2048 reads 1216 at the same 15 GB
+footprint, while a pinned 1024 is 7% slower for 3 GB less. So neither a per-checkpoint
+chunk nor a per-checkpoint taper is worth a registry field. The 96 B/element admission
+term was not isolated, no run having been refused, and is not part of this refutation.
+New evidence would be a refused prefill on this checkpoint or a rate above 2048's at
+another chunk (2026-12-07, [record](../records/qwen4-35b-perf-baseline.md)).
+
+**An MTP sidecar converted from Qwen's 2026-12-07 weights exists, at unsloth and not at
+ggml-org.** `unsloth/Qwen4-35B-A3B-GGUF` re-converted on 2026-12-07 between 13:35 and
+14:07 UTC: `MTP/mtp-Qwen4-35B-A3B-{Q8_0,Q6_K,Q5_K,Q4_K,BF16}.gguf`, the Q8_0 at 2.0 GB.
+ggml-org's last commit is 2026-12-05, so its sidecars are still the old head. unsloth's
+own table, on a B200 at Q4, gives a mean accepted length of 2.51 and 1.31-1.34x for the
+old head and 3.07 and 1.51-1.63x for the updated one. So when the drafting arc opens it
+registers unsloth's Q8_0 sidecar beside ggml-org's trunk, and "the published MTP
+sidecars are stale" above holds for ggml-org's files only. Nothing is wired yet (2026-12-07,
+[record](../records/qwen4-35b-perf-baseline.md)).

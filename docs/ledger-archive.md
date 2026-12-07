@@ -3289,6 +3289,31 @@ blocks use of the feature; item (a) is the one with a known trigger.
   [Record](records/qwen4-35b-correctness.md), "Parity".
   From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
 
+[Shipped 2026-12-07, the evening of the day it was opened, moved verbatim: the pinned figures, the bytes per token from the tensor table and the dispatch census with both profiles are in records/qwen4-35b-perf-baseline.md and docs/perf-state.md "Qwen4-35B-A3B, a design target with no figure yet". Decode 76.3-76.6 tok/s at 596 tokens against a measured bytes-only ceiling of 130-137, prefill 2776-2792 at 3851. Of the candidates it names, the hyper-connection gate is the open item in TODO.md "Decode performance", one launch per merged plane is a record line at +2% at most, the Q8_0 expert kernels cost 3% against Q4_K at prefill and the decode gather is a record line, and the Q8_0 head is refuted (decisions.md "The Q8_0 head and a per-checkpoint prefill chunk are REFUTED as levers"). Nothing of it stays open under this title; what the profile priced is under "Qwen4-35B-A3B perf baseline (2026-12-07)".]
+
+- [x] [unpriced] **Qwen4-35B-A3B's first figures and its profile.**
+  A target since 2026-12-07 with no figure. Observed in low power on an unpinned build:
+  77.2 tok/s decode, 34 tokens prefilled in 0.12 s. The bytes-only decode ceiling is an
+  ESTIMATE from the tensor shapes, ~3.9 GB a token (experts ~27 MB a layer, mixer planes
+  ~36, hyper-connections ~11, a 0.54 GB head) at the 438-535 GB/s byte-bound kernels
+  measure, so 110-140 tok/s; prefill at ~6.5-7 GFLOP a token is ~4000-5500 tok/s at the
+  tensor gemm's 28-36 TFLOP/s. Steps: (a) a pinned /tmp worktree binary and
+  `bun scripts/bench.ts --model qwen4-35b` for decode short and at ~4k and prefill at
+  ~4k, with the `pmset -g` line, into perf-state.md; (b) bytes per token summed from the
+  tensor table, to replace the estimate; (c) a decode dispatch census and a prefill
+  profile (`XWEN_DUP_STAGE`), ranking the levers. Candidates by reading, none priced:
+  the BF16 hc planes (next item), one launch per merged plane as upstream does, the Q8_0
+  expert `mv_id`/`mm_id` kernels that never ran a real file, the Q8_0 head.
+  Prerequisite: the correctness follow-up, so a lever is not tuned on a wrong graph.
+  2026-12-07, later: the follow-up shipped (0cd7a8b) and the gate passes, so this is
+  unblocked; the hc gate in the next item is the first lever by reading, all 81 reads.
+  [Record](records/qwen4-35b-correctness.md), "The slow-path planes".
+  From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
+
+## Qwen4-35B-A3B perf baseline (2026-12-07)
+
+[Opened 2026-12-07 by the first pinned figures and the decode and prefill profile of Qwen4-35B-A3B at 0cd7a8b (log.md "Qwen4-35B-A3B's first figures"; records/qwen4-35b-perf-baseline.md). Nothing has closed under it yet; its open items are the three low-occupancy decode kernels in TODO.md "Decode performance" and the candle f32 gemms and the strided copies in "Prefill performance". The levers it priced on items older than itself are dated lines there: the hyper-connection gate, MTP drafting and the prefill flash kernel.]
+
 ## Retired: Image generation
 
 [Retired 2026-09-08: its basis was the profiler's buffer-pool eviction and not the f32 store. The bf16 store was built on the branch `zimage-ffn` (5e7a6ea), is bit-exact, and measured parity within 5% with an unstable sign; the f32-store gemm runs 37-45 TFLOP/s isolated, w2's own class, and bandwidth caps the lever at ~0.2 s per image (decisions.md "The bf16 SwiGLU store is REFUTED"). A half intermediate for w2 is disqualified by a measured activation max of 284,507 against f16's 65,504. Reopen if a future MPP release adds a converting cooperative-tensor store or documents the tile lane layout so a vectorized epilogue can skip the index math, or with a per-row scaled activation folded into w2's gemm, which is a different arc.]
