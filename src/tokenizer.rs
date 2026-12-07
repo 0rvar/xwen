@@ -1389,7 +1389,7 @@ mod tests {
         let mut flipped = Vec::new();
         for (old, new) in added36.iter().zip(added4) {
             let mut old = old.clone();
-            let mut new = new.clone();
+            let new = new.clone();
             if old["special"] != new["special"] {
                 assert_eq!(new["special"], Value::Bool(true));
                 flipped.push(new["content"].as_str().unwrap().to_string());
@@ -1570,13 +1570,20 @@ mod tests {
     }
 
     /// The grammar crate parses the Qwen4 file through its own `tokenizers`,
-    /// and its trie agrees with this tokenizer on what a token's bytes are.
+    /// and the trie a Qwen4 tokenizer is handed is the one built over the Qwen4
+    /// file: the same one every time, and never the 3.6 trie, which is the
+    /// same width and would be accepted by every later check.
     #[test]
     fn the_grammar_trie_reads_the_qwen4_tokenizer() {
-        let t = LagunaTokenizer::embedded_qwen4().unwrap();
+        use std::sync::Arc;
         let width = crate::hub::VocabFamily::Qwen4.logit_width();
-        crate::constrain::for_tokenizer(&t, width)
-            .expect("the trie builds over the Qwen4 vocabulary");
+        assert_eq!(width, crate::hub::VocabFamily::Qwen36.logit_width());
+        let trie = |t: &LagunaTokenizer| crate::constrain::for_tokenizer(t, width).unwrap();
+        let qwen4 = trie(&LagunaTokenizer::embedded_qwen4().unwrap());
+        let again = trie(&LagunaTokenizer::embedded_qwen4().unwrap());
+        let qwen36 = trie(&LagunaTokenizer::embedded().unwrap());
+        assert!(Arc::ptr_eq(&qwen4, &again));
+        assert!(!Arc::ptr_eq(&qwen4, &qwen36));
     }
 
     #[test]

@@ -232,7 +232,11 @@ pub fn validate_model(
     served: Target,
     logger: &ServeLogger,
 ) -> Result<(Arc<super::vocab::Vocabularies>, usize)> {
-    let (max_ctx, warning) = resolve_context_length(settings.context_length, cfg.n_ctx_train)?;
+    let (max_ctx, warning) = resolve_context_length(
+        settings.context_length,
+        cfg.usable_context(),
+        cfg.context_cap_reason(),
+    )?;
     if let Some(warning) = warning {
         logger.log(warning);
     }
@@ -369,14 +373,22 @@ fn read_draft_config(path: &Path, target: &XwenConfig) -> Result<DrafterKind> {
 /// what the checkpoint was converted with. Going past the trained context needs a rope
 /// override at load, which this server does not do, so a larger request is trimmed rather
 /// than honored into gibberish.
-fn resolve_context_length(requested: usize, trained: usize) -> Result<(usize, Option<ServeLog>)> {
+fn resolve_context_length(
+    requested: usize,
+    usable: usize,
+    capped: Option<String>,
+) -> Result<(usize, Option<ServeLog>)> {
     ensure!(requested > 0, "context_length must be at least 1");
-    if requested <= trained {
+    if requested <= usable {
         return Ok((requested, None));
     }
     Ok((
-        trained,
-        Some(ServeLog::ContextClamped { requested, trained }),
+        usable,
+        Some(ServeLog::ContextClamped {
+            requested,
+            trained: usable,
+            capped,
+        }),
     ))
 }
 
@@ -658,7 +670,11 @@ impl EngineState {
                 model_path.display()
             );
         }
-        let (max_ctx, _) = resolve_context_length(settings.context_length, cfg.n_ctx_train)?;
+        let (max_ctx, _) = resolve_context_length(
+            settings.context_length,
+            cfg.usable_context(),
+            cfg.context_cap_reason(),
+        )?;
         let device = gguf::metal_device()?;
         let _drain = crate::memory::DeviceDrain(device.clone());
         // Every job replaces this through `set_sampler`; the config defaults only cover
@@ -3554,7 +3570,11 @@ impl ToolSchemas {
     fn build(tools: &[serde_json::Value]) -> Self {
         let mut map: HashMap<String, HashMap<String, ValueShape>> = HashMap::new();
         for tool in tools {
-            let function = &tool["function"];
+            // A schema sent without the `{"type": "function", "function": …}`
+            // wrapper is rendered as if it had one, so it is read the same way
+            // here: the types the prompt declared are the types a reply is
+            // parsed against.
+            let function = tool.get("function").unwrap_or(tool);
             let Some(name) = function["name"].as_str() else {
                 continue;
             };
@@ -8801,6 +8821,30 @@ mod tests {
         }
     }
 
+    /// A schema sent without the function wrapper declares the same types as
+    /// the wrapped one, which is how the prompt renders it.
+    #[test]
+    fn a_bare_tool_schema_declares_its_argument_types() {
+        let function = serde_json::json!({
+            "name": "add",
+            "parameters": {
+                "type": "object",
+                "properties": { "a": { "type": "integer" }, "note": { "type": "string" } }
+            }
+        });
+        let wrapped = serde_json::json!({ "type": "function", "function": function });
+        let bare = ToolSchemas::build(&[function]);
+        let full = ToolSchemas::build(&[wrapped]);
+        assert!(bare.enabled() && bare.declares("add"));
+        let keys = |schemas: &ToolSchemas| {
+            let mut keys: Vec<String> = schemas.tools["add"].keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&bare), keys(&full));
+        assert_eq!(keys(&bare), ["a", "note"]);
+    }
+
     /// The declared type decides how a value is rendered: a string is quoted and
     /// escaped, everything else is passed through as the JSON the model wrote.
     /// Argument order is the model's.
@@ -9897,17 +9941,17 @@ mod tests {
 
     #[test]
     fn context_length_is_capped_at_the_checkpoints_own() {
-        let (ctx, warning) = resolve_context_length(4096, 262144).unwrap();
+        let (ctx, warning) = resolve_context_length(4096, 262144, None).unwrap();
         assert_eq!(ctx, 4096);
         assert!(warning.is_none(), "a context that fits is served as asked");
-        let (ctx, warning) = resolve_context_length(1_000_000, 262144).unwrap();
+        let (ctx, warning) = resolve_context_length(1_000_000, 262144, None).unwrap();
         assert_eq!(ctx, 262144);
         assert!(
             warning
                 .and_then(|w| w.render())
                 .is_some_and(|w| w.contains("262144"))
         );
-        assert!(resolve_context_length(0, 262144).is_err());
+        assert!(resolve_context_length(0, 262144, None).is_err());
     }
 
     /// The shutdown flush waits for what it actually has queued. The fixed grace

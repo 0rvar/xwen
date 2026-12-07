@@ -281,29 +281,44 @@ fn normalize(request: &GenerateRequest) -> Result<Vec<Message>, ApiError> {
 /// renders: a template with no such parameter, a level outside the template's
 /// own set (`high` on 3.8, `medium` on Qwen4), and on Qwen4 a level together
 /// with `thinking: false`, which that template renders as the effort `off`.
+///
+/// What comes back is the resolved pair ([`ChatDialect::resolve_effort`]): on
+/// Qwen4 a named level with no `thinking` field turns thinking on whatever the
+/// server's default, and `"off"` turns it off; a server-wide configured effort
+/// is an operator default and is never refused.
 fn resolve_effort(
     effort: Option<&str>,
     thinking: Option<bool>,
+    settings: &ServeSettings,
     dialect: crate::chat::ChatDialect,
     model: &str,
-) -> Result<Option<crate::chat::ReasoningEffort>, ApiError> {
-    let Some(text) = effort else {
-        return Ok(None);
+) -> Result<crate::chat::ResolvedEffort, ApiError> {
+    use crate::chat::{EffortDefaults, EffortRefusal, EffortRequest};
+    let defaults = EffortDefaults {
+        thinking: settings.thinking_force,
+        effort: settings.reasoning_effort,
     };
-    if !dialect.supports_reasoning_effort() {
-        return Err(bad_request(format!(
+    let no_parameter = || {
+        bad_request(format!(
             "reasoning_effort: {model} renders a chat template with no reasoning_effort \
              parameter (it is a Qwen 3.8 template feature, and Qwen4's)",
-        )));
+        ))
+    };
+    // A template with no parameter refuses the field whatever it holds, so
+    // that is said before the spelling is judged.
+    if effort.is_some() && !dialect.supports_reasoning_effort() {
+        return Err(no_parameter());
     }
-    let level = text
-        .parse::<crate::chat::ReasoningEffort>()
+    let request = effort
+        .map(|text| text.parse::<EffortRequest>())
+        .transpose()
         .map_err(|e| bad_request(e.to_string()))?;
     dialect
-        .check_reasoning_effort(level)
-        .and_then(|()| dialect.check_effort_with_thinking(level, thinking.unwrap_or(true)))
-        .map_err(|error| bad_request(format!("reasoning_effort on {model}: {error}")))?;
-    Ok(Some(level))
+        .resolve_effort(thinking, request, defaults)
+        .map_err(|refusal| match refusal {
+            EffortRefusal::NoParameter => no_parameter(),
+            other => bad_request(format!("reasoning_effort on {model}: {other}")),
+        })
 }
 
 pub(crate) fn prepare(
@@ -333,20 +348,21 @@ pub(crate) fn prepare(
     // span has to use the effective mode or it will describe a block that will
     // not exist: `resolve_continuation` below refuses a response prefix as
     // "inside an open reasoning block" on a checkpoint that never opens one.
-    let enable_thinking = request.thinking.unwrap_or(settings.thinking_force)
-        && target.model.chat_dialect().supports_thinking();
-    // The field is the raw template parameter, and only the 3.8 and Qwen4
-    // templates take one: this API refuses fields it would ignore, the same
-    // rule the OpenAI dialect's effort kwarg and the CLI's --reasoning-effort
-    // follow. The server-wide configured effort is an operator default, not a
-    // request, and stays inert-but-legal below.
-    let reasoning_effort = resolve_effort(
+    //
+    // The request's own `reasoning_effort` is the raw template parameter, and
+    // only the 3.8 and Qwen4 templates take one: this API refuses fields it
+    // would ignore, the same rule the OpenAI dialect's effort kwarg and the
+    // CLI's --reasoning-effort follow. The server-wide configured effort is an
+    // operator default, not a request, and stays inert-but-legal.
+    let resolved = resolve_effort(
         request.reasoning_effort.as_deref(),
         request.thinking,
+        settings,
         target.model.chat_dialect(),
         target.model.full_name(),
-    )?
-    .or(settings.reasoning_effort);
+    )?;
+    let enable_thinking = resolved.thinking && target.model.chat_dialect().supports_thinking();
+    let reasoning_effort = resolved.effort;
     let continuation = resolve_continuation(request.continuation.as_ref(), enable_thinking)?;
     let grammar = resolve_format(request.format.as_ref(), vocab)?;
     let messages = normalize(&request)?;
@@ -902,37 +918,73 @@ mod tests {
     /// template raises on rather than renders.
     #[test]
     fn the_effort_field_is_checked_against_the_targets_template() {
-        use crate::chat::{ChatDialect, ReasoningEffort};
+        use crate::chat::{ChatDialect, ReasoningEffort, ResolvedEffort};
+        let on = settings();
         let refused = |effort: &str, thinking: Option<bool>, dialect: ChatDialect| {
-            let error = resolve_effort(Some(effort), thinking, dialect, "the-model")
+            let error = resolve_effort(Some(effort), thinking, &on, dialect, "the-model")
                 .expect_err("must be refused");
             assert_eq!(error.status, StatusCode::BAD_REQUEST);
             message(&error)
         };
+        let resolved = |thinking, effort| ResolvedEffort { thinking, effort };
         let (q4, q38) = (ChatDialect::Qwen4, ChatDialect::Qwen38);
 
         assert_eq!(
-            resolve_effort(Some("high"), None, q4, "the-model").unwrap(),
-            Some(ReasoningEffort::High)
+            resolve_effort(Some("high"), None, &on, q4, "the-model").unwrap(),
+            resolved(true, Some(ReasoningEffort::High))
         );
         assert_eq!(
-            resolve_effort(Some("low"), Some(true), q4, "the-model").unwrap(),
-            Some(ReasoningEffort::Low)
+            resolve_effort(Some("low"), Some(true), &on, q4, "the-model").unwrap(),
+            resolved(true, Some(ReasoningEffort::Low))
         );
         assert_eq!(
-            resolve_effort(None, Some(false), q4, "the-model").unwrap(),
-            None
+            resolve_effort(None, Some(false), &on, q4, "the-model").unwrap(),
+            resolved(false, None)
         );
+        // `off` is how the Qwen4 template spells thinking disabled.
+        assert_eq!(
+            resolve_effort(Some("off"), None, &on, q4, "the-model").unwrap(),
+            resolved(false, None)
+        );
+        assert!(refused("off", Some(true), q4).contains("conflicting"));
+        assert!(refused("off", None, q38).contains("not a level"));
         assert!(refused("medium", None, q4).contains("\"high\""));
         assert!(refused("high", None, q38).contains("\"medium\""));
-        assert!(refused("off", None, q4).contains("unknown reasoning effort"));
+        assert!(refused("bogus", None, q4).contains("unknown reasoning effort"));
         assert!(refused("low", Some(false), q4).contains("conflicting"));
         // 3.8 drops the level with thinking off.
         assert_eq!(
-            resolve_effort(Some("low"), Some(false), q38, "the-model").unwrap(),
-            Some(ReasoningEffort::Low)
+            resolve_effort(Some("low"), Some(false), &on, q38, "the-model").unwrap(),
+            resolved(false, Some(ReasoningEffort::Low))
         );
         assert!(refused("low", None, ChatDialect::Qwen36).contains("the-model"));
+    }
+
+    /// A level the request names itself is the mode on Qwen4: with the server's
+    /// thinking default off and no `thinking` field, the prompt thinks at that
+    /// level instead of rendering `off` for a request that asked for `low`.
+    /// On 3.8 the level is a sentence inside thinking, so the server default
+    /// still decides the mode. A server-wide configured level is a default, not
+    /// a request: it never turns thinking on.
+    #[test]
+    fn a_requested_effort_overrides_a_server_default_of_thinking_off_on_qwen4() {
+        use crate::chat::{ChatDialect, ReasoningEffort, ResolvedEffort};
+        let mut off = settings();
+        off.thinking_force = false;
+        let resolved = |thinking, effort| ResolvedEffort { thinking, effort };
+        assert_eq!(
+            resolve_effort(Some("low"), None, &off, ChatDialect::Qwen4, "m").unwrap(),
+            resolved(true, Some(ReasoningEffort::Low))
+        );
+        assert_eq!(
+            resolve_effort(Some("low"), None, &off, ChatDialect::Qwen38, "m").unwrap(),
+            resolved(false, Some(ReasoningEffort::Low))
+        );
+        off.reasoning_effort = Some(ReasoningEffort::Low);
+        assert_eq!(
+            resolve_effort(None, None, &off, ChatDialect::Qwen4, "m").unwrap(),
+            resolved(false, None)
+        );
     }
 
     /// The effort field takes the template's three levels only, rides the job

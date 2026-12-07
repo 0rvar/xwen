@@ -29,7 +29,9 @@ use super::{
     ApiError, AppState, Completion, EngineFailure, JobRequest, SseEncoder, SseFrame, SubmitError,
     collect_completion, random_id, sse_response, submit, unix_now,
 };
-use crate::chat::{ChatDialect, Message, ReasoningEffort, ToolCall};
+use crate::chat::{
+    ChatDialect, EffortDefaults, EffortRefusal, EffortRequest, Message, ReasoningEffort, ToolCall,
+};
 use crate::constrain::Grammar;
 use crate::generate::feasible_think_budget;
 use crate::sampler::SamplerOptions;
@@ -59,6 +61,7 @@ const NO_TOOL_HISTORY: &str = "tool use not yet supported by this server: a conv
 const FORCED_TOOL_CALL: &str = "tool_choice that requires a call is not supported by this server: \
      it cannot guarantee a tool call without constrained decoding. Use \"auto\" or \"none\"";
 const NO_VISION: &str = "image content is not supported by this server: the model is text-only";
+const NO_AUDIO: &str = "audio content is not supported by this server: the model is text-only";
 /// A conversation with no turns has nothing to answer.
 const EMPTY_MESSAGES: &str = "messages: at least one message is required";
 /// A schema-constrained reply masks the whole answer section to the schema,
@@ -184,6 +187,10 @@ pub(crate) struct ChatMessage {
     /// The reasoning an assistant turn did, as this API spells it on the way
     /// out. Replayed only for the turns since the last user message.
     pub reasoning_content: Option<String>,
+    /// The same reasoning under the key some clients send it back in. Only the
+    /// Qwen4 template reads it, and only when `reasoning_content` is absent;
+    /// anything but a string is ignored.
+    pub reasoning: Option<Value>,
     /// The calls an assistant turn made.
     pub tool_calls: Option<Vec<ToolCallSpec>>,
     /// Which call a `tool` message answers. The template writes no ids and
@@ -265,9 +272,34 @@ pub(crate) struct Prepared {
     pub job: JobRequest,
 }
 
-fn text_of(content: &MessageContent) -> Result<String, ApiError> {
+///
+/// The Qwen4 template writes a content list part by part with nothing between
+/// the parts, and raises on a part type it does not know. Under that dialect
+/// the text parts are concatenated as the template does it, and a part this
+/// text-only server cannot render (audio, or a type the template refuses) is a
+/// 400, not a part dropped from the user's message.
+fn text_of(content: &MessageContent, dialect: ChatDialect) -> Result<String, ApiError> {
     match content {
         MessageContent::Text(text) => Ok(text.clone()),
+        MessageContent::Parts(parts) if dialect == ChatDialect::Qwen4 => {
+            let mut text = String::new();
+            for part in parts {
+                match part.kind.as_str() {
+                    "text" => text.push_str(part.text.as_deref().unwrap_or_default()),
+                    "image" | "image_url" | "input_image" | "video" | "video_url" => {
+                        return Err(bad_request(NO_VISION));
+                    }
+                    "audio" | "audio_url" | "input_audio" => return Err(bad_request(NO_AUDIO)),
+                    other => {
+                        return Err(bad_request(format!(
+                            "unexpected content part type {other:?}: this model's chat \
+                             template takes text parts only on this server"
+                        )));
+                    }
+                }
+            }
+            Ok(text)
+        }
         MessageContent::Parts(parts) => {
             let mut texts = Vec::new();
             for part in parts {
@@ -360,7 +392,14 @@ fn push_turn(messages: &mut Vec<Message>, turn: Message, dialect: ChatDialect) {
 /// than call order needs them put back before the positions mean anything. A
 /// run whose ids do not all resolve to distinct calls is left exactly as it
 /// arrived: the client's own order is a better guess than a partial one.
-fn result_order(messages: &[ChatMessage]) -> Vec<usize> {
+///
+/// The Qwen4 template does this reordering itself, by its own rule
+/// ([`template_result_order`]), so under that dialect the conversation is
+/// read in exactly the order the template would render it.
+fn result_order(messages: &[ChatMessage], dialect: ChatDialect) -> Vec<usize> {
+    if dialect == ChatDialect::Qwen4 {
+        return template_result_order(messages);
+    }
     let mut order: Vec<usize> = (0..messages.len()).collect();
     let mut index = 0;
     while index < messages.len() {
@@ -379,6 +418,48 @@ fn result_order(messages: &[ChatMessage]) -> Vec<usize> {
         }
         index = end.max(index + 1);
     }
+    order
+}
+
+/// The order the Qwen4 template renders the messages in.
+///
+/// It keeps the ids of the last assistant turn's calls until the next
+/// assistant turn, so results still pair with their calls across a user or
+/// system message in between. Each run of consecutive tool results is sorted
+/// by the position of the call it names, stably, so two results naming one
+/// call keep their own order. A run holding a result that names none of those
+/// calls is left exactly as it arrived.
+fn template_result_order(messages: &[ChatMessage]) -> Vec<usize> {
+    fn flush(order: &mut Vec<usize>, pending: &mut Vec<(Option<usize>, usize)>) {
+        if pending.iter().all(|(position, _)| position.is_some()) {
+            pending.sort_by_key(|(position, _)| *position);
+        }
+        order.extend(pending.drain(..).map(|(_, index)| index));
+    }
+    let mut order = Vec::with_capacity(messages.len());
+    let mut call_ids: Vec<&str> = Vec::new();
+    let mut pending: Vec<(Option<usize>, usize)> = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if matches!(message.role.as_str(), "tool" | "function") {
+            let position = message
+                .tool_call_id
+                .as_deref()
+                .and_then(|id| call_ids.iter().position(|call| *call == id));
+            pending.push((position, index));
+            continue;
+        }
+        flush(&mut order, &mut pending);
+        if message.role == "assistant" {
+            call_ids = message
+                .tool_calls
+                .iter()
+                .flatten()
+                .filter_map(|call| call.id.as_deref())
+                .collect();
+        }
+        order.push(index);
+    }
+    flush(&mut order, &mut pending);
     order
 }
 
@@ -467,10 +548,10 @@ pub(crate) fn normalize(
 ) -> Result<Vec<Message>, ApiError> {
     let native = matches!(mode, ToolsMode::Native);
     let mut messages = Vec::new();
-    for index in result_order(&request.messages) {
+    for index in result_order(&request.messages, dialect) {
         let message = &request.messages[index];
         let text = match &message.content {
-            Some(content) => text_of(content)?,
+            Some(content) => text_of(content, dialect)?,
             None => String::new(),
         };
         let turn = match message.role.as_str() {
@@ -483,6 +564,12 @@ pub(crate) fn normalize(
                     message
                         .reasoning_content
                         .clone()
+                        .or_else(|| {
+                            // The Qwen4 template falls back to `reasoning`.
+                            (dialect == ChatDialect::Qwen4)
+                                .then(|| message.reasoning.as_ref()?.as_str().map(str::to_string))
+                                .flatten()
+                        })
                         .filter(|reasoning| !reasoning.is_empty())
                 } else {
                     None
@@ -518,12 +605,9 @@ pub(crate) struct TemplateKwargs {
     /// The raw template parameter, so only a template's own levels are valid
     /// here — no budget semantics, unlike the top-level field's wider scale.
     /// Which levels the TARGET's template takes is checked once the target is
-    /// known ([`check_template_kwargs`]).
-    reasoning_effort: Option<ReasoningEffort>,
-    /// `reasoning_effort: "off"`, Qwen4's spelling of thinking disabled. Kept
-    /// apart from the levels because it is not one: it resolves into
-    /// `enable_thinking` in [`check_template_kwargs`].
-    effort_off: bool,
+    /// known ([`check_template_kwargs`]). `"off"`, Qwen4's spelling of
+    /// thinking disabled, is a request value and not a level.
+    reasoning_effort: Option<EffortRequest>,
 }
 
 /// Validate a request's `chat_template_kwargs` into the three parameters this
@@ -554,7 +638,6 @@ fn template_kwargs(
                 }
             },
             "reasoning_effort" => match value.as_str() {
-                Some("off") => out.effort_off = true,
                 Some(text) => {
                     out.reasoning_effort = Some(text.parse().map_err(|_| {
                         bad_request(format!(
@@ -603,47 +686,46 @@ pub(crate) fn check_template_kwargs(
     dialect: ChatDialect,
     model: &str,
 ) -> Result<(), ApiError> {
-    if !kwargs.effort_off && kwargs.reasoning_effort.is_none() {
+    let Some(effort) = kwargs.reasoning_effort else {
         return Ok(());
-    }
-    if !dialect.supports_reasoning_effort() {
-        return Err(bad_request(format!(
-            "chat_template_kwargs.reasoning_effort: {model} renders a chat template with no \
-             reasoning_effort parameter (it is a Qwen 3.8 and Qwen4 template feature); \
-             for a reasoning budget on this model, use the top-level reasoning_effort field",
-        )));
-    }
-    if kwargs.effort_off {
-        if !dialect.effort_conflicts_with_thinking_off() {
-            return Err(bad_request(format!(
+    };
+    // The defaults cannot change whether a request's own kwargs are refused,
+    // only what they resolve to, which `resolve_reasoning` works out with the
+    // server's.
+    let defaults = EffortDefaults {
+        thinking: true,
+        effort: None,
+    };
+    let resolved = dialect
+        .resolve_effort(kwargs.enable_thinking, Some(effort), defaults)
+        .map_err(|refusal| match refusal {
+            EffortRefusal::NoParameter => bad_request(format!(
+                "chat_template_kwargs.reasoning_effort: {model} renders a chat template with \
+                 no reasoning_effort parameter (it is a Qwen 3.8 and Qwen4 template feature); \
+                 for a reasoning budget on this model, use the top-level reasoning_effort field",
+            )),
+            EffortRefusal::OffIsNotALevel => bad_request(format!(
                 "chat_template_kwargs.reasoning_effort \"off\" is not a level of the chat \
                  template {model} renders; to answer without thinking, send \
                  chat_template_kwargs.enable_thinking false or the top-level \
                  reasoning_effort \"none\"",
-            )));
-        }
-        if kwargs.enable_thinking == Some(true) {
-            return Err(bad_request(
+            )),
+            EffortRefusal::OffWithThinkingOn => bad_request(
                 "chat_template_kwargs: conflicting thinking settings, enable_thinking true \
                  with reasoning_effort \"off\"",
-            ));
-        }
-        kwargs.enable_thinking = Some(false);
-    }
-    if let Some(level) = kwargs.reasoning_effort {
-        dialect.check_reasoning_effort(level).map_err(|error| {
-            bad_request(format!(
+            ),
+            EffortRefusal::UnknownLevel(error) => bad_request(format!(
                 "chat_template_kwargs.reasoning_effort on {model}: {error} (the wider \
                  none/minimal/max scale belongs to the top-level reasoning_effort field)"
-            ))
+            )),
+            EffortRefusal::LevelWithThinkingOff(error) => {
+                bad_request(format!("chat_template_kwargs on {model}: {error}"))
+            }
         })?;
-        if let Some(thinking) = kwargs.enable_thinking {
-            dialect
-                .check_effort_with_thinking(level, thinking)
-                .map_err(|error| {
-                    bad_request(format!("chat_template_kwargs on {model}: {error}"))
-                })?;
-        }
+    // `off` is thinking disabled said in the effort parameter; everything
+    // downstream that asks what the request said about thinking reads it here.
+    if effort == EffortRequest::Off {
+        kwargs.enable_thinking = Some(resolved.thinking);
     }
     Ok(())
 }
@@ -670,11 +752,21 @@ pub(crate) fn resolve_reasoning(
     let (enabled, budget, level) = match effort {
         // No top-level field: the kwarg speaks next, then the server's
         // configuration. `None` for the level means the template's own default.
-        None => (
-            kwargs.enable_thinking.unwrap_or(settings.thinking_force),
-            settings.thinking_budget,
-            kwargs.reasoning_effort.or(settings.reasoning_effort),
-        ),
+        // A kwarg level on Qwen4 is the mode: it turns thinking on whatever
+        // the server's default (`ChatDialect::resolve_effort`).
+        None => {
+            let resolved = dialect
+                .resolve_effort(
+                    kwargs.enable_thinking,
+                    kwargs.reasoning_effort,
+                    EffortDefaults {
+                        thinking: settings.thinking_force,
+                        effort: settings.reasoning_effort,
+                    },
+                )
+                .map_err(|refusal| bad_request(format!("chat_template_kwargs: {refusal}")))?;
+            (resolved.thinking, settings.thinking_budget, resolved.effort)
+        }
         Some("none") => (false, None, None),
         Some("minimal") => (true, Some(EFFORT_MINIMAL), Some(ReasoningEffort::Low)),
         Some("low") => (true, Some(EFFORT_LOW), Some(ReasoningEffort::Low)),
@@ -853,6 +945,22 @@ fn check_tools(request: &ChatRequest, mode: ToolsMode) -> Result<Vec<Value>, Api
     }
 }
 
+/// Refuse a tool definition the target's template would raise on. The Qwen4
+/// template takes function schema objects only; a string or a number in the
+/// list has no rendering there, and wrapping one into a function object would
+/// declare a tool the client never defined.
+fn check_tool_specs(tools: &[Value], dialect: ChatDialect) -> Result<(), ApiError> {
+    if dialect != ChatDialect::Qwen4 {
+        return Ok(());
+    }
+    match tools.iter().find(|tool| !tool.is_object()) {
+        None => Ok(()),
+        Some(tool) => Err(bad_request(format!(
+            "unexpected tool spec {tool}: every entry of tools must be a function schema object"
+        ))),
+    }
+}
+
 /// Resolve `response_format` into the grammar the job will decode under.
 /// Compiled here, on the HTTP thread, so a schema the compiler rejects is a
 /// 400 with the compiler's own message — the same before-the-queue policy as
@@ -902,6 +1010,7 @@ pub(crate) fn prepare(
     vocab: &crate::serve::vocab::Vocabulary,
 ) -> Result<Prepared, ApiError> {
     let tools = check_tools(&request, settings.tools_mode)?;
+    check_tool_specs(&tools, target.model.chat_dialect())?;
     if request.messages.is_empty() {
         return Err(bad_request(EMPTY_MESSAGES));
     }
@@ -1609,28 +1718,34 @@ mod tests {
             serde_json::from_str(include_str!("../../tests/fixtures/qwen4-chat.json")).unwrap();
         let dialect = ChatDialect::Qwen4;
         let mut rendered = 0;
+        let mut refused = 0;
         for case in file["cases"].as_array().unwrap() {
             let name = &case["name"];
             let mut kwargs = template_kwargs(case["kwargs"].as_object())
                 .unwrap_or_else(|e| panic!("{name}: {}", message(&e)));
-            let checked = check_template_kwargs(&mut kwargs, dialect, "Qwen4-35B-A3B");
-            // What the template raises on is a 400 here.
+            let request: ChatRequest =
+                serde_json::from_value(serde_json::json!({ "messages": case["messages"] }))
+                    .unwrap();
+            let tools = case["tools"].as_array().cloned().unwrap_or_default();
+            // What the template raises on is a 400 here, from whichever of the
+            // request checks owns that part of the request.
+            let checked = check_template_kwargs(&mut kwargs, dialect, "Qwen4-35B-A3B")
+                .and_then(|()| check_tool_specs(&tools, dialect))
+                .and_then(|()| normalize(&request, ToolsMode::Native, dialect).map(drop));
             if case["raises"].is_string() {
                 let error = checked.expect_err("the template raises on this case");
                 assert_eq!(error.status, StatusCode::BAD_REQUEST, "{name}");
+                refused += 1;
                 continue;
             }
             checked.unwrap_or_else(|e| panic!("{name}: {}", message(&e)));
             let (enable_thinking, _, effort) =
                 resolve_reasoning(None, &kwargs, &settings(), dialect).unwrap();
 
-            let request: ChatRequest =
-                serde_json::from_value(serde_json::json!({ "messages": case["messages"] }))
-                    .unwrap();
             let messages = normalize(&request, ToolsMode::Native, dialect)
                 .unwrap_or_else(|e| panic!("{name}: {}", message(&e)));
             let mut opts = crate::chat::ChatOptions {
-                tools: case["tools"].as_array().cloned().unwrap_or_default(),
+                tools,
                 enable_thinking,
                 ..crate::chat::ChatOptions::for_dialect(dialect)
             };
@@ -1647,7 +1762,64 @@ mod tests {
             );
             rendered += 1;
         }
-        assert!(rendered >= 30, "the fixture corpus shrank to {rendered}");
+        assert!(rendered >= 37, "the fixture corpus shrank to {rendered}");
+        assert_eq!(refused, 5, "every raising fixture is refused");
+    }
+
+    /// On a Qwen4 target a content part the template would render as media or
+    /// raise on is a 400, never a part missing from the user's message; the
+    /// older dialects keep dropping a part type they do not know.
+    #[test]
+    fn a_qwen4_content_part_that_is_not_text_is_refused() {
+        let request = |part: &str| -> ChatRequest {
+            serde_json::from_str(&format!(
+                r#"{{"messages":[{{"role":"user","content":[{{"type":"text","text":"hi"}},{part}]}}]}}"#
+            ))
+            .unwrap()
+        };
+        for (part, word) in [
+            (
+                r#"{"type":"input_audio","input_audio":{"data":"","format":"wav"}}"#,
+                "audio",
+            ),
+            (r#"{"type":"audio_url","audio_url":{"url":"x"}}"#, "audio"),
+            (r#"{"type":"video_url","video_url":{"url":"x"}}"#, "image"),
+            (r#"{"type":"bogus"}"#, "bogus"),
+        ] {
+            let error = normalize(&request(part), ToolsMode::Native, ChatDialect::Qwen4)
+                .expect_err("a part with no text rendering");
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{part}");
+            assert!(
+                message(&error).contains(word),
+                "{part}: {}",
+                message(&error)
+            );
+        }
+        let kept = normalize(
+            &request(r#"{"type":"input_audio"}"#),
+            ToolsMode::Native,
+            ChatDialect::Qwen36,
+        )
+        .unwrap();
+        assert!(matches!(&kept[..], [Message::User(text)] if text == "hi"));
+    }
+
+    /// A tool list entry that is not an object is a 400 on a Qwen4 target,
+    /// where the template raises on it.
+    #[test]
+    fn a_qwen4_tool_that_is_not_an_object_is_refused() {
+        for tools in [
+            serde_json::json!([42]),
+            serde_json::json!(["not-an-object"]),
+        ] {
+            let tools = tools.as_array().unwrap().clone();
+            let error = check_tool_specs(&tools, ChatDialect::Qwen4).unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert!(message(&error).contains("tool spec"), "{}", message(&error));
+            check_tool_specs(&tools, ChatDialect::Qwen36).expect("the 3.6 rule is unchanged");
+        }
+        let bare = vec![serde_json::json!({"name": "f", "parameters": {}})];
+        check_tool_specs(&bare, ChatDialect::Qwen4).expect("a bare schema is wrapped, not refused");
     }
 
     /// The top-level `reasoning_effort` scale on a Qwen4 target: `high` is the

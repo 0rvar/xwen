@@ -1264,9 +1264,20 @@ mod tests {
         );
         assert_eq!(ple.head_vocab_sizes.len(), 16);
         assert_eq!(ple.head_vocab_sizes[0], 10_000_019);
-        // The table holds the head ranges and the converter's padding.
-        let rows: u64 = ple.head_vocab_sizes.iter().sum();
-        assert!(rows <= 160_003_584, "{rows}");
+        // The heads tile the table in order: each one starts where the last
+        // ended, and the table holds them all plus the converter's padding.
+        let mut next = 0u64;
+        for (head, (&offset, &size)) in ple
+            .head_offsets
+            .iter()
+            .zip(&ple.head_vocab_sizes)
+            .enumerate()
+        {
+            assert_eq!(offset, next, "head {head}");
+            next += size;
+        }
+        assert_eq!(ple.head_offsets.len(), ple.head_vocab_sizes.len());
+        assert!(next <= 160_003_584, "{next}");
 
         assert_eq!(gguf.tensor_count(), 882);
         // 30 DeltaNet layers x (qkv|gate, beta|alpha) + 40 layers x 2 gates.

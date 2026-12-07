@@ -205,6 +205,23 @@ impl Arch {
         matches!(self, Arch::Qwen4Exp)
     }
 
+    /// The longest context this architecture's path has been verified at, where
+    /// that is a limit of its own and not simply a checkpoint's trained context.
+    ///
+    /// `qwen4exp` is checked to 262,144 positions: that is as far as its sparse
+    /// attention has been compared with the reference, and the sparse-tile
+    /// block bitmap is sized for 65,536 blocks of four tokens. A checkpoint on
+    /// this architecture that trains past it, as Qwen4-35B-A3B does at
+    /// 1,048,576, runs to the verified length and no further. The cap is about
+    /// what has been checked, not about what the weights can do, and every
+    /// refusal that cites it says so ([`XwenConfig::context_cap_reason`]).
+    pub const fn verified_context(self) -> Option<usize> {
+        match self {
+            Arch::Qwen4Exp => Some(262_144),
+            Arch::Dense | Arch::Moe | Arch::Qwen3 | Arch::Flint => None,
+        }
+    }
+
     /// The prefill chunk for a forward that starts at absolute position `pos`:
     /// the fitted default, then — on an architecture that tapers
     /// ([`Arch::tapers_prefill_chunk`]) — halved for each doubling of the cache
@@ -370,6 +387,16 @@ pub struct FlintConfig {
     pub n_dense_lead: usize,
 }
 
+/// The sentence that explains a context cap below the trained context. One
+/// wording for the file-level and the registry-level rule, so the CLI error,
+/// the serve clamp warning and the 400 read the same.
+pub fn context_cap_sentence(usable: usize, trained: usize) -> String {
+    format!(
+        "this checkpoint trains to {trained} tokens and is capped at {usable} here, because \
+         nothing above {usable} has been verified against the reference yet"
+    )
+}
+
 /// Config the `qwen4exp` architecture carries beyond the shared geometry.
 #[derive(Debug, Clone)]
 pub struct Qwen4ExpConfig {
@@ -393,6 +420,12 @@ pub struct Qwen4ExpConfig {
     /// The per-layer n-gram embedding table; `None` when the checkpoint ships
     /// none.
     pub ple: Option<PleConfig>,
+    /// `tokenizer.ggml.pre`, the pre-tokenizer the file was converted with.
+    /// Two vocabularies ship on this architecture and this key is what the
+    /// file itself says about which one its ids were made by: `qwen4` is the
+    /// Qwen4 vocabulary (whole-word lookup before BPE, no NFC), anything else
+    /// the Qwen 3.6 one. `None` when the file carries no such key.
+    pub vocab_pre: Option<String>,
 }
 
 /// The PLE n-gram table: hash constants and injection geometry. Everything
@@ -453,6 +486,12 @@ impl XwenConfig {
     /// release runs with its own chat dialect and context length rather than
     /// the base model's, which is what falling straight to [`Arch::model`]
     /// would have done.
+    ///
+    /// `qwen4exp` narrows the same way on the vocabulary the file declares.
+    /// Two checkpoints share that architecture and differ in tokenizer, chat
+    /// dialect and sampling card, so a renamed Qwen4 conversion that fell to
+    /// [`Arch::model`] would be encoded with the Qwen 3.6 tokenizer and answer
+    /// fluently from slightly wrong ids.
     fn assumed_model(&self) -> Option<crate::hub::Model> {
         if self.arch == Arch::Qwen3
             && let RopeKind::Plain { freq_base, .. } = &self.rope
@@ -460,7 +499,73 @@ impl XwenConfig {
         {
             return Some(model);
         }
+        if let Some(family) = self.declared_vocab_family()
+            && let Some(model) = crate::hub::Model::by_qwen4exp_vocab_family(family)
+        {
+            return Some(model);
+        }
         self.arch.model()
+    }
+
+    /// The longest context this file runs at: what it was converted with,
+    /// under the length its architecture's path is verified to
+    /// ([`Arch::verified_context`]). Every surface that turns a context
+    /// request into a limit reads this, never `n_ctx_train` directly.
+    pub fn usable_context(&self) -> usize {
+        match self.arch.verified_context() {
+            Some(verified) => self.n_ctx_train.min(verified),
+            None => self.n_ctx_train,
+        }
+    }
+
+    /// Why [`XwenConfig::usable_context`] is below the trained context, as the
+    /// one sentence a refusal or a clamp warning prints. `None` on a file that
+    /// runs to its trained context.
+    pub fn context_cap_reason(&self) -> Option<String> {
+        let (usable, trained) = (self.usable_context(), self.n_ctx_train);
+        (usable < trained).then(|| context_cap_sentence(usable, trained))
+    }
+
+    /// The vocabulary a `qwen4exp` file says its ids were made by, read from
+    /// `tokenizer.ggml.pre`. `None` on every other architecture, where one
+    /// vocabulary ships per architecture, and on a file without the key.
+    pub fn declared_vocab_family(&self) -> Option<crate::hub::VocabFamily> {
+        let pre = self.qwen4exp.as_ref()?.vocab_pre.as_deref()?;
+        Some(if pre == "qwen4" {
+            crate::hub::VocabFamily::Qwen4
+        } else {
+            crate::hub::VocabFamily::Qwen36
+        })
+    }
+
+    /// Refuses a checkpoint whose vocabulary is not the one the file declares.
+    /// A name is a label, and the pre-tokenizer key is what the ids were made
+    /// by: running one under the other's tokenizer produces wrong ids on a
+    /// minority of words and no error.
+    fn check_declared_vocab(
+        &self,
+        path: &std::path::Path,
+        model: crate::hub::Model,
+        named_by: &str,
+    ) -> Result<()> {
+        let Some(declared) = self.declared_vocab_family() else {
+            return Ok(());
+        };
+        let pre = self
+            .qwen4exp
+            .as_ref()
+            .and_then(|q| q.vocab_pre.as_deref())
+            .unwrap_or_default();
+        ensure!(
+            model.vocab_family() == declared,
+            "{} is {} according to {named_by}, which runs on the {:?} vocabulary, but its \
+             tokenizer.ggml.pre is `{pre}`, the {declared:?} vocabulary; the name and the \
+             tokenizer disagree, so it cannot be run",
+            path.display(),
+            model.full_name(),
+            model.vocab_family(),
+        );
+        Ok(())
     }
 
     /// Which checkpoint to RUN this file as, cross-checked against an explicit
@@ -523,12 +628,16 @@ impl XwenConfig {
                     path.display()
                 );
             }
+            self.check_declared_vocab(path, selected, selector)?;
             // The file said nothing, so the flag settles it: an official
             // checkpoint in a file the operator vouched for.
             return Ok(Identity::Official(selected));
         }
         match identified {
-            Some(model) => Ok(Identity::Official(model)),
+            Some(model) => {
+                self.check_declared_vocab(path, model, "its name")?;
+                Ok(Identity::Official(model))
+            }
             None => {
                 let assumed = self.assumed_model().with_context(|| {
                     format!(
@@ -930,6 +1039,7 @@ impl Qwen4ExpConfig {
             indexer_top_k: md.usize(&format!("{a}.attention.indexer.top_k"))?,
             indexer_compress_ratio: indexer_compress_ratio(md, a, layer_kind)?,
             ple: PleConfig::from_gguf(md, a, layer_kind.len())?,
+            vocab_pre: md.str("tokenizer.ggml.pre").ok().map(str::to_string),
         })
     }
 }
@@ -1711,6 +1821,139 @@ mod tests {
             Value::Array(offsets.into_iter().map(Value::U64).collect()),
         );
         m
+    }
+
+    /// A qwen4exp config with the given name and `tokenizer.ggml.pre`.
+    fn qwen4exp_named(name: &str, pre: Option<&str>) -> XwenConfig {
+        let mut metadata = qwen4exp_metadata();
+        metadata.insert("general.name".to_string(), Value::String(name.to_string()));
+        match pre {
+            Some(pre) => {
+                metadata.insert(
+                    "tokenizer.ggml.pre".to_string(),
+                    Value::String(pre.to_string()),
+                );
+            }
+            None => {
+                metadata.remove("tokenizer.ggml.pre");
+            }
+        }
+        XwenConfig::from_gguf(&content(metadata)).unwrap()
+    }
+
+    /// Two checkpoints share the qwen4exp graph and differ in vocabulary, and
+    /// the file says which in `tokenizer.ggml.pre`. A file whose name
+    /// identifies nothing is assumed to be the checkpoint of the vocabulary it
+    /// declares, so a renamed Qwen4 conversion keeps the Qwen4 tokenizer and
+    /// chat dialect; without the key the architecture's entry stands.
+    #[test]
+    fn an_unnamed_qwen4exp_file_is_assumed_by_the_vocabulary_it_declares() {
+        use crate::hub::{Model, VocabFamily};
+        let path = std::path::Path::new("/models/custom.gguf");
+        let identify = |pre| {
+            qwen4exp_named("Somebody's finetune", pre)
+                .identify(path, None, "--model")
+                .unwrap()
+        };
+        assert_eq!(
+            identify(Some("qwen4")),
+            Identity::Assumed(Model::Qwen4_35BA3B)
+        );
+        assert_eq!(
+            identify(Some("qwen35")),
+            Identity::Assumed(Model::Qwen38FlashNext)
+        );
+        assert_eq!(identify(None), Identity::Assumed(Model::Qwen38FlashNext));
+
+        assert_eq!(
+            qwen4exp_named("x", Some("qwen4")).declared_vocab_family(),
+            Some(VocabFamily::Qwen4)
+        );
+        assert_eq!(
+            qwen4exp_named("x", Some("qwen35")).declared_vocab_family(),
+            Some(VocabFamily::Qwen36)
+        );
+        assert_eq!(qwen4exp_named("x", None).declared_vocab_family(), None);
+        // Other architectures ship one vocabulary each and declare nothing.
+        assert_eq!(named(Arch::Moe, None).declared_vocab_family(), None);
+    }
+
+    /// A name and a pre-tokenizer that point at different vocabularies are a
+    /// load error naming both, whether the name is the file's own or a
+    /// selection made beside it. Agreement is accepted either way round.
+    #[test]
+    fn a_qwen4exp_name_that_contradicts_the_declared_vocabulary_is_an_error() {
+        use crate::hub::Model;
+        let path = std::path::Path::new("/models/custom.gguf");
+        for (name, pre) in [("Qwen4-35B-A3B", "qwen35"), ("Qwen3.8 Flash Next", "qwen4")] {
+            let err = qwen4exp_named(name, Some(pre))
+                .identify(path, None, "--model")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&format!("`{pre}`")), "{err}");
+            assert!(err.contains("disagree"), "{err}");
+        }
+        let err = qwen4exp_named("Qwen4-35B-A3B", Some("qwen35"))
+            .identify(path, None, "--model")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Qwen4-35B-A3B"), "{err}");
+
+        // A selection settles a file that names nothing, and must agree with
+        // what the file declares.
+        let unnamed = qwen4exp_named("Somebody's finetune", Some("qwen4"));
+        let err = unnamed
+            .identify(path, Some(Model::Qwen38FlashNext), "the payload")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("the payload") && err.contains("`qwen4`"),
+            "{err}"
+        );
+        assert_eq!(
+            unnamed
+                .identify(path, Some(Model::Qwen4_35BA3B), "the payload")
+                .unwrap(),
+            Identity::Official(Model::Qwen4_35BA3B)
+        );
+
+        assert_eq!(
+            qwen4exp_named("Qwen4-35B-A3B", Some("qwen4"))
+                .identify(path, None, "--model")
+                .unwrap(),
+            Identity::Official(Model::Qwen4_35BA3B)
+        );
+        assert_eq!(
+            qwen4exp_named("Qwen3.8 Flash Next", Some("qwen35"))
+                .identify(path, None, "--model")
+                .unwrap(),
+            Identity::Official(Model::Qwen38FlashNext)
+        );
+    }
+
+    /// A qwen4exp file runs to 262,144 tokens however far it was trained, and
+    /// says why; a file trained to that or less, and every other architecture,
+    /// runs to its trained context with nothing to say.
+    #[test]
+    fn the_usable_context_is_capped_where_the_path_is_verified_to() {
+        let mut long = qwen4exp_named("Qwen4-35B-A3B", Some("qwen4"));
+        long.n_ctx_train = 1_048_576;
+        assert_eq!(long.usable_context(), 262_144);
+        let reason = long.context_cap_reason().expect("the cap applies");
+        assert!(
+            reason.contains("262144") && reason.contains("1048576") && reason.contains("verified"),
+            "{reason}"
+        );
+
+        let mut flash = qwen4exp_named("Qwen3.8 Flash Next", Some("qwen35"));
+        flash.n_ctx_train = 262_144;
+        assert_eq!(flash.usable_context(), 262_144);
+        assert_eq!(flash.context_cap_reason(), None);
+
+        let mut moe = named(Arch::Moe, None);
+        moe.n_ctx_train = 1_048_576;
+        assert_eq!(moe.usable_context(), 1_048_576);
+        assert_eq!(moe.context_cap_reason(), None);
     }
 
     /// The full qwen4exp parse against the real file's values: shared geometry

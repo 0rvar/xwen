@@ -35,16 +35,25 @@ const MEMORY_WARN_BYTES: u64 = 90 * 1024 * 1024 * 1024;
 /// be well below. So the rule lives HERE, at the one place every surface passes
 /// through, and serve's own resolve runs first and makes this a no-op there —
 /// which is why a served clamp is still reported once, through `ServeLog`.
-fn clamp_context_length(requested: usize, trained: usize) -> Result<usize> {
+///
+/// `usable` is [`XwenConfig::usable_context`], which on one architecture is
+/// below the trained context because the path is verified no further. That
+/// case is refused, not trimmed: `capped` carries the sentence saying why, and
+/// a request past such a cap can only have been typed (every default sits
+/// under it), so it gets an answer instead of a quieter run than was asked for.
+fn clamp_context_length(requested: usize, usable: usize, capped: Option<String>) -> Result<usize> {
     anyhow::ensure!(requested > 0, "--max-ctx must be at least 1");
-    if requested <= trained {
+    if requested <= usable {
         return Ok(requested);
+    }
+    if let Some(reason) = capped {
+        anyhow::bail!("--max-ctx {requested} is refused: {reason}");
     }
     eprintln!(
         "xwen: --max-ctx {requested} is past this checkpoint's trained context \
-         {trained}; running at {trained}",
+         {usable}; running at {usable}",
     );
-    Ok(trained)
+    Ok(usable)
 }
 
 /// Initial full-attention KV allocation, in positions. `max_ctx` is a CEILING,
@@ -356,7 +365,8 @@ impl XwenModel {
         let qcfg = set.config().clone();
         let cfg = XwenConfig::from_qwen3(&qcfg, None);
         Self::check_arch(&cfg)?;
-        let max_ctx = clamp_context_length(max_ctx, cfg.n_ctx_train)?;
+        let max_ctx =
+            clamp_context_length(max_ctx, cfg.usable_context(), cfg.context_cap_reason())?;
         ensure!(
             matches!(device, Device::Metal(_)),
             "the qwen3 stack runs on Metal only: its projections (matmul_bf16), attention \
@@ -548,7 +558,8 @@ impl XwenModel {
             }
         }
         let cfg = cfg;
-        let max_ctx = clamp_context_length(max_ctx, cfg.n_ctx_train)?;
+        let max_ctx =
+            clamp_context_length(max_ctx, cfg.usable_context(), cfg.context_cap_reason())?;
         let device = gguf.device.clone();
         let _drain = crate::memory::DeviceDrain(device.clone());
         if crate::memory::is_managed() {
@@ -2084,13 +2095,27 @@ mod tests {
     /// silently past-window on a checkpoint converted smaller.
     #[test]
     fn the_context_ceiling_is_trimmed_to_the_trained_context() {
-        assert_eq!(clamp_context_length(4096, 262144).unwrap(), 4096);
-        assert_eq!(clamp_context_length(262144, 262144).unwrap(), 262144);
+        assert_eq!(clamp_context_length(4096, 262144, None).unwrap(), 4096);
+        assert_eq!(clamp_context_length(262144, 262144, None).unwrap(), 262144);
         // A blessed 262144-window file leaves the CLI default untouched.
-        assert_eq!(clamp_context_length(131072, 262144).unwrap(), 131072);
+        assert_eq!(clamp_context_length(131072, 262144, None).unwrap(), 131072);
         // A checkpoint converted to 32768 gets 32768, not the flag's 131072.
-        assert_eq!(clamp_context_length(131072, 32768).unwrap(), 32768);
-        assert!(clamp_context_length(0, 262144).is_err());
+        assert_eq!(clamp_context_length(131072, 32768, None).unwrap(), 32768);
+        assert!(clamp_context_length(0, 262144, None).is_err());
+        // A cap below the trained context refuses what is past it and names
+        // the reason; at or under the cap nothing changes.
+        let reason = crate::config::context_cap_sentence(262_144, 1_048_576);
+        assert_eq!(
+            clamp_context_length(262_144, 262_144, Some(reason.clone())).unwrap(),
+            262_144
+        );
+        let err = clamp_context_length(300_000, 262_144, Some(reason))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("capped at 262144") && err.contains("verified"),
+            "{err}"
+        );
     }
 
     /// A qwen4exp file with no `qwen4exp.*` metadata is refused up front:
@@ -2147,6 +2172,7 @@ mod tests {
             indexer_top_k: 2048,
             indexer_compress_ratio: 4,
             ple: None,
+            vocab_pre: None,
         });
         assert!(XwenModel::check_arch(&ok).is_ok());
     }

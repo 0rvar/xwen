@@ -77,7 +77,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::chat::{
-    self, ChatDialect, ChatOptions, Continuation, Message, ReasoningEffort, ThinkingEntry,
+    self, ChatDialect, ChatOptions, Continuation, EffortDefaults, EffortRequest, Message,
+    ReasoningEffort, ThinkingEntry,
 };
 use crate::constrain::{self, ConstraintFactory, GrammarState};
 use crate::generate::{GenEvent, Generator};
@@ -174,10 +175,11 @@ pub struct BatchItem {
     pub thinking: Option<ThinkingSpec>,
     /// The template's `reasoning_effort` level, as its own spelling: `"low"`,
     /// `"medium"` or `"xhigh"` on Qwen 3.8, `"low"`, `"high"` or `"xhigh"` on
-    /// Qwen4. Read by the template only with thinking on; refused on a
-    /// checkpoint whose template has no such parameter or not that level, and
-    /// on Qwen4 beside thinking off. Absent, the template's default stands
-    /// (`xhigh` on 3.8, `high` on Qwen4).
+    /// Qwen4. Refused on a checkpoint whose template has no such parameter or
+    /// not that level. On 3.8 the template reads it only with thinking on. On
+    /// Qwen4 naming a level turns thinking on, and a level beside
+    /// `thinking: false` in the same object is refused. Absent, the template's
+    /// default stands (`xhigh` on 3.8, `high` on Qwen4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Assistant text the answer continues from, rendered into the generation
@@ -234,7 +236,47 @@ pub enum ThinkingSpec {
     Injected(String),
 }
 
+impl ThinkingSpec {
+    /// Whether this value asks the item to think: `true`, or reasoning the
+    /// caller supplied (an empty string included, which is how a caller spells
+    /// "not supplied" without dropping the key).
+    fn asks_thinking(&self) -> bool {
+        match self {
+            ThinkingSpec::Enabled(on) => *on,
+            ThinkingSpec::Injected(_) => true,
+        }
+    }
+}
+
 impl BatchRequest {
+    /// Refuse the request when it names a reasoning-effort level the
+    /// checkpoint's template does not have, at the defaults or on any item.
+    ///
+    /// Such a level fails every item that carries it, and the checkpoint is
+    /// known from the selection or the file's header before anything is
+    /// loaded, so the caller asks this first and the refusal costs
+    /// milliseconds. A template with no `reasoning_effort` parameter at all is
+    /// not this function's: there the level fails the item that carries it,
+    /// with the message naming the checkpoint.
+    pub fn check_reasoning_efforts(&self, dialect: ChatDialect, label: &str) -> Result<()> {
+        if !dialect.supports_reasoning_effort() {
+            return Ok(());
+        }
+        if let Some(effort) = self.defaults.reasoning_effort {
+            dialect
+                .check_reasoning_effort(effort)
+                .with_context(|| format!("batch: defaults.reasoning_effort on {label}"))?;
+        }
+        for item in &self.items {
+            if let Some(effort) = item.reasoning_effort {
+                dialect.check_reasoning_effort(effort).with_context(|| {
+                    format!("batch: item {:?}: reasoning_effort on {label}", item.id)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// The checkpoint this request names, or the default one when it names none
     /// — [`Model::default_servable`], the same zero-flag default `xwen serve`
     /// resolves. Batch moves cache state exactly as the server does: the shared
@@ -1920,9 +1962,16 @@ fn chat_message(message: &BatchMessage, shared_prefix: Option<&str>) -> Result<M
 /// over the template's own level — and is a 3.8 template parameter: supplied
 /// against a 3.6 checkpoint it is refused rather than silently dropped, the
 /// same rule as every other surface (the CLI's startup error, serve's 400).
-/// With thinking off it is accepted and inert (the template reads it only
-/// inside `enable_thinking`'s guard), and it is independent of injected
-/// reasoning. `label` is the name the refusal reports, [`run_batch`]'s own.
+/// On 3.8, with thinking off it is accepted and inert (the template reads it
+/// only inside `enable_thinking`'s guard), and it is independent of injected
+/// reasoning. On Qwen4 the level is the mode
+/// ([`ChatDialect::resolve_effort`]): a level with nothing said about thinking
+/// turns thinking on, whatever this surface's default, and the more specific
+/// word wins between the item and the batch defaults, so an item's level
+/// overrides a default `thinking: false` and an item's `thinking: false`
+/// overrides a default level. Only a level and thinking off said at the SAME
+/// layer is the contradiction that template raises on. `label` is the name the
+/// refusal reports, [`run_batch`]'s own.
 fn resolve_render(
     item: &BatchItem,
     defaults: &ItemDefaults,
@@ -1949,22 +1998,50 @@ fn resolve_render(
         .unwrap_or(ThinkingSpec::Enabled(false));
     let prefill = item.prefill.clone().filter(|text| !text.is_empty());
 
-    let (enable_thinking, injected) = match &thinking {
-        ThinkingSpec::Enabled(on) => (*on, None),
+    let injected = match &thinking {
         // An empty string is how a caller spells "not supplied" without
         // dropping the key; it asks for thinking, not for injected reasoning.
-        ThinkingSpec::Injected(text) if text.is_empty() => (true, None),
-        ThinkingSpec::Injected(text) => (true, Some(text.clone())),
+        ThinkingSpec::Injected(text) if !text.is_empty() => Some(text.clone()),
+        ThinkingSpec::Enabled(_) | ThinkingSpec::Injected(_) => None,
     };
-    // Qwen4's template names the effort in every prompt and calls thinking
-    // disabled `off`, so a level beside thinking off is a contradiction it
-    // raises on. 3.8 renders its effort sentence only inside thinking and
-    // drops the level.
-    if let Some(effort) = effort {
-        dialect
-            .check_effort_with_thinking(effort, enable_thinking)
-            .with_context(|| format!("reasoning_effort on {label}"))?;
-    }
+    // The layer that named the level is the request; what the other layer
+    // said, and this surface's own thinking-off default, are the defaults.
+    let asks = |spec: &Option<ThinkingSpec>| spec.as_ref().map(ThinkingSpec::asks_thinking);
+    let (said_thinking, request, fallback) = if item.reasoning_effort.is_some() {
+        (
+            asks(&item.thinking),
+            item.reasoning_effort,
+            EffortDefaults {
+                thinking: asks(&defaults.thinking).unwrap_or(false),
+                effort: None,
+            },
+        )
+    } else if item.thinking.is_some() {
+        (
+            asks(&item.thinking),
+            None,
+            EffortDefaults {
+                thinking: false,
+                effort: defaults.reasoning_effort,
+            },
+        )
+    } else {
+        (
+            asks(&defaults.thinking),
+            defaults.reasoning_effort,
+            EffortDefaults {
+                thinking: false,
+                effort: None,
+            },
+        )
+    };
+    let resolved = dialect
+        .resolve_effort(said_thinking, request.map(EffortRequest::Level), fallback)
+        .map_err(|refusal| {
+            anyhow::Error::new(refusal).context(format!("reasoning_effort on {label}"))
+        })?;
+    let enable_thinking = resolved.thinking;
+    let effort = resolved.effort;
     if enable_thinking && prefill.is_some() && injected.is_none() {
         bail!(
             "prefill needs the thinking span closed: set thinking to false, or to the reasoning \
@@ -2682,6 +2759,104 @@ mod tests {
             ChatDialect::Qwen38,
         )
         .expect("3.8 drops the level with thinking off");
+    }
+
+    // On Qwen4 the level is the mode, and between an item and the batch
+    // defaults the more specific word wins. Only a level beside thinking off
+    // at one layer is the contradiction the template raises on.
+    #[test]
+    fn a_qwen4_level_and_thinking_layer_item_over_defaults() {
+        let render = |spec: &BatchItem, defaults: &ItemDefaults| {
+            resolve_render(spec, defaults, "Qwen4-35B-A3B", ChatDialect::Qwen4)
+        };
+        let none = ItemDefaults::default();
+
+        // An item with only a level thinks at that level, on a surface whose
+        // default is thinking off.
+        let mut low = item("a");
+        low.reasoning_effort = Some(ReasoningEffort::Low);
+        let (opts, _) = render(&low, &none).unwrap();
+        assert!(opts.enable_thinking);
+        assert_eq!(opts.reasoning_effort, ReasoningEffort::Low);
+
+        // Even when the batch defaults said thinking off.
+        let quiet = ItemDefaults {
+            thinking: Some(ThinkingSpec::Enabled(false)),
+            ..Default::default()
+        };
+        let (opts, _) = render(&low, &quiet).unwrap();
+        assert!(opts.enable_thinking);
+        assert_eq!(opts.reasoning_effort, ReasoningEffort::Low);
+
+        // A default level makes every silent item think at it, and an item
+        // that says thinking off is off.
+        let leveled = ItemDefaults {
+            reasoning_effort: Some(ReasoningEffort::Xhigh),
+            ..Default::default()
+        };
+        let (opts, _) = render(&item("a"), &leveled).unwrap();
+        assert!(opts.enable_thinking);
+        assert_eq!(opts.reasoning_effort, ReasoningEffort::Xhigh);
+        let mut off = item("a");
+        off.thinking = Some(ThinkingSpec::Enabled(false));
+        let (opts, _) = render(&off, &leveled).unwrap();
+        assert!(!opts.enable_thinking);
+        let mut on = item("a");
+        on.thinking = Some(ThinkingSpec::Enabled(true));
+        let (opts, _) = render(&on, &leveled).unwrap();
+        assert!(opts.enable_thinking);
+        assert_eq!(opts.reasoning_effort, ReasoningEffort::Xhigh);
+
+        // The same layer saying both is refused, at the defaults as on an item.
+        let both = ItemDefaults {
+            thinking: Some(ThinkingSpec::Enabled(false)),
+            reasoning_effort: Some(ReasoningEffort::Low),
+            ..Default::default()
+        };
+        let error = format!("{:#}", render(&item("a"), &both).unwrap_err());
+        assert!(error.contains("conflicting"), "{error}");
+    }
+
+    // A level the checkpoint's template lacks fails every item carrying it, so
+    // it is refused from the request alone, before anything is loaded. A
+    // template with no parameter is left to the per-item failure.
+    #[test]
+    fn a_level_the_template_lacks_is_refused_from_the_request_alone() {
+        let parse = |text: &str| serde_json::from_str::<BatchRequest>(text).unwrap();
+        let message = r#""messages": [{ "role": "user", "content": "hi" }]"#;
+        let item_level = parse(&format!(
+            r#"{{ "items": [{{ "id": "a", {message} }}, {{ "id": "b", {message}, "reasoning_effort": "medium" }}] }}"#
+        ));
+        let error = format!(
+            "{:#}",
+            item_level
+                .check_reasoning_efforts(ChatDialect::Qwen4, "Qwen4-35B-A3B")
+                .unwrap_err()
+        );
+        assert!(
+            error.contains("\"b\"") && error.contains("Qwen4-35B-A3B"),
+            "{error}"
+        );
+        item_level
+            .check_reasoning_efforts(ChatDialect::Qwen38, "Qwen3.8-27B")
+            .expect("medium is a 3.8 level");
+        item_level
+            .check_reasoning_efforts(ChatDialect::Qwen36, "Qwen3.6-27B")
+            .expect("no parameter: the item fails on its own, with its own message");
+
+        let default_level = parse(&format!(
+            r#"{{ "items": [{{ "id": "a", {message} }}], "defaults": {{ "reasoning_effort": "high" }} }}"#
+        ));
+        let error = format!(
+            "{:#}",
+            default_level
+                .check_reasoning_efforts(ChatDialect::Qwen38, "Qwen3.8-27B")
+                .unwrap_err()
+        );
+        assert!(error.contains("defaults.reasoning_effort"), "{error}");
+        default_level
+            .check_reasoning_efforts(ChatDialect::Qwen4, "Qwen4-35B-A3B")
+            .expect("high is a Qwen4 level");
     }
 
     // The wire spelling is the templates' own; the OpenAI dialect's wider

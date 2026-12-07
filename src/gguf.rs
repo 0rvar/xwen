@@ -1171,6 +1171,7 @@ const MERGED_TENSORS: [(&str, &str, &str); 4] = [
 /// `shard_of` gains the two names beside the merged one (a split GGUF only).
 fn split_merged_tensors(
     content: &mut Content,
+    raw_of: &HashMap<String, RawTensorInfo>,
     shard_of: &mut HashMap<String, usize>,
 ) -> Result<Vec<MergedTensor>> {
     let mut found: Vec<(String, &'static str, &'static str, &'static str)> = Vec::new();
@@ -1213,20 +1214,26 @@ fn split_merged_tensors(
         };
         let rows_b = match merged {
             "attn_qkv_gate" => {
-                let (inner, keys) = (
+                let (inner, groups, state) = (
                     uint("ssm.inner_size")?,
-                    uint("ssm.group_count")? * uint("ssm.state_size")?,
+                    uint("ssm.group_count")?,
+                    uint("ssm.state_size")?,
                 );
+                let expected = groups
+                    .checked_mul(state)
+                    .and_then(|keys| keys.checked_add(inner))
+                    .and_then(|half| half.checked_mul(2));
                 ensure!(
-                    rows == 2 * keys + 2 * inner,
-                    "{name} has {rows} rows, expected q + k + v + gate = 2 * {keys} + 2 * {inner}"
+                    expected == Some(rows),
+                    "{name} has {rows} rows, expected q + k + v + gate = \
+                     2 * {groups} * {state} + 2 * {inner}"
                 );
                 inner
             }
             "ssm_beta_alpha" => {
                 let v_heads = uint("ssm.time_step_rank")?;
                 ensure!(
-                    rows == 2 * v_heads,
+                    v_heads.checked_mul(2) == Some(rows),
                     "{name} has {rows} rows, expected beta + alpha = 2 * {v_heads}"
                 );
                 v_heads
@@ -1237,24 +1244,45 @@ fn split_merged_tensors(
                     uint("hyper_connection.low_rank")?,
                 );
                 ensure!(
-                    rows == low_rank + hc,
+                    low_rank.checked_add(hc) == Some(rows),
                     "{name} has {rows} rows, expected down + inject = {low_rank} + {hc}"
                 );
                 hc
             }
         };
         let rows_a = rows - rows_b;
+        ensure!(
+            rows_a > 0 && rows_b > 0,
+            "{name} would split into {rows_a} rows of {a} and {rows_b} of {b}; neither half may \
+             be empty"
+        );
         let dtype = info.ggml_dtype;
         ensure!(
             in_dim.is_multiple_of(dtype.block_size()),
             "{name}: a row of {in_dim} is not whole {dtype:?} blocks, so its halves are not \
              separate tensors"
         );
-        let row_bytes = (in_dim / dtype.block_size() * dtype.type_size()) as u64;
+        // The second half starts where the first ends, and has to start as a
+        // tensor of its own would: on the boundary every tensor in a GGUF is
+        // padded to, which the mapped load paths bind at.
+        let second = (in_dim / dtype.block_size())
+            .checked_mul(dtype.type_size())
+            .and_then(|row| row.checked_mul(rows_a))
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .with_context(|| format!("{name}: the first half's byte length overflows"))?;
+        ensure!(
+            second.is_multiple_of(DEFAULT_ALIGNMENT),
+            "{name}: its second half would start {second} bytes in, off the \
+             {DEFAULT_ALIGNMENT}-byte tensor alignment"
+        );
+        let second = info
+            .offset
+            .checked_add(second)
+            .with_context(|| format!("{name}: the second half's offset overflows"))?;
         let parts = [format!("{prefix}{a}.weight"), format!("{prefix}{b}.weight")];
         for part in &parts {
             ensure!(
-                !content.tensor_infos.contains_key(part),
+                !content.tensor_infos.contains_key(part) && !raw_of.contains_key(part),
                 "the file stores both {name} and {part}"
             );
         }
@@ -1267,7 +1295,7 @@ fn split_merged_tensors(
             TensorInfo {
                 ggml_dtype: dtype,
                 shape: Shape::from(vec![rows_b, in_dim]),
-                offset: info.offset + rows_a as u64 * row_bytes,
+                offset: second,
             },
         ];
         edits.push((name.clone(), parts.clone(), halves));
@@ -1342,7 +1370,7 @@ pub fn open(path: impl AsRef<Path>, device: &Device) -> Result<Arc<GgufFile>> {
         None
     };
     let mut content = content;
-    let merged = split_merged_tensors(&mut content, &mut HashMap::new())
+    let merged = split_merged_tensors(&mut content, &raw, &mut HashMap::new())
         .with_context(|| format!("splitting the merged tensors of {}", path.display()))?;
     Ok(Arc::new(GgufFile {
         content,
@@ -1600,7 +1628,7 @@ fn open_split(handed: &Path, device: &Device, split_count: u64) -> Result<Arc<Gg
         tensor_infos,
         tensor_data_offset: 0,
     };
-    let merged = split_merged_tensors(&mut content, &mut shard_of)
+    let merged = split_merged_tensors(&mut content, &raw_of, &mut shard_of)
         .with_context(|| format!("splitting the merged tensors of {}", handed.display()))?;
     let mmap_wanted = matches!(device, Device::Metal(_)) && !load_classic();
     let mut shards = Vec::with_capacity(parts.len());
@@ -2983,17 +3011,19 @@ mod tests {
     }
 
     /// The metadata a merged tensor's split is read from, at a toy geometry:
-    /// one K-head of 2 (so q and k are 2 rows each), value width 3, three
-    /// V-heads, two hyper-connection streams at rank 3.
+    /// one K-head of 4 (so q and k are 4 rows each), value width 8, three
+    /// V-heads, two hyper-connection streams at rank 8. The first halves are
+    /// whole multiples of 8 rows so that, at the q8_0 row sizes the tests use,
+    /// each second half starts on the tensor alignment as a real file's does.
     fn merged_kvs() -> Vec<(&'static str, Value)> {
         vec![
             ("general.architecture", Value::String("qwen4exp".into())),
             ("qwen4exp.ssm.group_count", Value::U32(1)),
-            ("qwen4exp.ssm.state_size", Value::U32(2)),
-            ("qwen4exp.ssm.inner_size", Value::U32(3)),
+            ("qwen4exp.ssm.state_size", Value::U32(4)),
+            ("qwen4exp.ssm.inner_size", Value::U32(8)),
             ("qwen4exp.ssm.time_step_rank", Value::U32(3)),
             ("qwen4exp.hyper_connection.count", Value::U32(2)),
-            ("qwen4exp.hyper_connection.low_rank", Value::U32(3)),
+            ("qwen4exp.hyper_connection.low_rank", Value::U32(8)),
         ]
     }
 
@@ -3011,14 +3041,14 @@ mod tests {
     fn merged_tensors_read_as_their_two_halves() {
         let dir = split_dir("merged");
         let cols = 64;
-        // q + k + v + gate = 2 + 2 + 3 + 3; beta + alpha = 3 + 3; down + inject = 3 + 2.
-        let qkv_gate = q8_tensor(10, cols, 0x4D45_5247);
+        // q + k + v + gate = 4 + 4 + 8 + 8; beta + alpha = 3 + 3; down + inject = 8 + 2.
+        let qkv_gate = q8_tensor(24, cols, 0x4D45_5247);
         let beta_alpha = {
             let w = Tensor::from_vec(fill(6 * cols, 0xBE7A), (6, cols), &Device::Cpu).unwrap();
             QTensor::quantize(&w, GgmlDType::F32).unwrap()
         };
-        let hc_attn = q8_tensor(5, cols, 0xA77);
-        let hc_ffn = q8_tensor(5, cols, 0xFF);
+        let hc_attn = q8_tensor(10, cols, 0xA77);
+        let hc_ffn = q8_tensor(10, cols, 0xFF);
         let plain = q8_tensor(3, cols, 0x9);
 
         let mut meta = split_kvs(0, 3, 5);
@@ -3047,21 +3077,21 @@ mod tests {
         assert_eq!(gguf.merged_tensors().len(), 4);
         let w = Weights::from_gguf(gguf.clone()).pp("blk.0");
         for (merged, src, a, b, rows_a) in [
-            ("attn_qkv_gate", &qkv_gate, "attn_qkv", "attn_gate", 7),
+            ("attn_qkv_gate", &qkv_gate, "attn_qkv", "attn_gate", 16),
             ("ssm_beta_alpha", &beta_alpha, "ssm_beta", "ssm_alpha", 3),
             (
                 "hc_attn_down_inject",
                 &hc_attn,
                 "hc_attn_down",
                 "hc_attn_inject",
-                3,
+                8,
             ),
             (
                 "hc_ffn_down_inject",
                 &hc_ffn,
                 "hc_ffn_down",
                 "hc_ffn_inject",
-                3,
+                8,
             ),
         ] {
             let rows = src.shape().dims()[0];
@@ -3078,7 +3108,7 @@ mod tests {
         let (down, _, dtype) = w.qlinear_with_buffer("hc_attn_down").unwrap();
         assert_eq!(
             (down.out_dim, down.in_dim, dtype),
-            (3, cols, GgmlDType::Q8_0)
+            (8, cols, GgmlDType::Q8_0)
         );
         // A tensor that is not merged is untouched.
         assert_eq!(dequant(&w.qtensor("ssm_out").unwrap()), dequant(&plain));
@@ -3094,9 +3124,9 @@ mod tests {
         let dir = split_dir("merged_mix");
         let cols = 32;
         let (qkv, gate, qkv_gate) = (
-            q8_tensor(7, cols, 1),
-            q8_tensor(3, cols, 2),
-            q8_tensor(10, cols, 3),
+            q8_tensor(16, cols, 1),
+            q8_tensor(8, cols, 2),
+            q8_tensor(24, cols, 3),
         );
         let separate = dir.join("separate.gguf");
         write_gguf(
@@ -3123,7 +3153,7 @@ mod tests {
         let w = Weights::from_gguf(open(&merged, &Device::Cpu).unwrap()).pp("blk.0");
         assert_eq!(
             dequant(&w.qtensor("attn_gate").unwrap()),
-            rows_of(&qkv_gate, cols, 7, 10)
+            rows_of(&qkv_gate, cols, 16, 24)
         );
 
         let both = dir.join("both.gguf");
@@ -3144,10 +3174,57 @@ mod tests {
         write_gguf(
             &wrong,
             &merged_kvs(),
-            &[("blk.0.attn_qkv_gate.weight", &q8_tensor(12, cols, 4))],
+            &[("blk.0.attn_qkv_gate.weight", &q8_tensor(26, cols, 4))],
         );
         let err = open_err(wrong);
-        assert!(err.contains("has 12 rows"), "{err}");
+        assert!(err.contains("has 26 rows"), "{err}");
+
+        // A half with no rows is not a tensor.
+        let mut empty_half = merged_kvs();
+        for (key, value) in &mut empty_half {
+            if *key == "qwen4exp.hyper_connection.count" {
+                *value = Value::U32(0);
+            }
+        }
+        let empty = dir.join("empty.gguf");
+        write_gguf(
+            &empty,
+            &empty_half,
+            &[("blk.0.hc_attn_down_inject.weight", &q8_tensor(8, cols, 5))],
+        );
+        let err = open_err(empty);
+        assert!(err.contains("neither half may be empty"), "{err}");
+
+        // Metadata large enough to wrap the row arithmetic is a mismatch, not
+        // a panic and not a wrapped match.
+        let mut huge = merged_kvs();
+        for (key, value) in &mut huge {
+            if *key == "qwen4exp.ssm.inner_size" {
+                *value = Value::U64(u64::MAX / 2 + 9);
+            }
+        }
+        let wraps = dir.join("wraps.gguf");
+        write_gguf(&wraps, &huge, &[("blk.0.attn_qkv_gate.weight", &qkv_gate)]);
+        let err = open_err(wraps);
+        assert!(err.contains("has 24 rows"), "{err}");
+
+        // A second half that would start off the tensor alignment is refused:
+        // one K-head of 1 and value width 1 puts it 3 q8_0 rows in.
+        let mut odd = merged_kvs();
+        for (key, value) in &mut odd {
+            match *key {
+                "qwen4exp.ssm.state_size" | "qwen4exp.ssm.inner_size" => *value = Value::U32(1),
+                _ => {}
+            }
+        }
+        let unaligned = dir.join("unaligned.gguf");
+        write_gguf(
+            &unaligned,
+            &odd,
+            &[("blk.0.attn_qkv_gate.weight", &q8_tensor(4, cols, 6))],
+        );
+        let err = open_err(unaligned);
+        assert!(err.contains("tensor alignment"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

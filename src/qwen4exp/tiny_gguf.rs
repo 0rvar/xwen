@@ -70,6 +70,10 @@ use crate::gguf::{RawDtype, StoredDtype};
 pub struct TinyGeometry {
     /// `general.name` — what identifies a checkpoint (never the architecture).
     pub general_name: String,
+    /// `tokenizer.ggml.pre`, which says whose tokenizer made the file's ids:
+    /// `qwen35` on the real Flash-Next shards, `qwen4` on Qwen4-35B-A3B.
+    /// `None` writes no key.
+    pub vocab_pre: Option<String>,
     pub n_layer: usize,
     /// Full attention at every layer where `(il + 1) % interval == 0`.
     pub full_attention_interval: usize,
@@ -136,6 +140,7 @@ impl Default for TinyGeometry {
     fn default() -> Self {
         Self {
             general_name: "Tiny Qwen4Exp".to_string(),
+            vocab_pre: Some("qwen35".to_string()),
             n_layer: 4,
             full_attention_interval: 4,
             hidden: 64,
@@ -359,7 +364,11 @@ fn metadata(geo: &TinyGeometry) -> Vec<(String, Value)> {
     let u32_array = |vs: Vec<usize>| Value::Array(vs.into_iter().map(u32v).collect());
     let u64_array = |vs: &[u64]| Value::Array(vs.iter().copied().map(Value::U64).collect());
 
-    let mut kv: Vec<(String, Value)> = vec![
+    let mut kv: Vec<(String, Value)> = vec![];
+    if let Some(pre) = &geo.vocab_pre {
+        kv.push(("tokenizer.ggml.pre".into(), Value::String(pre.clone())));
+    }
+    kv.extend([
         ("general.architecture".into(), Value::String(a.into())),
         (
             "general.name".into(),
@@ -477,7 +486,7 @@ fn metadata(geo: &TinyGeometry) -> Vec<(String, Value)> {
             "tokenizer.ggml.eos_token_id".into(),
             Value::U32(geo.eos_token_id),
         ),
-    ];
+    ]);
     kv.sort_by(|x, y| x.0.cmp(&y.0));
     kv
 }
@@ -1188,6 +1197,11 @@ pub(crate) fn write_tiny_qwen4exp_qwen4(
         ("hc_attn_down_inject", "hc_attn_down", "hc_attn_inject"),
         ("hc_ffn_down_inject", "hc_ffn_down", "hc_ffn_inject"),
     ];
+    // The dtype mix is Qwen4-35B-A3B's, and so is the pre-tokenizer key.
+    let geo = &TinyGeometry {
+        vocab_pre: Some("qwen4".to_string()),
+        ..geo.clone()
+    };
     let mut planes: Vec<Plane> = tensor_specs(geo)
         .into_iter()
         .map(|spec| {

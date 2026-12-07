@@ -50,6 +50,10 @@ pub struct Generator {
     /// Populated on the first nonzero ceiling and never invalidated — the
     /// tokenizer is fixed for the life of the generator.
     think_statics: Option<ThinkStatics>,
+    /// Whether this checkpoint closes a reasoning block with no line break
+    /// before `</think>` ([`crate::chat::ChatDialect::closes_thinking_tight`]),
+    /// which is the shape a forced close then takes.
+    tight_think_close: bool,
     /// Token ids banned from every draw for the life of the generator
     /// (`--ban-string`), sorted. Empty by default.
     blacklist: Vec<u32>,
@@ -875,12 +879,15 @@ impl ThinkBudget {
     /// budget left to answer in is the failure mode this controller exists to
     /// avoid.
     const CONCLUSION_RESERVE: usize = 64;
-    /// What `reserve()` comes to for the compiled-in injection strings under the
-    /// Laguna vocabulary. `feasible_think_budget` answers before any tokenizer
-    /// is in reach — an API layer clamps a request long before it takes the
-    /// model — so the value is pinned here rather than encoded on demand.
-    /// `pinned_reserve_matches_the_encoded_injections` fails the moment an
-    /// injection string, `CONCLUSION_RESERVE` or the vocabulary moves it.
+    /// What `reserve()` comes to for the compiled-in injection strings, as the
+    /// largest value over the embedded vocabularies (`PINNED_RESERVES` has each
+    /// one's own). `feasible_think_budget` answers before any tokenizer is in
+    /// reach — an API layer clamps a request long before it takes the model —
+    /// so the value is pinned here rather than encoded on demand, and pinned
+    /// at the maximum so a ceiling it accepts is one every vocabulary's decode
+    /// loop accepts. `pinned_reserve_matches_the_encoded_injections` fails the
+    /// moment an injection string, `CONCLUSION_RESERVE` or a vocabulary moves
+    /// it.
     const PINNED_RESERVE: usize = 109;
     /// Smallest budget the schedule can express. Below this the wrap-up window
     /// `[0.90N, 0.95N]` is narrower than one token and can contain no integer
@@ -959,7 +966,10 @@ impl ThinkBudget {
     /// controller through `from_statics` instead.
     #[cfg(test)]
     fn new(budget: usize, tokenizer: &LagunaTokenizer) -> Result<Self> {
-        Ok(Self::from_statics(budget, ThinkStatics::new(tokenizer)?))
+        Ok(Self::from_statics(
+            budget,
+            ThinkStatics::new(tokenizer, false)?,
+        ))
     }
 
     /// Build a controller for a nonzero budget from an already-scanned vocab.
@@ -1197,9 +1207,18 @@ struct ThinkStatics {
 }
 
 impl ThinkStatics {
-    fn new(tokenizer: &LagunaTokenizer) -> Result<Self> {
+    /// `tight` is [`crate::chat::ChatDialect::closes_thinking_tight`]: the
+    /// transition then ends at its full stop and `</think>` follows it
+    /// directly, where every other dialect closes on a line of its own.
+    fn new(tokenizer: &LagunaTokenizer, tight: bool) -> Result<Self> {
         let think_close = tokenizer.specials().think_close;
-        let mut transition = tokenizer.encode(ThinkBudget::TRANSITION_TEXT)?;
+        let text = ThinkBudget::TRANSITION_TEXT;
+        let text = if tight {
+            text.trim_end_matches('\n')
+        } else {
+            text
+        };
+        let mut transition = tokenizer.encode(text)?;
         transition.push(think_close);
         Ok(Self {
             wait_ids: scan_wait_tokens(tokenizer)?,
@@ -1418,6 +1437,7 @@ impl Generator {
             min_think: 0,
             think: ThinkBudget::off(),
             think_statics: None,
+            tight_think_close: false,
             blacklist: Vec::new(),
             drafter_horizon_logged: false,
             grammar: None,
@@ -1460,10 +1480,19 @@ impl Generator {
     ) -> Result<Self> {
         let source = crate::checkpoint::CheckpointSource::open(model, device, entry)?;
         let cfg = source.config()?;
-        let tok = Self::load_tokenizer(&source, tokenizer)?;
+        // One identity for everything that follows the checkpoint rather than
+        // the architecture: the tokenizer, the chat dialect, the shape a
+        // forced reasoning close takes.
+        let checkpoint = source
+            .identify(&cfg, entry, "the checkpoint it was opened as")?
+            .model();
+        let tok = Self::load_tokenizer(&source, tokenizer, checkpoint)?;
+        let dialect = checkpoint.chat_dialect();
         let sampler = Sampler::new(sampling, cfg.eog_tokens.clone(), tok.vocab_size());
         let model = XwenModel::load(source, runner, max_ctx)?;
-        Ok(Self::new(model, tok, sampler))
+        let mut generator = Self::new(model, tok, sampler);
+        generator.tight_think_close = dialect.closes_thinking_tight();
+        Ok(generator)
     }
 
     /// The vocabulary a load runs on: the caller's override, else the
@@ -1475,6 +1504,7 @@ impl Generator {
     fn load_tokenizer(
         source: &crate::checkpoint::CheckpointSource,
         override_path: Option<&Path>,
+        checkpoint: crate::hub::Model,
     ) -> Result<LagunaTokenizer> {
         if let Some(path) = override_path {
             return LagunaTokenizer::from_file(path)
@@ -1485,19 +1515,15 @@ impl Generator {
                 format!("reading this checkpoint's own tokenizer {}", path.display())
             }),
             // A GGUF carries no tokenizer.json; the binary embeds one per GGUF
-            // vocabulary. Which one follows the identity that decides the chat
-            // dialect, so a file nothing identifies gets the tokenizer of the
-            // checkpoint it is run as.
-            None => {
-                let cfg = source.config()?;
-                let model = source.identify(&cfg, None, "")?.model();
-                LagunaTokenizer::embedded_for(model.vocab_family())?.with_context(|| {
-                    format!(
-                        "{model} ships its tokenizer.json beside its weights and {} has none",
-                        source.path().display()
-                    )
-                })
-            }
+            // vocabulary. Which one follows `checkpoint`, the identity that
+            // also decides the chat dialect, so a file nothing identifies gets
+            // the tokenizer of the checkpoint it is run as.
+            None => LagunaTokenizer::embedded_for(checkpoint.vocab_family())?.with_context(|| {
+                format!(
+                    "{checkpoint} ships its tokenizer.json beside its weights and {} has none",
+                    source.path().display()
+                )
+            }),
         }
     }
 
@@ -1529,7 +1555,7 @@ impl Generator {
             return Ok(());
         }
         if self.think_statics.is_none() {
-            self.think_statics = Some(ThinkStatics::new(&self.tokenizer)?);
+            self.think_statics = Some(ThinkStatics::new(&self.tokenizer, self.tight_think_close)?);
         }
         let statics = self.think_statics.clone().expect("just populated");
         self.think = ThinkBudget::from_statics(n, statics);
@@ -4558,7 +4584,8 @@ mod tests {
         // one — which is the arm that must not change.
         assert!(source.tokenizer_path().is_some());
 
-        let tok = Generator::load_tokenizer(&source, None).expect("the checkpoint's tokenizer");
+        let tok = Generator::load_tokenizer(&source, None, crate::hub::Model::Qwen34B)
+            .expect("the checkpoint's tokenizer");
         let specials = tok.specials();
         assert_eq!(specials.im_start, Some(151644));
         assert_eq!(specials.im_end, Some(151645));
@@ -4577,8 +4604,9 @@ mod tests {
         // An explicit --tokenizer still wins over the checkpoint's own, which is
         // the whole point of the flag.
         let override_path = dir.join("tokenizer.json");
-        let overridden = Generator::load_tokenizer(&source, Some(&override_path))
-            .expect("an explicit tokenizer path");
+        let overridden =
+            Generator::load_tokenizer(&source, Some(&override_path), crate::hub::Model::Qwen34B)
+                .expect("an explicit tokenizer path");
         assert_eq!(overridden.specials().im_end, Some(151645));
     }
 
@@ -4603,21 +4631,60 @@ mod tests {
             "the probe does not tell the tokenizers apart"
         );
 
-        for (name, want) in [
-            ("Qwen4-35B-A3B", &qwen4),
-            ("Qwen3.8 Flash Next", &qwen36),
-            ("Somebody's finetune", &qwen36),
-        ] {
-            let geo = TinyGeometry {
-                general_name: name.to_string(),
-                ..TinyGeometry::default()
+        // What `Generator::load` does with a file and a selection: one
+        // identity, then the tokenizer that identity's vocabulary names.
+        let dir = &dir;
+        let load =
+            |case: usize, name: &str, pre: Option<&str>, selected: Option<crate::hub::Model>| {
+                let geo = TinyGeometry {
+                    general_name: name.to_string(),
+                    vocab_pre: pre.map(str::to_string),
+                    ..TinyGeometry::default()
+                };
+                let path = dir.join(format!("{case}.gguf"));
+                write_tiny_qwen4exp(&path, &geo).unwrap();
+                let source =
+                    crate::checkpoint::CheckpointSource::open(&path, &Device::Cpu, selected)?;
+                let cfg = source.config()?;
+                let checkpoint = source.identify(&cfg, selected, "the selection")?.model();
+                Generator::load_tokenizer(&source, None, checkpoint)?.encode(probe)
             };
-            let path = dir.join(format!("{}.gguf", name.len()));
-            write_tiny_qwen4exp(&path, &geo).unwrap();
-            let source =
-                crate::checkpoint::CheckpointSource::open(&path, &Device::Cpu, None).unwrap();
-            let tok = Generator::load_tokenizer(&source, None).unwrap();
-            assert_eq!(&tok.encode(probe).unwrap(), want, "{name}");
+        let qwen4_entry = Some(crate::hub::Model::Qwen4_35BA3B);
+        let flash_entry = Some(crate::hub::Model::Qwen38FlashNext);
+        for (case, (name, pre, selected, want)) in [
+            ("Qwen4-35B-A3B", Some("qwen4"), None, &qwen4),
+            ("Qwen3.8 Flash Next", Some("qwen35"), None, &qwen36),
+            // A file that names nothing is what its pre-tokenizer key says.
+            ("Somebody's finetune", Some("qwen35"), None, &qwen36),
+            ("Somebody's finetune", Some("qwen4"), None, &qwen4),
+            // With no key either, it is assumed to be the architecture's entry,
+            // and a selection settles it.
+            ("Somebody's finetune", None, None, &qwen36),
+            ("Somebody's finetune", None, qwen4_entry, &qwen4),
+            ("Somebody's finetune", Some("qwen4"), qwen4_entry, &qwen4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let got = load(case, name, pre, selected).unwrap();
+            assert_eq!(&got, want, "{name}, pre {pre:?}, selected {selected:?}");
+        }
+        // A name or a selection that disagrees with the key is refused, never
+        // run under either tokenizer.
+        for (case, (name, pre, selected)) in [
+            ("Qwen4-35B-A3B", "qwen35", None),
+            ("Qwen3.8 Flash Next", "qwen4", None),
+            ("Somebody's finetune", "qwen35", qwen4_entry),
+            ("Somebody's finetune", "qwen4", flash_entry),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let err = load(100 + case, name, Some(pre), selected).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("tokenizer.ggml.pre"),
+                "{name}, pre {pre}, selected {selected:?}: {err:#}"
+            );
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -6101,17 +6168,104 @@ mod tests {
     }
 
     // The reserve `feasible_think_budget` answers with, having no tokenizer to
-    // encode the injections with, has to be exactly what a real controller keeps
-    // spare — otherwise it clamps to ceilings the decode loop then rejects.
+    // encode the injections with, has to cover what a real controller keeps
+    // spare under every embedded vocabulary — otherwise it clamps to ceilings
+    // the decode loop then rejects. Each vocabulary's own figure is pinned, in
+    // the close shape its dialect uses, and the shared constant is their
+    // maximum.
     #[test]
     fn pinned_reserve_matches_the_encoded_injections() {
-        let b = ThinkBudget::new(64, &tokenizer()).unwrap();
+        use crate::hub::VocabFamily;
+        const PINNED_RESERVES: [(VocabFamily, bool, usize); 3] = [
+            (VocabFamily::Qwen36, false, 109),
+            (VocabFamily::Qwen4, true, 108),
+            (VocabFamily::Flint, false, 106),
+        ];
+        for (family, tight, pinned) in PINNED_RESERVES {
+            let tok = LagunaTokenizer::embedded_for(family).unwrap().unwrap();
+            let statics = ThinkStatics::new(&tok, tight).unwrap();
+            let b = ThinkBudget::from_statics(64, statics);
+            assert_eq!(
+                b.reserve(),
+                pinned,
+                "the injection strings reserve {} tokens under {family:?}; update its pin",
+                b.reserve(),
+            );
+        }
         assert_eq!(
-            b.reserve(),
-            ThinkBudget::PINNED_RESERVE,
-            "the injection strings now reserve {} tokens; update PINNED_RESERVE",
-            b.reserve(),
+            PINNED_RESERVES.iter().map(|p| p.2).max(),
+            Some(ThinkBudget::PINNED_RESERVE)
         );
+    }
+
+    // A tight dialect's forced close is the transition sentence and then
+    // `</think>`, with no line break between them; every other dialect keeps
+    // the line break, token for token as before.
+    #[test]
+    fn a_tight_dialect_closes_without_a_line_break() {
+        let tok = LagunaTokenizer::embedded_qwen4().unwrap();
+        let close = tok.specials().think_close;
+        let tight = ThinkStatics::new(&tok, true).unwrap().transition;
+        let loose = ThinkStatics::new(&tok, false).unwrap().transition;
+        assert_eq!((tight.last(), loose.last()), (Some(&close), Some(&close)));
+        let text = |ids: &[u32]| tok.decode(&ids[..ids.len() - 1]).unwrap();
+        assert_eq!(format!("{}\n", text(&tight)), ThinkBudget::TRANSITION_TEXT);
+        assert_eq!(text(&loose), ThinkBudget::TRANSITION_TEXT);
+
+        let legacy = tokenizer();
+        let mut want = legacy.encode(ThinkBudget::TRANSITION_TEXT).unwrap();
+        want.push(legacy.specials().think_close);
+        assert_eq!(ThinkStatics::new(&legacy, false).unwrap().transition, want);
+
+        use crate::chat::ChatDialect;
+        for dialect in [
+            ChatDialect::Qwen36,
+            ChatDialect::Qwen38,
+            ChatDialect::Qwen3,
+            ChatDialect::Qwen3Instruct,
+            ChatDialect::Flint,
+        ] {
+            assert!(!dialect.closes_thinking_tight(), "{dialect:?}");
+        }
+        assert!(ChatDialect::Qwen4.closes_thinking_tight());
+    }
+
+    // What a forced close leaves in the live cache is what the next request
+    // replays: the Qwen4 template strips the reasoning before `</think>`, so
+    // the forced tokens have to be the stripped form's own, or the turn's
+    // history differs from its live context by a token and the cache misses.
+    #[test]
+    fn a_forced_tight_close_is_what_the_next_prompt_replays() {
+        use crate::chat::{ChatDialect, ChatOptions, Message, build_prompt};
+        let tok = LagunaTokenizer::embedded_qwen4().unwrap();
+        let replayed = |reasoning: String| {
+            let messages = [
+                Message::User("Hi".into()),
+                Message::Assistant {
+                    content: "Hello".into(),
+                    reasoning: Some(reasoning),
+                    tool_calls: vec![],
+                },
+                Message::User("Again".into()),
+            ];
+            let opts = ChatOptions::for_dialect(ChatDialect::Qwen4);
+            tok.encode(&build_prompt(&messages, &opts).unwrap())
+                .unwrap()
+        };
+        let holds = |hay: &[u32], needle: &[u32]| hay.windows(needle.len()).any(|w| w == needle);
+        let answer = tok.encode("Hello").unwrap();
+        for tight in [true, false] {
+            let live = ThinkStatics::new(&tok, tight).unwrap().transition;
+            let text = tok.decode(&live[..live.len() - 1]).unwrap();
+            let mut seam = live.clone();
+            seam.extend(&answer);
+            let history = replayed(format!("First thoughts.\n\n{text}"));
+            assert_eq!(
+                holds(&history, &seam),
+                tight,
+                "tight {tight}: the forced close and the replayed one"
+            );
+        }
     }
 
     // A requested ceiling comes back untouched when it fits and lowered to the
@@ -6119,7 +6273,7 @@ mod tests {
     // would reject once prefill has already been paid for.
     #[test]
     fn feasible_think_budget_agrees_with_the_guard() {
-        let statics = ThinkStatics::new(&tokenizer()).unwrap();
+        let statics = ThinkStatics::new(&tokenizer(), false).unwrap();
         let accepted = |budget: usize, max_new: usize| {
             let b = ThinkBudget::from_statics(budget, statics.clone());
             check_think_budget(&b, 0, max_new).is_ok()

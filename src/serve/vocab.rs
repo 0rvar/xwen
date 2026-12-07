@@ -656,6 +656,8 @@ mod tests {
         assert!(qwen4.source().is_none(), "the embedded one");
         assert_eq!(qwen4.family(), VocabFamily::Qwen4);
         assert!(!Arc::ptr_eq(qwen4.tokenizer(), qwen36.tokenizer()));
+        // Same mask width, so only identity says each family got its own trie.
+        assert!(!std::ptr::eq(qwen4.grammars(), qwen36.grammars()));
 
         assert_eq!(qwen4.tokenizer().specials(), qwen36.tokenizer().specials());
         assert_eq!(mask_width(&qwen4), mask_width(&qwen36));

@@ -199,23 +199,38 @@ impl ThinkArgs {
         dialect: xwen::chat::ChatDialect,
         name: &str,
     ) -> Result<ChatOptions> {
+        use xwen::chat::{EffortDefaults, EffortRefusal, EffortRequest};
         let mut opts = ChatOptions::for_dialect(dialect);
-        opts.enable_thinking = !self.no_think;
-        if let Some(effort) = self.reasoning_effort {
-            let effort = ReasoningEffort::from(effort);
-            ensure!(
-                dialect.supports_reasoning_effort(),
-                "--reasoning-effort {effort}: {name} renders a chat template with no \
-                 reasoning_effort parameter (it is a Qwen 3.8 template feature, and Qwen4's)",
-            );
-            dialect
-                .check_reasoning_effort(effort)
-                .with_context(|| format!("--reasoning-effort {effort} on {name}"))?;
-            dialect
-                .check_effort_with_thinking(effort, opts.enable_thinking)
-                .with_context(|| {
-                    format!("--reasoning-effort {effort} with --no-think on {name}")
-                })?;
+        let effort = self.reasoning_effort.map(ReasoningEffort::from);
+        // The flags are the request: `--no-think` is an explicit off, its
+        // absence says nothing, and the CLI's own default is thinking on.
+        let resolved = dialect
+            .resolve_effort(
+                self.no_think.then_some(false),
+                effort.map(EffortRequest::Level),
+                EffortDefaults {
+                    thinking: true,
+                    effort: None,
+                },
+            )
+            .map_err(|refusal| {
+                let effort = effort.map(|e| e.to_string()).unwrap_or_default();
+                match refusal {
+                    EffortRefusal::NoParameter => anyhow::anyhow!(
+                        "--reasoning-effort {effort}: {name} renders a chat template with no \
+                         reasoning_effort parameter (it is a Qwen 3.8 template feature, and \
+                         Qwen4's)",
+                    ),
+                    EffortRefusal::LevelWithThinkingOff(error) => anyhow::Error::new(error)
+                        .context(format!(
+                            "--reasoning-effort {effort} with --no-think on {name}"
+                        )),
+                    other => anyhow::Error::new(other)
+                        .context(format!("--reasoning-effort {effort} on {name}")),
+                }
+            })?;
+        opts.enable_thinking = resolved.thinking;
+        if let Some(effort) = resolved.effort {
             opts.reasoning_effort = effort;
         }
         Ok(opts)
@@ -1605,6 +1620,10 @@ fn batch_request(
     // checkpoint. Gated here, BEFORE `resolve_model` fetches: the refusal costs
     // nothing now and a download later.
     ensure_servable(size)?;
+    // A level the checkpoint's template does not have fails every item that
+    // carries it, and the checkpoint is known before the load, so the request
+    // is refused here instead of after it.
+    request.check_reasoning_efforts(size.chat_dialect(), size.full_name())?;
 
     let load_start = std::time::Instant::now();
     let mut generator = build_generator(

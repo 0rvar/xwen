@@ -255,9 +255,13 @@ pub enum ServeLog {
     },
     /// The configured context length is larger than the checkpoint was converted
     /// with, so the smaller one is served.
+    ///
+    /// `capped` is set when the served length is below the checkpoint's trained
+    /// context because nothing past it is verified; it is the sentence saying so.
     ContextClamped {
         requested: usize,
         trained: usize,
+        capped: Option<String>,
     },
     /// The listener is up.
     Listening {
@@ -555,9 +559,21 @@ impl ServeLog {
     /// without being worth stderr.
     pub fn render(&self) -> Option<String> {
         Some(match self {
-            ServeLog::ContextClamped { requested, trained } => format!(
+            ServeLog::ContextClamped {
+                requested,
+                trained,
+                capped: None,
+            } => format!(
                 "warning: context_length {requested} exceeds the checkpoint's {trained}-token \
                  context; serving with {trained}"
+            ),
+            ServeLog::ContextClamped {
+                requested,
+                trained,
+                capped: Some(reason),
+            } => format!(
+                "warning: context_length {requested} is past what this checkpoint runs at; \
+                 serving with {trained}: {reason}"
             ),
             ServeLog::Listening {
                 address,
@@ -1124,6 +1140,7 @@ mod tests {
             line(ServeLog::ContextClamped {
                 requested: 1_000_000,
                 trained: 262_144,
+                capped: None,
             }),
             "warning: context_length 1000000 exceeds the checkpoint's 262144-token context; \
              serving with 262144"

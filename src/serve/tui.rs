@@ -2038,6 +2038,7 @@ mod tests {
             ServeLog::ContextClamped {
                 requested: 1_000_000,
                 trained: 262_144,
+                capped: None,
             },
             ServeLog::Listening {
                 address: "127.0.0.1:5241".to_string(),

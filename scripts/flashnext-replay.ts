@@ -8,7 +8,7 @@
 // exact trajectory, and its own argmax at every step is compared with the
 // oracle's. Method and first results: docs/qwen4exp-parity-2026-08-29.md.
 //
-// Grading, per fixture (N = 64 steps):
+// Grading, per fixture (N = 64 steps on Flash-Next, 256 on Qwen4-35B-A3B):
 //   - a step AGREES when the candidate's top-1 is the oracle's token;
 //   - otherwise it is EXCUSED as a near-tie when EITHER
 //       (a) the oracle's own margin over the candidate's pick is below the band
@@ -22,9 +22,27 @@
 //           PLE device tail is the recorded case: reversing the summation order
 //           of one host f32 dot product reproduced the identical "hard"
 //           mismatch (docs/log.md 2026-09-05, gate and conv);
+//       or, on Qwen4-35B-A3B only,
+//       (c) the oracle's own CPU backend, teacher-forced along the same
+//           trajectory, holds the oracle's token over the candidate's pick by
+//           less than the band (or prefers the pick outright). llama.cpp does
+//           not make that decision the same way on its two backends, so a
+//           disagreement there grades the oracle's backend and not xwen. This
+//           checkpoint's Q8_0 continuations are near-tie-dense: the CPU
+//           backend leaves the Metal trajectory on 23 of 768 steps
+//           (2026-12-07);
 //   - anything else is a HARD mismatch and fails the fixture;
-//   - more than 8 excused steps fails the fixture (a flood of near-ties is drift);
+//   - Flash-Next: more than 8 excused steps fails the fixture (a flood of
+//     near-ties is drift);
+//   - Qwen4-35B-A3B: there is no fixed cap, because the oracle's own backends
+//     exceed 8 on the long fixture. The bar is the CPU witness's count, over
+//     all fixtures together: the run fails when xwen leaves the Metal
+//     trajectory on more steps than llama.cpp CPU does by over two standard
+//     errors of the difference, 2 * sqrt(xwen + cpu). Both counts are printed,
+//     so the plain comparison is always in the output;
 //   - a non-finite logit anywhere fails the fixture.
+//
+// Flash-Next's grading is rules (a) and (b) and the cap of 8, unchanged.
 //
 // Usage:
 //   bun scripts/flashnext-replay.ts [--control XWEN_PLE_TAIL_CLASSIC=1[,K=V...]]
@@ -56,7 +74,12 @@ import { modelPath, rejectUnknownFlags, resolveModelRef } from "./hf";
 const root = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 const args = process.argv.slice(2);
 const flag = (name: string) => args.includes(`--${name}`);
+// Both spellings, `--name value` and `--name=value`: the unknown-flag check
+// accepts either, so reading only one would run the default and report it as
+// what was asked for.
 const opt = (name: string, dflt: string) => {
+  const joined = args.find((a) => a.startsWith(`--${name}=`));
+  if (joined !== undefined) return joined.slice(name.length + 3) || dflt;
   const i = args.indexOf(`--${name}`);
   return i >= 0 && args[i + 1] ? args[i + 1] : dflt;
 };
@@ -66,7 +89,6 @@ const fail = (msg: string): never => {
 };
 
 rejectUnknownFlags("flashnext-replay", args, ["dir", "steps", "port", "control", "model", "oracle", "rebuild-oracle"]);
-const steps = Number(opt("steps", "64"));
 const port = Number(opt("port", "18099"));
 const controlSpec = opt("control", "");
 const control: Record<string, string> = {};
@@ -83,9 +105,27 @@ if (!existsSync(bin)) fail(`${bin} missing; cargo build --release --bin logits-d
 // aliases. The fixtures are token ids of the vocabulary the qwen4exp
 // checkpoints share, so any other registry checkpoint is refused by name; a
 // path is the operator's word that the file is a qwen4exp build.
-const QWEN4EXP: Record<string, { oracle: string; dir: string }> = {
-  "flash-next": { oracle: "reference/llama.cpp", dir: "/tmp/xwen-flashnext-replay" },
-  "qwen4-35b": { oracle: "reference/llama.cpp-qwen4", dir: "/tmp/xwen-qwen4-replay" },
+// Each checkpoint also names its fixtures, which hold ids from ITS tokenizer
+// (the two share an id space and split a minority of words differently), and
+// whether the oracle's CPU backend is run as a second witness.
+type Checkpoint = { oracle: string; dir: string; fixtures: string; ids: Record<string, string> | null; cpuWitness: boolean; steps: number };
+const QWEN4EXP: Record<string, Checkpoint> = {
+  "flash-next": {
+    oracle: "reference/llama.cpp",
+    dir: "/tmp/xwen-flashnext-replay",
+    fixtures: "tests/fixtures/parity-prompts.json",
+    ids: null,
+    cpuWitness: false,
+    steps: 64,
+  },
+  "qwen4-35b": {
+    oracle: "reference/llama.cpp-qwen4",
+    dir: "/tmp/xwen-qwen4-replay",
+    fixtures: "tests/fixtures/qwen4-prompts.json",
+    ids: { "code-short": "parity-code-short", "text-mixed": "parity-text-mixed", "long-mixed": "parity-long-mixed" },
+    cpuWitness: true,
+    steps: 256,
+  },
 };
 const { model, checkpoint } = (() => {
   try {
@@ -98,6 +138,7 @@ const { model, checkpoint } = (() => {
     return fail((e as Error).message);
   }
 })();
+const steps = Number(opt("steps", String(checkpoint.steps)));
 const dir = opt("dir", checkpoint.dir);
 const oracleDir = resolve(root, opt("oracle", checkpoint.oracle));
 const oracleBin = join(oracleDir, "build/bin/llama-server");
@@ -125,8 +166,15 @@ const sha256 = async (path: string) =>
 const pin = await run(["git", "-C", oracleDir, "rev-parse", "HEAD"]);
 const oracleVersion = await run([oracleBin, "--version"]);
 if (!oracleVersion.includes(pin.slice(0, 7))) fail(`llama-server version "${oracleVersion}" is not the pinned ${pin.slice(0, 7)}; rebuild the oracle`);
-const fixturesPath = join(root, "tests/fixtures/parity-prompts.json");
-const fixtures: { id: string; tokens: number[] }[] = (await Bun.file(fixturesPath).json()).prompts;
+const fixturesPath = join(root, checkpoint.fixtures);
+const fixtures: { id: string; tokens: number[] }[] = await (async () => {
+  const all: { id: string; tokens?: number[]; ids?: number[] }[] = (await Bun.file(fixturesPath).json()).prompts;
+  if (!checkpoint.ids) return all.map((f) => ({ id: f.id, tokens: f.tokens! }));
+  return Object.entries(checkpoint.ids).map(([id, name]) => {
+    const f = all.find((x) => x.id === name) ?? fail(`${fixturesPath} has no prompt ${name}`);
+    return { id, tokens: (f.ids ?? f.tokens)! };
+  });
+})();
 mkdirSync(dir, { recursive: true });
 
 // ------------------------------------------------------------------ oracle
@@ -136,11 +184,12 @@ type OracleDump = { kind: "greedy"; model: string; tokens: number[]; steps: Step
 
 async function cachedOracle(id: string, tokens: number[]): Promise<OracleDump | null> {
   const path = join(dir, `${id}.oracle.json`);
-  if (flag("rebuild-oracle") || !existsSync(path)) return null;
+  if (!existsSync(path)) return null;
   try {
     const j = (await Bun.file(path).json()) as OracleDump;
     const ok =
       j.kind === "greedy" &&
+      j.model === model &&
       j.steps?.length === steps &&
       JSON.stringify(j.tokens) === JSON.stringify(tokens) &&
       j.oracleProvenance?.oraclePin === pin;
@@ -150,14 +199,17 @@ async function cachedOracle(id: string, tokens: number[]): Promise<OracleDump | 
   }
 }
 
-async function buildOracles(missing: { id: string; tokens: number[] }[]) {
+// `forced` set: the CPU witness, teacher-forced along the Metal oracle's
+// trajectory and recording its own top-20 at each step. Unset: the oracle
+// itself, free-running greedy on Metal.
+async function buildOracles(missing: { id: string; tokens: number[] }[], forced: Map<string, number[]> | null = null) {
   try {
     await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(500) });
     fail(`port ${port} already answers; another server is up`);
   } catch (e) {
     if (String(e).includes("already answers")) throw e;
   }
-  const server = Bun.spawn([oracleBin, "-m", model, "-ngl", "999", "-c", "4096", "--parallel", "1", "--host", "127.0.0.1", "--port", String(port)], {
+  const server = Bun.spawn([oracleBin, "-m", model, "-ngl", forced ? "0" : "999", "-c", "4096", "--parallel", "1", "--host", "127.0.0.1", "--port", String(port)], {
     cwd: root,
     env: baseEnv,
     stdout: Bun.file(join(dir, "oracle.stdout")),
@@ -207,18 +259,19 @@ async function buildOracles(missing: { id: string; tokens: number[] }[]) {
         const top: [number, number][] = probs[0].top_logprobs.map((p: any) => [p.id, p.logprob]);
         top.sort((a, b) => b[1] - a[1]);
         if (top.length < 5 || !top.every((p) => Number.isInteger(p[0]) && Number.isFinite(p[1]))) fail(`oracle ${f.id} step ${i}: bad probabilities`);
-        out.push({ token: top[0][0], top1: top[0], top2: top[1], top5: top.slice(0, 5) });
-        tokens.push(top[0][0]);
+        const next = forced ? forced.get(f.id)![i] : top[0][0];
+        out.push({ token: next, top1: top[0], top2: top[1], top5: forced ? top : top.slice(0, 5) });
+        tokens.push(next);
       }
-      const dump: OracleDump = {
-        kind: "greedy",
+      const dump = {
+        kind: forced ? "cpu-witness" : "greedy",
         model,
         tokens: f.tokens,
         steps: out,
         oracleProvenance: { oraclePin: pin, oracleVersion, oracleSha256: await sha256(oracleBin), date: new Date().toISOString(), steps },
       };
-      await Bun.write(join(dir, `${f.id}.oracle.json`), JSON.stringify(dump));
-      console.log(JSON.stringify({ fixture: f.id, oracle: "built", steps }));
+      await Bun.write(join(dir, `${f.id}.${forced ? "oraclecpu" : "oracle"}.json`), JSON.stringify(dump));
+      console.log(JSON.stringify({ fixture: f.id, [forced ? "cpuWitness" : "oracle"]: "built", steps }));
     }
   } finally {
     await stop();
@@ -226,9 +279,41 @@ async function buildOracles(missing: { id: string; tokens: number[] }[]) {
 }
 
 const missing: { id: string; tokens: number[] }[] = [];
-for (const f of fixtures) if (!(await cachedOracle(f.id, f.tokens))) missing.push(f);
+// --rebuild-oracle decides what is built, never what is read back afterwards.
+for (const f of fixtures) if (flag("rebuild-oracle") || !(await cachedOracle(f.id, f.tokens))) missing.push(f);
 if (missing.length) await buildOracles(missing);
 else console.log(JSON.stringify({ oracle: "reused", pin: pin.slice(0, 7), fixtures: fixtures.map((f) => f.id) }));
+
+// The CPU witness is valid for exactly one Metal trajectory, so it is rebuilt
+// whenever the oracle dump it was forced along was.
+async function cachedWitness(id: string, oracle: OracleDump): Promise<OracleDump | null> {
+  const path = join(dir, `${id}.oraclecpu.json`);
+  if (!existsSync(path)) return null;
+  try {
+    const j = (await Bun.file(path).json()) as OracleDump & { kind: string };
+    const ok =
+      j.kind === "cpu-witness" &&
+      j.model === model &&
+      j.steps?.length === steps &&
+      JSON.stringify(j.tokens) === JSON.stringify(oracle.tokens) &&
+      j.steps.every((st, i) => st.token === oracle.steps[i].token) &&
+      j.oracleProvenance?.oraclePin === pin;
+    return ok ? j : null;
+  } catch {
+    return null;
+  }
+}
+if (checkpoint.cpuWitness) {
+  const forced = new Map<string, number[]>();
+  const todo: { id: string; tokens: number[] }[] = [];
+  for (const f of fixtures) {
+    const oracle = (await cachedOracle(f.id, f.tokens))!;
+    if (!flag("rebuild-oracle") && (await cachedWitness(f.id, oracle))) continue;
+    forced.set(f.id, oracle.steps.map((st) => st.token));
+    todo.push(f);
+  }
+  if (todo.length) await buildOracles(todo, forced);
+}
 
 // ---------------------------------------------------------------- replays
 
@@ -251,6 +336,11 @@ const grades: any[] = [];
 
 for (const f of fixtures) {
   const oracle = (await cachedOracle(f.id, f.tokens))!;
+  const witness = checkpoint.cpuWitness ? (await cachedWitness(f.id, oracle))! : null;
+  const witnessLeaves = witness ? witness.steps.filter((st, i) => st.top1[0] !== oracle.steps[i].token).length : 0;
+  // Flash-Next's fixed cap; with a CPU witness the count is judged over the
+  // whole run instead, below.
+  const cap = witness ? null : 8;
   const cand = await replay(f.id, "candidate", candidateEnv);
   const ctrl = hasControl ? await replay(f.id, "control", controlEnv) : null;
   if (JSON.stringify(cand.tokens) !== JSON.stringify(oracle.tokens)) fail(`${f.id}: candidate prompt differs from the oracle's`);
@@ -287,12 +377,20 @@ for (const f of fixtures) {
       const kPick = k.top5.find((x) => x[0] === pick);
       if (kOracle && kPick) controlGap = kOracle[1] - kPick[1];
     }
-    const row = { step: i, oracle: o.token, candidate: pick, oracleGap, controlGap };
+    let witnessGap: number | null = null;
+    if (witness) {
+      const w = witness.steps[i];
+      const wOracle = w.top5.find((x) => x[0] === o.token);
+      const wPick = w.top5.find((x) => x[0] === pick);
+      if (wOracle && wPick) witnessGap = wOracle[1] - wPick[1];
+    }
+    const row = { step: i, oracle: o.token, candidate: pick, oracleGap, controlGap, witnessGap };
     if (oracleGap !== null && oracleGap < band) excused.push({ ...row, by: "oracle near-tie" });
     else if (controlGap !== null && controlGap < band) excused.push({ ...row, by: "engine near-tie" });
+    else if (witnessGap !== null && witnessGap < band) excused.push({ ...row, by: "oracle backends differ" });
     else hard.push({ ...row, reason: "hard mismatch" });
   }
-  if (excused.length > 8) hard.push({ reason: "near-tie cap exceeded", excused: excused.length });
+  if (cap !== null && excused.length > cap) hard.push({ reason: "near-tie cap exceeded", excused: excused.length, cap });
   const grade = {
     fixture: f.id,
     promptTokens: f.tokens.length,
@@ -300,6 +398,8 @@ for (const f of fixtures) {
     band,
     agree,
     excused,
+    excuseCap: cap,
+    cpuWitnessLeaves: witness ? witnessLeaves : null,
     hard,
     passed: hard.length === 0,
     vsControl: ctrl ? { winnerChanges: winnerChangesVsControl, maxCommonLogitDelta: +maxCommonLogitDeltaVsControl.toFixed(4) } : null,
@@ -310,13 +410,28 @@ for (const f of fixtures) {
     JSON.stringify({
       fixture: f.id,
       agree: `${agree}/${steps}`,
-      excused: excused.map((e) => `${e.step}:${e.by === "oracle near-tie" ? "o" : "e"}${(e.by === "oracle near-tie" ? e.oracleGap : e.controlGap).toFixed(3)}`),
+      excused: excused.map((e) => {
+        const [tag, gap] = e.by === "oracle near-tie" ? ["o", e.oracleGap] : e.by === "engine near-tie" ? ["e", e.controlGap] : ["w", e.witnessGap];
+        return `${e.step}:${tag}${gap.toFixed(3)}`;
+      }),
+      ...(witness ? { cpuWitnessLeaves: witnessLeaves } : {}),
       hard: hard.map((h) => h.step ?? h.reason),
       passed: grade.passed,
     }),
   );
 }
 
+// The witness bar: xwen's distance from llama.cpp Metal against llama.cpp
+// CPU's, as counts of steps off the trajectory over every fixture.
+const spread = checkpoint.cpuWitness
+  ? (() => {
+      const xwen = grades.reduce((n, g) => n + (g.steps - g.agree), 0);
+      const cpu = grades.reduce((n, g) => n + g.cpuWitnessLeaves, 0);
+      const allowance = 2 * Math.sqrt(xwen + cpu);
+      return { xwenOffTrajectory: xwen, cpuOffTrajectory: cpu, allowance: +allowance.toFixed(1), passed: xwen <= cpu + allowance };
+    })()
+  : null;
+if (spread) console.log(JSON.stringify({ spread }));
 const report = {
   date: new Date().toISOString(),
   repoHead: await run(["git", "rev-parse", "HEAD"]),
@@ -325,9 +440,10 @@ const report = {
   oraclePin: pin,
   candidate: { binary: bin, sha256: binarySha, env: {} },
   control: hasControl ? control : null,
+  spread,
   grades,
 };
 await Bun.write(join(dir, "grades.json"), JSON.stringify(report, null, 2));
-const passed = grades.every((g) => g.passed);
+const passed = grades.every((g) => g.passed) && (spread?.passed ?? true);
 console.log(`${passed ? "PASS" : "FAIL"}: ${grades.map((g) => `${g.fixture} ${g.agree}/${steps} (${g.excused.length} excused, ${g.hard.length} hard)`).join("; ")} -> ${join(dir, "grades.json")}`);
 process.exit(passed ? 0 : 1);

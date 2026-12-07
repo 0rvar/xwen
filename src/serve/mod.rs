@@ -266,6 +266,14 @@ pub fn run(settings: ServeSettings) -> Result<()> {
     }
     let (vocabularies, max_ctx) = engine::validate_model(&settings, &cfg, default_target, &logger)?;
 
+    if let Some(line) = remapped_effort_line(
+        settings.reasoning_effort,
+        default_target.model.chat_dialect(),
+        default_target.model.full_name(),
+    ) {
+        logger.log(ServeLog::HostLine(line));
+    }
+
     // The queue timeout is DERIVED from the context length unless it was named,
     // so it is not a number anyone can read off the config file. Said once here,
     // where an operator wondering why a request waited nine minutes can find it.
@@ -469,7 +477,7 @@ pub(crate) fn admission_context(state: &AppState, target: types::Target) -> usiz
     state
         .settings
         .context_length
-        .min(target.model.trained_context())
+        .min(target.model.usable_context())
 }
 /// The target a request runs on, with the name its response echoes — or the
 /// message for the 400 it gets instead.
@@ -702,6 +710,30 @@ fn terminating_signal(
             None
         }
     }
+}
+
+/// The line that says a server-wide reasoning effort renders as a different
+/// level on the served checkpoint. A request naming a level its template lacks
+/// is refused, while the operator's default is nearest-mapped so one config
+/// file serves every checkpoint; that mapping is silent per request, so it is
+/// said once here. `None` when the level is the template's own, or when the
+/// template takes no effort at all.
+fn remapped_effort_line(
+    effort: Option<chat::ReasoningEffort>,
+    dialect: chat::ChatDialect,
+    label: &str,
+) -> Option<String> {
+    let effort = effort?;
+    if !dialect.supports_reasoning_effort() {
+        return None;
+    }
+    let rendered = dialect.nearest_reasoning_effort(effort);
+    (rendered != effort).then(|| {
+        format!(
+            "xwen serve: reasoning effort {effort} is not a level of {label}'s chat template; \
+             requests that name none render {rendered}"
+        )
+    })
 }
 
 /// Wait for one of the registered signals, or forever for one that is not.
@@ -1312,9 +1344,17 @@ pub(crate) fn submit(
     // was started on: see `admission_context`.
     let max_ctx = admission_context(state, model);
     if prompt.tokens.len() >= max_ctx {
+        // A context held below the trained one says why, so the refusal reads
+        // as unverified here and not as the model's own limit.
+        let capped = model
+            .model
+            .context_cap_reason()
+            .filter(|_| max_ctx == model.model.usable_context())
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
         return Err(SubmitError::Invalid(format!(
             "the prompt is {} tokens, which leaves no room to reply inside {}'s \
-             {max_ctx}-token context: shorten the conversation, raise context_length, \
+             {max_ctx}-token context{capped}: shorten the conversation, raise context_length, \
              or send it to a checkpoint with a longer one",
             prompt.tokens.len(),
             model.model.full_name(),
@@ -1847,6 +1887,39 @@ mod tests {
     use axum::body::Bytes;
 
     use testutil::{generation, probe_state, try_take};
+
+    #[test]
+    fn a_remapped_server_wide_effort_is_said_once() {
+        use chat::{ChatDialect, ReasoningEffort};
+        let line = remapped_effort_line(
+            Some(ReasoningEffort::High),
+            ChatDialect::Qwen38,
+            "Qwen3.8-27B",
+        )
+        .expect("high is not a 3.8 level");
+        assert!(line.contains("high") && line.contains("xhigh"), "{line}");
+        assert!(line.contains("Qwen3.8-27B"), "{line}");
+        let line = remapped_effort_line(
+            Some(ReasoningEffort::Medium),
+            ChatDialect::Qwen4,
+            "Qwen4-35B-A3B",
+        )
+        .expect("medium is not a Qwen4 level");
+        assert!(
+            line.contains("medium") && line.contains("render high"),
+            "{line}"
+        );
+
+        for (effort, dialect) in [
+            (None, ChatDialect::Qwen4),
+            (Some(ReasoningEffort::High), ChatDialect::Qwen4),
+            (Some(ReasoningEffort::Medium), ChatDialect::Qwen38),
+            // Inert, not remapped, on a template with no parameter.
+            (Some(ReasoningEffort::High), ChatDialect::Qwen36),
+        ] {
+            assert_eq!(remapped_effort_line(effort, dialect, "m"), None);
+        }
+    }
 
     #[test]
     fn uncensored_model_is_listed_and_resolved_only_when_cached() {

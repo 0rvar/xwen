@@ -133,6 +133,9 @@ pub enum ChatError {
     /// them as one, so a list, a scalar, or an unparseable JSON string has no
     /// rendering. Raised by the dialect layers, which decode the wire form.
     MalformedToolArguments { name: String, detail: String },
+    /// A tool definition that is not a JSON object. The Qwen4 template raises
+    /// on one rather than render it; `detail` is the offending value.
+    MalformedToolSpec { detail: String },
     /// A [`Continuation`] whose fields describe a turn that cannot be written.
     UnrenderableContinuation { reason: &'static str },
     /// Tools were requested, or replayed in an assistant turn, on a dialect
@@ -177,6 +180,10 @@ impl fmt::Display for ChatError {
             Self::MalformedToolArguments { name, detail } => write!(
                 f,
                 "tool call {name:?} has arguments that are not a key/value map: {detail}"
+            ),
+            Self::MalformedToolSpec { detail } => write!(
+                f,
+                "unexpected tool spec {detail}: expected a function schema object"
             ),
             Self::UnrenderableContinuation { reason } => {
                 write!(f, "the continuation has no rendering: {reason}")
@@ -414,6 +421,16 @@ impl ChatDialect {
         matches!(self, Self::Qwen3 | Self::Flint)
     }
 
+    /// Whether a reasoning block closes with no line break before `</think>`.
+    ///
+    /// The 3.6 lineage and Qwen3 write `...\n</think>\n\n`; Qwen4 writes
+    /// `...</think>` and starts the answer on the very next token, which is
+    /// also how its template replays a turn. A close the decode loop forces has
+    /// to land in the shape the checkpoint itself closes in.
+    pub fn closes_thinking_tight(self) -> bool {
+        matches!(self, Self::Qwen4)
+    }
+
     /// Whether the template takes a `reasoning_effort` parameter. The 3.8 and
     /// Qwen4 templates do; everywhere else a request-level effort is a level
     /// the template would silently ignore, which every surface refuses rather
@@ -515,6 +532,98 @@ impl ChatDialect {
         }
     }
 
+    /// Resolve what a request and the operator's defaults say about thinking
+    /// and the template's effort level into what the prompt renders. Every
+    /// surface that takes either (the CLI flags, a batch item, serve's native
+    /// field and its OpenAI template kwargs) resolves through here, so the
+    /// rule is written once and the surfaces differ only in how they word a
+    /// refusal.
+    ///
+    /// `thinking` and `effort` are what the REQUEST said, and only that: an
+    /// absent field is `None`. `defaults` is what the operator configured for
+    /// requests that say nothing.
+    ///
+    /// A request's own effort is the raw template parameter, so everything the
+    /// template would raise on is refused: a template with no such parameter,
+    /// a level outside the template's set, `off` on a template that does not
+    /// spell thinking disabled that way, and on a template that does
+    /// ([`ChatDialect::effort_conflicts_with_thinking_off`]) the two
+    /// contradictory pairs, a level beside thinking off and `off` beside
+    /// thinking on.
+    ///
+    /// On that same template a level named WITHOUT a thinking field turns
+    /// thinking on at that level, whatever the operator's default: the
+    /// template reads a named effort as the mode, and dropping it would render
+    /// `off` for a request that asked for `low`. On the 3.8 template the level
+    /// is a sentence rendered only inside thinking, so there the thinking mode
+    /// follows the default and the level rides along inert when it is off.
+    ///
+    /// An operator default is never refused. A default level the template
+    /// lacks is mapped to the nearest one it has
+    /// ([`ChatDialect::nearest_reasoning_effort`]), a default level on a
+    /// template with no parameter is inert, and a default level beside
+    /// thinking off resolves to thinking off.
+    pub fn resolve_effort(
+        self,
+        thinking: Option<bool>,
+        effort: Option<EffortRequest>,
+        defaults: EffortDefaults,
+    ) -> Result<ResolvedEffort, EffortRefusal> {
+        let implies_mode = self.effort_conflicts_with_thinking_off();
+        let Some(effort) = effort else {
+            let thinking = thinking.unwrap_or(defaults.thinking);
+            // A template with no parameter carries the default through
+            // untouched: the renderer never reads it there.
+            let effort = defaults
+                .effort
+                .filter(|_| thinking || !implies_mode)
+                .map(|level| {
+                    if self.supports_reasoning_effort() {
+                        self.nearest_reasoning_effort(level)
+                    } else {
+                        level
+                    }
+                });
+            return Ok(ResolvedEffort { thinking, effort });
+        };
+        if !self.supports_reasoning_effort() {
+            return Err(EffortRefusal::NoParameter);
+        }
+        match effort {
+            EffortRequest::Off => {
+                if !implies_mode {
+                    return Err(EffortRefusal::OffIsNotALevel);
+                }
+                if thinking == Some(true) {
+                    return Err(EffortRefusal::OffWithThinkingOn);
+                }
+                Ok(ResolvedEffort {
+                    thinking: false,
+                    effort: None,
+                })
+            }
+            EffortRequest::Level(level) => {
+                self.check_reasoning_effort(level)
+                    .map_err(EffortRefusal::UnknownLevel)?;
+                if implies_mode {
+                    if thinking == Some(false) {
+                        return Err(EffortRefusal::LevelWithThinkingOff(
+                            ChatError::EffortWithThinkingOff { effort: level },
+                        ));
+                    }
+                    return Ok(ResolvedEffort {
+                        thinking: true,
+                        effort: Some(level),
+                    });
+                }
+                Ok(ResolvedEffort {
+                    thinking: thinking.unwrap_or(defaults.thinking),
+                    effort: Some(level),
+                })
+            }
+        }
+    }
+
     /// Whether this renderer can write the template's tool-call format. The
     /// Qwen3 family writes calls as JSON and its `# Tools` preamble is its own
     /// prose; neither is implemented, and the serve-side parser reads the 3.6
@@ -565,6 +674,94 @@ impl ChatDialect {
     }
 }
 
+/// What a request itself said in a template's `reasoning_effort` parameter:
+/// one of the levels, or `off`, which is how the Qwen4 template spells
+/// thinking disabled and is a level of no template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortRequest {
+    Level(ReasoningEffort),
+    Off,
+}
+
+impl std::str::FromStr for EffortRequest {
+    type Err = anyhow::Error;
+
+    /// The template spellings plus `off`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "off" => Ok(Self::Off),
+            other => other.parse().map(Self::Level).map_err(|_| {
+                anyhow::anyhow!(
+                    "unknown reasoning effort {other:?}: expected \"low\", \"medium\", \
+                     \"high\", \"xhigh\" or \"off\""
+                )
+            }),
+        }
+    }
+}
+
+/// What the operator configured for requests that say nothing about thinking
+/// or effort: a server's `[thinking]` settings, a batch payload's defaults,
+/// the CLI's own (thinking on, no level).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffortDefaults {
+    pub thinking: bool,
+    pub effort: Option<ReasoningEffort>,
+}
+
+/// The outcome of [`ChatDialect::resolve_effort`]: whether the prompt thinks,
+/// and the level it names. `None` is the template's own default level
+/// ([`ChatDialect::default_reasoning_effort`]), and what a template that
+/// names no level gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedEffort {
+    pub thinking: bool,
+    pub effort: Option<ReasoningEffort>,
+}
+
+/// Why [`ChatDialect::resolve_effort`] refused a request's own effort. Each is
+/// something the target's template raises on. The surfaces word the refusal
+/// in their own field names; [`fmt::Display`] here is the part they share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffortRefusal {
+    /// The template has no `reasoning_effort` parameter.
+    NoParameter,
+    /// A level outside the template's own set.
+    UnknownLevel(ChatError),
+    /// `off` on a template whose levels do not include a thinking-disabled
+    /// spelling.
+    OffIsNotALevel,
+    /// A level beside an explicit thinking off, on a template that reads the
+    /// level as the mode.
+    LevelWithThinkingOff(ChatError),
+    /// `off` beside an explicit thinking on.
+    OffWithThinkingOn,
+}
+
+impl fmt::Display for EffortRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoParameter => write!(
+                f,
+                "this checkpoint's chat template has no reasoning_effort parameter (it is a \
+                 Qwen 3.8 template feature, and Qwen4's)"
+            ),
+            Self::UnknownLevel(error) | Self::LevelWithThinkingOff(error) => error.fmt(f),
+            Self::OffIsNotALevel => write!(
+                f,
+                "reasoning effort \"off\" is not a level of this checkpoint's chat template; \
+                 turn thinking off instead"
+            ),
+            Self::OffWithThinkingOn => write!(
+                f,
+                "conflicting thinking settings: thinking on with reasoning effort \"off\""
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EffortRefusal {}
+
 /// A template's `reasoning_effort` level. Two templates take one and their
 /// sets differ ([`ChatDialect::reasoning_efforts`]): 3.8 has `low`, `medium`
 /// and `xhigh`, Qwen4 has `low`, `high` and `xhigh`.
@@ -572,14 +769,15 @@ impl ChatDialect {
 /// On 3.8, with thinking on, `xhigh` and `low` each prepend their sentence to
 /// the system block and `medium` prepends nothing. On Qwen4 the level is named
 /// in the system block every prompt opens with. Each template's default is its
-/// own ([`ChatDialect::default_reasoning_effort`]); this type's [`Default`] is
-/// 3.8's. Meaningless under a dialect whose template has no such parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// own ([`ChatDialect::default_reasoning_effort`]), which is why this type has
+/// no [`Default`]: a level picked without a dialect is 3.8's on Qwen4 and
+/// Qwen4's on 3.8. Meaningless under a dialect whose template has no such
+/// parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReasoningEffort {
     Low,
     Medium,
     High,
-    #[default]
     Xhigh,
 }
 
@@ -723,13 +921,28 @@ pub struct Continuation {
 /// `ensure_ascii` defaults to false, so both template call sites leave it off)
 /// and the escape set for strings is otherwise identical to serde_json's.
 pub fn tojson_text(value: &serde_json::Value) -> Result<String> {
+    tojson_with(value, format_double_as_ostream)
+}
+
+/// [`tojson_text`] as the engine the Qwen4 template is verified against
+/// writes it: the same separators, and a float the way Python's `repr` prints
+/// it, which is the shortest decimal that reads back as the same double. A
+/// tool schema's `minimum` or a replayed call's argument therefore reaches the
+/// model with every digit the client sent.
+pub fn tojson_text_repr(value: &serde_json::Value) -> Result<String> {
+    tojson_with(value, format_double_as_repr)
+}
+
+fn tojson_with(value: &serde_json::Value, float: fn(f64) -> String) -> Result<String> {
     let mut out = Vec::new();
-    let mut serializer = serde_json::Serializer::with_formatter(&mut out, JinjaFormatter);
+    let mut serializer = serde_json::Serializer::with_formatter(&mut out, JinjaFormatter { float });
     serde::Serialize::serialize(value, &mut serializer)?;
     Ok(String::from_utf8(out)?)
 }
 
-struct JinjaFormatter;
+struct JinjaFormatter {
+    float: fn(f64) -> String,
+}
 
 impl serde_json::ser::Formatter for JinjaFormatter {
     fn begin_array_value<W>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()>
@@ -765,14 +978,14 @@ impl serde_json::ser::Formatter for JinjaFormatter {
     where
         W: ?Sized + std::io::Write,
     {
-        writer.write_all(format_double_as_ostream(value).as_bytes())
+        writer.write_all((self.float)(value).as_bytes())
     }
 
     fn write_f32<W>(&mut self, writer: &mut W, value: f32) -> std::io::Result<()>
     where
         W: ?Sized + std::io::Write,
     {
-        writer.write_all(format_double_as_ostream(value as f64).as_bytes())
+        writer.write_all((self.float)(value as f64).as_bytes())
     }
 }
 
@@ -820,6 +1033,50 @@ fn format_double_as_ostream(value: f64) -> String {
         let decimals = (SIGNIFICANT_DIGITS as i32 - 1 - exponent).max(0) as usize;
         drop_trailing_zeros(&format!("{value:.decimals$}"))
     }
+}
+
+/// A finite double as Python's `repr` writes it (the engine's `float_repr`):
+/// the shortest digits that read back as the same value, in fixed notation
+/// with at least one fraction digit while the decimal exponent is in
+/// [-4, 16), and as `d.ddde+XX` outside it.
+fn format_double_as_repr(value: f64) -> String {
+    // Rust's `{:e}` is already the shortest round-trip digit string.
+    let scientific = format!("{:e}", value.abs());
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("Rust always writes the e");
+    let exponent: i32 = exponent.parse().expect("exponent is an integer");
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let n = digits.len() as i32;
+    let point = exponent + 1;
+    let mut out = String::from(if value.is_sign_negative() { "-" } else { "" });
+    if point > -4 && point <= 16 {
+        if point <= 0 {
+            out.push_str("0.");
+            out.push_str(&"0".repeat(-point as usize));
+            out.push_str(&digits);
+        } else if point >= n {
+            out.push_str(&digits);
+            out.push_str(&"0".repeat((point - n) as usize));
+            out.push_str(".0");
+        } else {
+            out.push_str(&digits[..point as usize]);
+            out.push('.');
+            out.push_str(&digits[point as usize..]);
+        }
+    } else {
+        out.push_str(&digits[..1]);
+        if n > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push_str(&format!(
+            "e{}{:02}",
+            if exponent < 0 { '-' } else { '+' },
+            exponent.abs()
+        ));
+    }
+    out
 }
 
 /// How a rendered generation prompt leaves the model with respect to its
@@ -1717,19 +1974,28 @@ fn build_qwen4_parts(
         out.push_str("\n\n");
         out.push_str(QWEN4_TOOLS_HEADER);
         for tool in &opts.tools {
+            // The template raises on a tool that is not a mapping. Wrapping a
+            // string or a number into a function object would declare a tool
+            // nobody defined.
+            if !tool.is_object() {
+                return Err(ChatError::MalformedToolSpec {
+                    detail: tojson_text_repr(tool)?,
+                }
+                .into());
+            }
             // A full `{"type": "function", "function": {…}}` object is dumped
             // as it stands; anything else is wrapped into one, around its own
             // `function` member when it has one.
             let complete = tool.get("type").and_then(serde_json::Value::as_str) == Some("function")
                 && tool.get("function").is_some();
             if complete {
-                content(&mut out, &mut ranges, &tojson_text(tool)?);
+                content(&mut out, &mut ranges, &tojson_text_repr(tool)?);
             } else {
                 let wrapped = serde_json::json!({
                     "type": "function",
                     "function": tool.get("function").unwrap_or(tool),
                 });
-                content(&mut out, &mut ranges, &tojson_text(&wrapped)?);
+                content(&mut out, &mut ranges, &tojson_text_repr(&wrapped)?);
             }
             out.push('\n');
         }
@@ -1797,7 +2063,7 @@ fn build_qwen4_parts(
                         out.push_str(">\n");
                         match value {
                             serde_json::Value::String(text) => content(&mut out, &mut ranges, text),
-                            other => content(&mut out, &mut ranges, &tojson_text(other)?),
+                            other => content(&mut out, &mut ranges, &tojson_text_repr(other)?),
                         }
                         out.push_str("\n</parameter>\n");
                     }
@@ -2867,6 +3133,308 @@ mod tests {
     // six significant digits, scientific notation outside [1e-4, 1e6), trailing
     // fraction zeros dropped. Every expectation below is a byte the fork
     // printed for the same input.
+    const EFFORT_REQUESTS: [Option<EffortRequest>; 6] = [
+        None,
+        Some(EffortRequest::Level(ReasoningEffort::Low)),
+        Some(EffortRequest::Level(ReasoningEffort::Medium)),
+        Some(EffortRequest::Level(ReasoningEffort::High)),
+        Some(EffortRequest::Level(ReasoningEffort::Xhigh)),
+        Some(EffortRequest::Off),
+    ];
+    const EFFORT_LEVELS: [Option<ReasoningEffort>; 5] = [
+        None,
+        Some(ReasoningEffort::Low),
+        Some(ReasoningEffort::Medium),
+        Some(ReasoningEffort::High),
+        Some(ReasoningEffort::Xhigh),
+    ];
+
+    // What every surface did for the dialects that predate Qwen4, written out
+    // from the per-surface check sequence the resolver replaced: an explicit
+    // effort is refused on a template with no parameter and at a level the
+    // template lacks ("off" was never a level there), and otherwise thinking is
+    // the request's or the default, and the effort the request's or the
+    // default's nearest level. The resolver must agree on every input.
+    #[test]
+    fn the_effort_resolver_changes_nothing_on_the_older_dialects() {
+        let mut checked = 0;
+        for dialect in [
+            ChatDialect::Qwen36,
+            ChatDialect::Qwen38,
+            ChatDialect::Qwen3,
+            ChatDialect::Qwen3Instruct,
+            ChatDialect::Flint,
+        ] {
+            for thinking in [None, Some(true), Some(false)] {
+                for request in EFFORT_REQUESTS {
+                    for default_thinking in [true, false] {
+                        for default_effort in EFFORT_LEVELS {
+                            let defaults = EffortDefaults {
+                                thinking: default_thinking,
+                                effort: default_effort,
+                            };
+                            let refused = match request {
+                                None => false,
+                                Some(EffortRequest::Off) => true,
+                                Some(EffortRequest::Level(level)) => {
+                                    !dialect.supports_reasoning_effort()
+                                        || dialect.check_reasoning_effort(level).is_err()
+                                }
+                            };
+                            let got = dialect.resolve_effort(thinking, request, defaults);
+                            let case = format!(
+                                "{dialect:?} thinking {thinking:?} effort {request:?} {defaults:?}"
+                            );
+                            if refused {
+                                assert!(got.is_err(), "{case}: {got:?}");
+                            } else {
+                                let effort = match request {
+                                    Some(EffortRequest::Level(level)) => Some(level),
+                                    _ if dialect.supports_reasoning_effort() => {
+                                        default_effort.map(|e| dialect.nearest_reasoning_effort(e))
+                                    }
+                                    _ => default_effort,
+                                };
+                                assert_eq!(
+                                    got,
+                                    Ok(ResolvedEffort {
+                                        thinking: thinking.unwrap_or(default_thinking),
+                                        effort,
+                                    }),
+                                    "{case}"
+                                );
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 5 * 3 * 6 * 2 * 5);
+    }
+
+    // The same rule as literal rows, so the outcomes are readable without
+    // running the model above: (dialect, request thinking, request effort,
+    // default thinking, default effort) to what renders, or a refusal.
+    #[test]
+    fn the_effort_resolver_table() {
+        use ChatDialect::*;
+        use ReasoningEffort::*;
+        let level = |l| Some(EffortRequest::Level(l));
+        let ok = |thinking, effort| Ok(ResolvedEffort { thinking, effort });
+        let rows = [
+            // 3.6 and the dense Qwen3 pair have no parameter.
+            (Qwen36, None, None, true, None, ok(true, None)),
+            (Qwen36, Some(false), None, true, None, ok(false, None)),
+            (
+                Qwen36,
+                None,
+                None,
+                true,
+                Some(Medium),
+                ok(true, Some(Medium)),
+            ),
+            (
+                Qwen36,
+                None,
+                level(Low),
+                true,
+                None,
+                Err(EffortRefusal::NoParameter),
+            ),
+            (
+                Qwen3,
+                None,
+                level(Xhigh),
+                false,
+                None,
+                Err(EffortRefusal::NoParameter),
+            ),
+            (
+                Flint,
+                None,
+                Some(EffortRequest::Off),
+                true,
+                None,
+                Err(EffortRefusal::NoParameter),
+            ),
+            // 3.8: the level rides along whatever thinking is.
+            (Qwen38, None, level(Low), true, None, ok(true, Some(Low))),
+            (
+                Qwen38,
+                Some(false),
+                level(Low),
+                true,
+                None,
+                ok(false, Some(Low)),
+            ),
+            (
+                Qwen38,
+                None,
+                level(Medium),
+                false,
+                None,
+                ok(false, Some(Medium)),
+            ),
+            (Qwen38, None, None, true, Some(High), ok(true, Some(Xhigh))),
+            (Qwen38, None, None, false, Some(Low), ok(false, Some(Low))),
+            (
+                Qwen38,
+                None,
+                Some(EffortRequest::Off),
+                true,
+                None,
+                Err(EffortRefusal::OffIsNotALevel),
+            ),
+            // Qwen4: a named level is the mode.
+            (Qwen4, None, level(Low), false, None, ok(true, Some(Low))),
+            (
+                Qwen4,
+                None,
+                level(Low),
+                false,
+                Some(Xhigh),
+                ok(true, Some(Low)),
+            ),
+            (
+                Qwen4,
+                Some(true),
+                level(Xhigh),
+                false,
+                None,
+                ok(true, Some(Xhigh)),
+            ),
+            (
+                Qwen4,
+                None,
+                Some(EffortRequest::Off),
+                true,
+                Some(Low),
+                ok(false, None),
+            ),
+            (
+                Qwen4,
+                Some(false),
+                Some(EffortRequest::Off),
+                true,
+                None,
+                ok(false, None),
+            ),
+            (
+                Qwen4,
+                Some(true),
+                Some(EffortRequest::Off),
+                true,
+                None,
+                Err(EffortRefusal::OffWithThinkingOn),
+            ),
+            // Defaults are never refused: nearest level, and off wins over a
+            // default level.
+            (Qwen4, None, None, true, Some(Medium), ok(true, Some(High))),
+            (Qwen4, None, None, false, Some(Low), ok(false, None)),
+            (Qwen4, Some(false), None, true, Some(Low), ok(false, None)),
+            (
+                Qwen4,
+                Some(true),
+                None,
+                false,
+                Some(Low),
+                ok(true, Some(Low)),
+            ),
+            (Qwen4, None, None, true, None, ok(true, None)),
+        ];
+        for (dialect, thinking, effort, default_thinking, default_effort, want) in rows {
+            let defaults = EffortDefaults {
+                thinking: default_thinking,
+                effort: default_effort,
+            };
+            assert_eq!(
+                dialect.resolve_effort(thinking, effort, defaults),
+                want,
+                "{dialect:?} thinking {thinking:?} effort {effort:?} {defaults:?}"
+            );
+        }
+        assert!(matches!(
+            Qwen38.resolve_effort(
+                None,
+                level(High),
+                EffortDefaults {
+                    thinking: true,
+                    effort: None
+                }
+            ),
+            Err(EffortRefusal::UnknownLevel(_))
+        ));
+        assert!(matches!(
+            Qwen4.resolve_effort(
+                None,
+                level(Medium),
+                EffortDefaults {
+                    thinking: true,
+                    effort: None
+                }
+            ),
+            Err(EffortRefusal::UnknownLevel(_))
+        ));
+        assert!(matches!(
+            Qwen4.resolve_effort(
+                Some(false),
+                level(Low),
+                EffortDefaults {
+                    thinking: true,
+                    effort: None
+                }
+            ),
+            Err(EffortRefusal::LevelWithThinkingOff(_))
+        ));
+    }
+
+    #[test]
+    fn a_tool_that_is_not_an_object_has_no_qwen4_rendering() {
+        for tool in [json!("not-an-object"), json!(42), json!(["x"]), json!(null)] {
+            let opts = ChatOptions {
+                tools: vec![tool.clone()],
+                ..ChatOptions::for_dialect(ChatDialect::Qwen4)
+            };
+            let error = build_prompt(&[Message::User("hi".into())], &opts)
+                .expect_err("the template raises on a tool that is not a mapping")
+                .to_string();
+            assert!(error.contains("unexpected tool spec"), "{tool}: {error}");
+        }
+    }
+
+    // The Qwen4 engine prints a float as Python's `repr` does. The fixture
+    // holds the engine's own bytes for the values JSON can carry through it
+    // ("floats in a schema and in call arguments"); the whole-number and
+    // boundary cases here follow the engine's `float_repr` rule.
+    #[test]
+    fn tojson_repr_keeps_every_digit_of_a_float() {
+        let cases = [
+            (json!(1.23456789), "1.23456789"),
+            (json!(12345678.9), "12345678.9"),
+            (json!(0.000012345678), "1.2345678e-05"),
+            (json!(1e21), "1e+21"),
+            (json!(5.0), "5.0"),
+            (json!(-0.5), "-0.5"),
+            (json!(0.0001), "0.0001"),
+            (json!(1e15), "1000000000000000.0"),
+            (json!(1e16), "1e+16"),
+            (json!(0.1), "0.1"),
+            (json!(42), "42"),
+            (
+                json!({"a": 4.16159265358979, "b": [2.5]}),
+                "{\"a\": 4.16159265358979, \"b\": [2.5]}",
+            ),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(
+                tojson_text_repr(&value).unwrap(),
+                expected,
+                "rendering {value}"
+            );
+        }
+    }
+
     #[test]
     fn tojson_matches_the_engines_dialect() {
         let cases = [
@@ -4191,9 +4759,10 @@ mod qwen4_tests {
         assert!(rendered >= 28, "the fixture corpus shrank to {rendered}");
     }
 
-    /// The three combinations the template raises on are refused before a
-    /// prompt is built, by the checks every surface that takes a request-level
-    /// effort runs. The fixture holds the template's own message for each
+    /// What the template raises on is refused before a prompt is built: the
+    /// effort combinations by the resolver every surface that takes a
+    /// request-level effort runs, a malformed tool by the renderer. The
+    /// fixture holds the template's own message for each
     /// (`scripts/verify_chat_template_qwen4.ts` checks that it does raise).
     #[test]
     fn the_qwen4_fixtures_that_raise_are_refused() {
@@ -4203,27 +4772,49 @@ mod qwen4_tests {
             if !case["raises"].is_string() {
                 continue;
             }
+            // A case the serve normalizer owns is refused there
+            // (`serve::openai` walks the same fixture).
+            if case["needs_normalizer"] == json!(true) {
+                continue;
+            }
             let kwargs = &case["kwargs"];
-            let thinking = kwargs["enable_thinking"].as_bool();
-            let error = match kwargs["reasoning_effort"].as_str().unwrap() {
-                // `off` is thinking disabled, so beside `enable_thinking: true`
-                // the request contradicts itself before any level is involved.
-                "off" => {
-                    assert_eq!(thinking, Some(true), "{}", case["name"]);
-                    refused += 1;
-                    continue;
+            let refusal = match kwargs["reasoning_effort"].as_str() {
+                // The kwargs are fine, so the renderer is what refuses.
+                None => {
+                    let messages: Vec<Message> = case["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(message)
+                        .collect();
+                    build_prompt(&messages, &options(&case)).is_err()
                 }
-                level => {
-                    let level: ReasoningEffort = level.parse().unwrap();
-                    dialect.check_reasoning_effort(level).and_then(|()| {
-                        dialect.check_effort_with_thinking(level, thinking.unwrap_or(true))
-                    })
-                }
+                Some(effort) => dialect
+                    .resolve_effort(
+                        kwargs["enable_thinking"].as_bool(),
+                        Some(effort.parse::<EffortRequest>().unwrap()),
+                        EffortDefaults {
+                            thinking: true,
+                            effort: None,
+                        },
+                    )
+                    .is_err(),
             };
-            assert!(error.is_err(), "{} must be refused", case["name"]);
+            assert!(refusal, "{} must be refused", case["name"]);
             refused += 1;
         }
-        assert_eq!(refused, 3);
+        assert_eq!(refused, 4);
+        assert_eq!(
+            dialect.resolve_effort(
+                Some(true),
+                Some(EffortRequest::Off),
+                EffortDefaults {
+                    thinking: true,
+                    effort: None
+                }
+            ),
+            Err(EffortRefusal::OffWithThinkingOn)
+        );
 
         assert_eq!(
             dialect.check_reasoning_effort(ReasoningEffort::Medium),
@@ -4430,6 +5021,28 @@ mod qwen4_tests {
                 Some(ChatError::UnrenderableContinuation { .. })
             ));
         }
+    }
+
+    /// A replayed Qwen4 turn is `<think>{reasoning}</think>{content}` with the
+    /// reasoning stripped, so a block that ended in a line break (one closed by
+    /// a 3.6-shaped client, or by hand) replays in the tight shape the model
+    /// itself closes in.
+    #[test]
+    fn a_replayed_qwen4_turn_carries_no_line_break_into_the_close() {
+        let messages = [
+            Message::User("Hi".into()),
+            Message::Assistant {
+                content: "\nHello".into(),
+                reasoning: Some("greet, directly now.\n".into()),
+                tool_calls: vec![],
+            },
+            Message::User("Again".into()),
+        ];
+        let prompt = build_prompt(&messages, &qwen4(true)).unwrap();
+        assert!(
+            prompt.contains("<think>greet, directly now.</think>Hello<|im_end|>"),
+            "{prompt}"
+        );
     }
 
     /// `system_end` falls past the template's own opening block and the system

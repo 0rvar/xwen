@@ -1028,6 +1028,40 @@ impl Model {
             .find(|model| model.safetensors_rope_theta() == Some(theta))
     }
 
+    /// The `qwen4exp` checkpoint that runs on `family`, for a file that names
+    /// no checkpoint and declares its vocabulary in `tokenizer.ggml.pre`. Two
+    /// checkpoints share the architecture and each has its own vocabulary, so
+    /// the family picks one; a family neither uses answers `None`.
+    pub fn by_qwen4exp_vocab_family(family: VocabFamily) -> Option<Model> {
+        [Model::Qwen38FlashNext, Model::Qwen4_35BA3B]
+            .into_iter()
+            .find(|model| model.vocab_family() == family)
+    }
+
+    /// The longest context this build will run the checkpoint at, which is its
+    /// trained context except where less than that has been verified.
+    ///
+    /// The cap is the architecture's ([`Arch::verified_context`]), because what
+    /// is unverified is a code path and not a set of weights. It bites on
+    /// Qwen4-35B-A3B alone, which trains to 1,048,576 on the `qwen4exp` path
+    /// that is checked to 262,144. [`XwenConfig::usable_context`] is the same
+    /// rule for an opened file, and the two agree on every official checkpoint.
+    pub fn usable_context(self) -> usize {
+        let trained = self.trained_context();
+        match self.arch().verified_context() {
+            Some(verified) => trained.min(verified),
+            None => trained,
+        }
+    }
+
+    /// Why [`Model::usable_context`] is below the trained context, as the one
+    /// sentence a refusal prints. `None` on a checkpoint that runs to its
+    /// trained context.
+    pub fn context_cap_reason(self) -> Option<String> {
+        let (usable, trained) = (self.usable_context(), self.trained_context());
+        (usable < trained).then(|| crate::config::context_cap_sentence(usable, trained))
+    }
+
     /// The context length this checkpoint was converted with — its
     /// `<arch>.context_length` in a GGUF, its `max_position_embeddings` in a
     /// safetensors `config.json`.
@@ -2540,6 +2574,37 @@ mod tests {
     /// architecture alone names Flash-Next (`Arch::model`), so a Qwen4 file
     /// that lost its name would run as an assumed Flash-Next, never the
     /// reverse.
+    #[test]
+    fn only_the_qwen4_checkpoint_runs_short_of_its_trained_context() {
+        for model in MODELS {
+            if model == Model::Qwen4_35BA3B {
+                continue;
+            }
+            assert_eq!(model.usable_context(), model.trained_context(), "{model}");
+            assert_eq!(model.context_cap_reason(), None, "{model}");
+        }
+        let m = Model::Qwen4_35BA3B;
+        assert_eq!(m.trained_context(), 1_048_576);
+        assert_eq!(m.usable_context(), 262_144);
+        let reason = m.context_cap_reason().unwrap();
+        assert!(
+            reason.contains("262144") && reason.contains("verified"),
+            "{reason}"
+        );
+
+        assert_eq!(
+            Model::by_qwen4exp_vocab_family(VocabFamily::Qwen4),
+            Some(Model::Qwen4_35BA3B)
+        );
+        assert_eq!(
+            Model::by_qwen4exp_vocab_family(VocabFamily::Qwen36),
+            Some(Model::Qwen38FlashNext)
+        );
+        assert_eq!(Model::by_qwen4exp_vocab_family(VocabFamily::Flint), None);
+    }
+
+    /// The reverse of the gate below: nothing about the checkpoint leaks the
+    /// other way.
     #[test]
     fn the_qwen4_checkpoint_is_registered_on_the_flash_next_gates() {
         let m = Model::Qwen4_35BA3B;
