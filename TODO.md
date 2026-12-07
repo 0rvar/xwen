@@ -178,8 +178,21 @@ and one of them is worth ~15% on every MoE checkpoint. The decode fusions stay i
 section: the largest is +10-13% and medium work, below the audit and the 35B retune. The
 Front is ten.]
 
+[Amended 2026-12-07, after the Qwen4-35B-A3B correctness arc (log.md "Qwen4-35B-A3B runs
+at Q8_0 on the qwen4exp path"): Qwen4-35B-A3B is a design target as of today and its perf
+arc takes place 2, below the drafting retune, a measured loss on a shipped default, and
+above every other lever, because the owner is waiting on it and it has no figure. The
+Front was full, so one item is demoted: Flint prefill's two glue fixes, which held the
+second place. Both of its fixes are in the tree (8ca3ac8, be1c618) and what it still owes
+is a rerun figure, a log entry and the archive move, which is bookkeeping and not planned
+work. The
+area item carries that as a dated line. Three more Qwen4 items enter the area sections:
+the BF16 hyper-connection planes under "Decode performance", MTP drafting under
+"Drafting", and the correctness follow-up, already in flight, under "Parity, provenance
+and tooling". The Front is ten.]
+
 1. **Drafting reads below plain on the 35B-A3B after the router gemv** (Drafting, measured): the default path of the 35B loses 8% at 1k tokens deepening to 37% at 16k, and 4% on a 256-token code prompt, in two independent measurements; the retune sweep either refits `p_min`/depth or flips the default off, and either way is worth more than any entry below
-2. **Flint prefill's two glue fixes** (Prefill performance, measured): the MoE combine's one-output-per-threadgroup geometry is 18.8% of the 3654-token prefill and the attention's strided transposes 17.4%; fixing both takes ~1.28 s to ~0.85 s (2817-2891 tok/s now), and the combine fix is ~15% on every MoE checkpoint
+2. **Qwen4-35B-A3B's first figures and its profile** (Decode performance, unpriced): the owner asked for the model's perf fruit; decode printed 77.2 tok/s unpinned in low power against a bytes-only ceiling estimated at 110-140 (~3.9 GB a token at 438-535 GB/s), so a third to a half of the ceiling is open, and the pinned bench plus a profile is what ranks every lever under it
 3. **Threadgroup-count-against-bytes audit of every decode dispatch** (Decode performance, unpriced): the instrument that would have found the router gemv (+10.3% on the 35B, +4.8% on Flash-Next); occupancy is the third decode cost class and nothing else names the next lever
 4. **Hyper-connection carrier: 672 dispatches/token (35% of all launches), the largest population** (Decode performance, measured): (e) the 8-token decode tail after a ragged prefill read 47.9-52.1 tok/s fused against 55.4-57.6 split, all nine pairs, no valid recheck: a possible ~10% regression on the default path; (a) is a further -96 dispatches, +2%
 5. **Expert gemm efficiency: 14-43% of wall, bracketed by two in-situ A/Bs** (Prefill performance, measured): prefill runs at ~45% of its ~2500 tok/s gemm-only ceiling and 38% of its wall is unpriced; pricing it is an hour and decides the second prefill lever
@@ -190,6 +203,35 @@ Front is ten.]
 10. **A time-per-image figure for Qwen-Image 2.1** (Image generation, small): perf-state.md has the section and no figure, every timing so far being low power mode on an unpinned build; the owner is rendering with the model, the direct-conv arm it waited on landed in 1e028be, and an hour with a pinned binary settles how much of the 5.3-6.1 s a step at 1024x1024 is the power mode
 
 ## Decode performance
+
+- [ ] [unpriced] **Qwen4-35B-A3B's first figures and its profile.**
+  A target since 2026-12-07 with no figure. Observed in low power on an unpinned build:
+  77.2 tok/s decode, 34 tokens prefilled in 0.12 s. The bytes-only decode ceiling is an
+  ESTIMATE from the tensor shapes, ~3.9 GB a token (experts ~27 MB a layer, mixer planes
+  ~36, hyper-connections ~11, a 0.54 GB head) at the 438-535 GB/s byte-bound kernels
+  measure, so 110-140 tok/s; prefill at ~6.5-7 GFLOP a token is ~4000-5500 tok/s at the
+  tensor gemm's 28-36 TFLOP/s. Steps: (a) a pinned /tmp worktree binary and
+  `bun scripts/bench.ts --model qwen4-35b` for decode short and at ~4k and prefill at
+  ~4k, with the `pmset -g` line, into perf-state.md; (b) bytes per token summed from the
+  tensor table, to replace the estimate; (c) a decode dispatch census and a prefill
+  profile (`XWEN_DUP_STAGE`), ranking the levers. Candidates by reading, none priced:
+  the BF16 hc planes (next item), one launch per merged plane as upstream does, the Q8_0
+  expert `mv_id`/`mm_id` kernels that never ran a real file, the Q8_0 head.
+  Prerequisite: the correctness follow-up, so a lever is not tuned on a wrong graph.
+  [Record](docs/records/qwen4-35b-correctness.md), "The slow-path planes".
+  From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
+
+- [ ] [unpriced] **Qwen4-35B-A3B's FFN-side hyper-connection planes are BF16 and miss the fused gate.**
+  `hc_ffn_down` and `hc_ffn_up` on all 40 layers and the tail's `output_hc_down/up` are
+  BF16 in this file, 4 MiB each, where the attention-side pair is Q8_0. The fused decode
+  gate (`hc_gate_fused_supported`) and the prefill dense gemm take Q8_0 and the K quants,
+  so by reading the predicates 41 of 81 hc reads per token run the split path on candle's
+  `QMatMul`. On Flash-Next the fused gate was worth +9% decode over 96 gates. Not
+  profiled here. The choices are a BF16 arm of the fused gate and gemm, or converting the
+  planes at load to a dtype the kernels take (f16 loses nothing a bf16 plane holds only
+  if the values fit; check the range first). The profile in the item above prices it.
+  [Record](docs/records/qwen4-35b-correctness.md), "The slow-path planes".
+  From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
 
 - [ ] [measured] **One Flint decode kernel for the q/k norms, rope, the casts and the K/V cache write.**
   Today each attention layer runs 7 small dispatches between the projections and the
@@ -391,6 +433,9 @@ Front is ten.]
   v cast) replace them as-is, bitwise per the attention glue tests, for an estimated -15%
   at 3.7k and -8% at 38k. Together ~1.28 s to ~0.85 s. The kernel prices are measured,
   the gains estimates from them.
+  2026-12-07: demoted from the Front to make room for Qwen4-35B-A3B. Both fixes are in
+  the tree, (a) as 8ca3ac8 and (b) as be1c618, with no rerun figure, log entry or archive
+  move yet; that bookkeeping is all this item still owes.
   [Record](docs/records/flint-profile.md), "Prefill anatomy".
   From: Flint profile (2026-10-26).
 
@@ -636,6 +681,21 @@ Front is ten.]
   rather than assuming this is all of it.
   From: Deferred from the MTP drafting arc (2026-08-15, stages B and C).
 
+- [ ] [unpriced] **MTP drafting for Qwen4-35B-A3B on the qwen4exp trunk.**
+  The owner asked for the model's perf fruit on 2026-12-07 and drafting is the largest
+  one upstream reports: the Hugging Face launch post gives +22% generation speed on an M5
+  at Q4 with 3 drafts. ggml-org ships `mtp-Qwen4-35B-A3B-{BF16,Q8_0,Q4_0}.gguf` (3.76 /
+  2.01 / 1.09 GB): one full QSA attention layer with its indexer, a 256-expert MoE and
+  hyper-connections at `blk.40`, `nextn.{eh_proj, enorm, hnorm, hc_head_*}`, and its own
+  `token_embd` and `output`. Unlike Flash-Next's head this one has a llama.cpp
+  implementation (`qwen4exp.cpp` at aace1f5, `--spec-type draft-mtp`). Missing here:
+  the speculative tap contract on the qwen4exp stack (the same gap as the Flash-Next item
+  below), the head, and a hidden input normalized over the full hc width (upstream
+  #33778). Qwen pushed new MTP weights on 2026-12-07 and every published sidecar predates
+  them, so the first step is checking for a re-converted sidecar or converting one.
+  [Decisions](docs/decisions/qwen4.md), "There is no drafting on Qwen4-35B-A3B yet".
+  From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
+
 - [ ] [blocked] **Flash-Next still ships no drafter, and `supports_drafting()` stays false.** The
   blocker is D6, not the sidecar: the MTP head in this checkpoint's config has no
   transformers implementation and separate `fc_embedding`/`fc_hidden` projections rather
@@ -794,6 +854,20 @@ Front is ten.]
   From: Deferred from the qwen4exp cache-image arc (2026-08-30, P4).
 
 ## Parity, provenance and tooling
+
+- [ ] [small] **Qwen4-35B-A3B's correctness follow-up: the indexer past 2048 tokens and the replay gate.**
+  In flight since 2026-12-07, the same session as the arc. (a) Nothing above 2048 tokens
+  is compared, so the QSA indexer's block selection is ungraded against the aace1f5
+  oracle, which restructured it; run all positions on the 3851-token `bench-prefill-4k`
+  ids of `tests/fixtures/qwen4-prompts.json`, split at 2048, at the default chunk and a
+  small one. (b) Decode disagreed with the oracle on 11 of 64 replay positions where
+  prefill disagreed on 6; a control-arm replay says which kernel. (c) The replay fails
+  Flash-Next's thresholds on `long-mixed` (10 excused, 1 hard that llama.cpp CPU also
+  flips); settle this checkpoint's thresholds, on fixture ids made by its own tokenizer,
+  and commit the logits comparison that is scratch today. (d) The think budget's forced
+  close writes a newline before `</think>`, the 3.6 shape; Qwen4's blocks are tight.
+  [Record](docs/records/qwen4-35b-correctness.md), "Parity".
+  From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
 
 - [ ] [unpriced] **Run Recursive's Q4_1 Flint, `flint-int4-q4_1.gguf`.**
   The owner asked about it on 2026-10-26. Recursive ships it as "trained INT4 codes" (26 GB)

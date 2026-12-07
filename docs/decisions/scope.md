@@ -55,3 +55,12 @@ is held to the same rule as the 35B-A3B, maximum tok/s on this machine at batch 
 arc of it may argue for a hot-path change on its own behalf. It is the first target that is
 not a Qwen model, with its own vocabulary and chat template. What was decided about it is
 in [flint.md](flint.md) (2026-10-25).
+
+**Qwen4-35B-A3B at Q8_0 is a tok/s target on the Qwen checkpoints' terms, by the owner's
+decision of 2026-12-07.** He asked for the model to be supported at the official Q8 quant
+and for its perf fruit to be picked. Like Flint's this is a target amendment: maximum
+tok/s on this machine at batch 1, and an arc of it may argue for a hot-path change on its
+own behalf. It runs on the `qwen4exp` graph Flash-Next already made a target, and it is
+the first target whose file is Q8_0 and not a Q4 mix, so its expert and head planes read
+about twice the bytes per token that the 3.6 35B-A3B's do. What was decided about it is in
+[qwen4.md](qwen4.md) (2026-12-07).

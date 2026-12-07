@@ -4,6 +4,25 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-07 — Qwen4-35B-A3B runs at Q8_0 on the qwen4exp path, inside llama.cpp's backend spread
+
+Qwen4-35B-A3B (`ggml-org/Qwen4-35B-A3B-GGUF`, Q8_0, three shards, 49.0 GB, alias
+`qwen4-35b`) is a design target as of today. llama.cpp runs it on Flash-Next's graph, so
+the trunk is unchanged and the dimensions come from the file; the one loader change is
+splitting its merged tensors at GGUF open. It has its own vocabulary family (3.6's vocab
+and merges with `ignore_merges`, no NFC) and its own chat dialect (an effort line on every
+prompt, tight `<think>`, a `tool` role), matching `llama-tokenize` on 25 prompts and the
+upstream template on 34 conversations. Against llama.cpp Metal at aace1f5, pinned as a
+third checkout ([48bf327](https://github.com/0rvar/xwen/commit/48bf327); code
+[d0e4d77](https://github.com/0rvar/xwen/commit/d0e4d77)), argmax agrees on 58/58, 81/82
+and 589/612 positions with no mismatch past a 1.0 logit margin, where llama.cpp CPU
+against Metal reads 574/612 with two. The forced replay passes on the two short fixtures
+and fails Flash-Next's thresholds on `long-mixed`, and nothing past 2048 tokens is
+compared yet; both are the follow-up's. `xwen generate` was run end to end, serve and
+batch are unit-tested only, and there is no drafter. No figures: low power mode, unpinned
+(77.2 tok/s decode printed, 34.9 GB of weights resident).
+[Record](records/qwen4-35b-correctness.md), [decisions](decisions/qwen4.md).
+
 ## 2026-10-26 — Flint's first figures: 122.7-134.1 tok/s decode, 2817-2891 prefill at 3654
 
 A pinned build of [91ef40a](https://github.com/0rvar/xwen/commit/91ef40a), `pmset -g`

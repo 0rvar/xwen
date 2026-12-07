@@ -17,6 +17,9 @@ the open ledger and `docs/log.md` for the timeline. A fifth architecture, dense 
 in HF safetensors, runs on every surface too (Models, below); its encoder path passes
 its own reference gate at cosine 0.99999449. Flint, a non-Qwen MoE GGUF, joined on
 2026-10-25 and passes its own parity gate against llama.cpp (Models, below).
+Qwen4-35B-A3B joined on 2026-12-07 as a second checkpoint on Flash-Next's graph, at
+Q8_0; its logits sit inside llama.cpp's own backend spread and its perf work has not
+started (Models, below).
 
 **And since 2026-09-07 one thing here is not a language model.** `xwen image` renders a
 prompt to a PNG through the Z-Image-Turbo diffusion pipeline, conditioned on that same
@@ -224,6 +227,30 @@ for Flint's tool-call format lands; the CLI renders tools in the prompt. The mod
 decides for itself whether to think, so `--no-think` and `enable_thinking: false` do
 nothing on it, and a `developer` message renders as Flint's own developer turn.
 
+**Qwen4-35B-A3B** (2026-12-07) is a seventh GGUF checkpoint and the first here at Q8_0:
+Qwen's 35B MoE with about 3B active, Apache-2.0. It runs on Flash-Next's graph, scaled
+down, with its own tokenizer rules and its own chat template.
+
+| Full name | Repo | `--model` | Drafter |
+| --- | --- | --- | --- |
+| `Qwen4-35B-A3B` | `ggml-org/Qwen4-35B-A3B-GGUF`, Q8_0, 3 shards, 49.0 GB | `qwen4-35b` / `qwen4-35b-a3b` | none yet |
+
+```bash
+xwen fetch --model qwen4-35b
+xwen chat --model qwen4-35b
+```
+
+The file is 49 GB and not 35 because Q8_0 is 8.5 bits a weight and an 11.5 GB n-gram
+table rides along; 34.9 GB of weights are resident and the table is read from disk. It is
+not auto-fetched, so `xwen fetch` puts it in the cache, and serve lists it and selects
+it by full name only while it is cached. Its per-position logits were compared with
+llama.cpp on the same token ids and sit inside llama.cpp's own Metal-against-CPU spread
+(`docs/parity.md`, "The Qwen4 track"); nothing past 2048 tokens has been compared yet.
+Every prompt carries a reasoning-effort line, and `--reasoning-effort` takes `low`,
+`high` (the default) or `xhigh` on it; `--no-think` turns thinking off and cannot be
+combined with a level. Upstream ships MTP drafter sidecars for it and none is wired, so
+it decodes plain. No speed figure is fitted yet.
+
 **One entry is not a language model at all** (2026-09-07): the Z-Image-Turbo diffusion
 pipeline, which is what `xwen image` runs. Qwen-Image 2.1 joined it on 2026-09-21, on the
 CLI and on the images routes (its section is below).
@@ -428,7 +455,9 @@ Thinking is on by default everywhere except batch: the prompt ends inside an ope
 `xwen chat` take `--no-think` (the prompt closes an empty think block; the reply is all
 answer) and `--reasoning-effort <low|medium|xhigh>` — a Qwen 3.8 chat-template parameter
 that renders a system-preamble instruction (`xhigh` is the template's own default;
-`medium` renders nothing). On a 3.6 checkpoint `--reasoning-effort` is a startup error:
+`medium` renders nothing). Qwen4-35B-A3B's template has the parameter too, with the
+levels `low`, `high` (its default) and `xhigh`; a level the checkpoint's template lacks
+is an error naming the ones it has. On a 3.6 checkpoint `--reasoning-effort` is a startup error:
 that template has no such parameter, and inert flags are refused rather than ignored.
 Both flags are also rejected with `--raw`, which never renders a template, and
 `--no-think` rejects a nonzero `--min-think`/`--max-think` — both budgets govern the
@@ -792,8 +821,8 @@ those boundaries carry no new throughput measurement. Image progress advances pe
 completed image. [Activity display and timing limits](docs/records/serve-activity.md).
 
 **On the wire a checkpoint has exactly one name: its full name** (`Qwen3.6-27B`,
-`Qwen3.6-35B-A3B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next`, and since 2026-09-07 `Qwen3-4B`
-and `Qwen3-4B-Instruct-2507`) — 2026-08-14. The CLI's short
+`Qwen3.6-35B-A3B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next`, since 2026-09-07 `Qwen3-4B`
+and `Qwen3-4B-Instruct-2507`, and since 2026-12-07 `Qwen4-35B-A3B`) — 2026-08-14. The CLI's short
 aliases are a CLI spelling and are refused by every API. Selection by surface:
 
 - `GET /v1/models` lists each checkpoint once, the served one first, under exactly the

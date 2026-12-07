@@ -3269,6 +3269,10 @@ blocks use of the feature; item (a) is the one with a known trigger.
 
 [Opened 2026-10-26 by the profile of Flint's decode and prefill on the pinned bench binary (records/flint-profile.md). Nothing has closed under it yet; its open items are the prefill glue fixes in TODO.md "Prefill performance" and three decode fusions in "Decode performance".]
 
+## Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07)
+
+[Opened 2026-12-07 by the arc that brought Qwen4-35B-A3B up at Q8_0 on the qwen4exp path and compared it with llama.cpp Metal at aace1f5 (log.md "Qwen4-35B-A3B runs at Q8_0 on the qwen4exp path"; records/qwen4-35b-correctness.md). Nothing has closed under it yet; its open items are the first figures and the BF16 hyper-connection planes in TODO.md "Decode performance", MTP drafting in "Drafting" and the correctness follow-up in "Parity, provenance and tooling".]
+
 ## Retired: Image generation
 
 [Retired 2026-09-08: its basis was the profiler's buffer-pool eviction and not the f32 store. The bf16 store was built on the branch `zimage-ffn` (5e7a6ea), is bit-exact, and measured parity within 5% with an unstable sign; the f32-store gemm runs 37-45 TFLOP/s isolated, w2's own class, and bandwidth caps the lever at ~0.2 s per image (decisions.md "The bf16 SwiGLU store is REFUTED"). A half intermediate for w2 is disqualified by a measured activation max of 284,507 against f16's 65,504. Reopen if a future MPP release adds a converting cooperative-tensor store or documents the tile lane layout so a vectorized epilogue can skip the index math, or with a per-row scaled activation folded into w2's gemm, which is a different arc.]

@@ -542,6 +542,25 @@ of them are one-threadgroup glue. So the decode lever is dispatch count, as on t
 MoE, and the prefill levers are two glue kernels that cost a third of the 3654-token
 wall; both are ranked in the record and ledgered in [TODO.md](../TODO.md).
 
+## Qwen4-35B-A3B, a design target with no figure yet
+
+Qwen4-35B-A3B at Q8_0 is a tok/s target as of 2026-12-07 (decisions.md "Qwen4-35B-A3B is
+a design target"), and **no figure is fitted yet**. What exists are observations from the
+correctness arc, on an unpinned build with `pmset -g` reading ` lowpowermode         2`:
+
+| Observation | Value |
+| --- | --- |
+| plain decode, 34-36 token prompt, 41 and 400 tokens | 77.2 tok/s printed, both runs |
+| prefill of 34 tokens | 0.12 s |
+| weights resident | 34.9 GB |
+| peak memory footprint beyond the mapped weights, `/usr/bin/time -l` | 10.6-11.7 GB |
+
+The footprint is the process counter's peak and not `footprint <pid>` on a live process.
+There is no drafter wired, so decode is plain. The fitted figures follow from the perf arc
+on the [TODO.md](../TODO.md) Front: plain decode short and at ~4k context and prefill at
+~4k, on a pinned binary. No ceiling is measured. Method and the rest of the observations
+are in [records/qwen4-35b-correctness.md](records/qwen4-35b-correctness.md).
+
 ## History
 
 Narrative, protocol and the tables that produced these figures live in the log and its

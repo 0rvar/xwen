@@ -27,7 +27,14 @@ It is still decided rather than left to chance: llama.cpp is the parity ground t
 strict tier may one day ask for bitwise agreement, and an "it cannot matter" difference
 is exactly the kind that turns out to matter later. eps is `rms_norm_eps` read from the
 checkpoint, not a hardcoded 1e-6 — llama.cpp passes `hparams.f_norm_rms_eps`, and only
-the shipped checkpoints make those the same number (2026-07-28).
+the shipped checkpoints make those the same number (2026-07-28). Amended 2026-12-07:
+"llama.cpp" here is the main pin, 6fe7498. By aace1f5, the Qwen4 pin, upstream had moved
+every GDN graph (`qwen35`, `qwen35moe`, `qwen4exp`) to `build_gdn_l2_norm`, the rsqrt
+form. xwen keeps the clamp form on every checkpoint, Qwen4-35B-A3B included: the two
+still agree to rounding wherever the norm clears eps, the Qwen4 logits comparison does
+not see the difference, and changing it for the older files would move them off the pin
+they are graded against. If a strict tier ever grades Qwen4 bitwise, the form follows
+the pin per checkpoint.
 
 **The `1/√128` scale is applied to the readout only.** llama.cpp scales q once, before
 the recurrence (`delta-net-base.cpp:319-321`), and q enters the recurrent form at

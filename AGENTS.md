@@ -97,6 +97,11 @@ Rules for keeping it that way:
   target beside the Qwen checkpoints, on their terms and not the 4B's: a target
   amendment, so an arc of it may argue for a hot-path change on its own behalf. It is the
   first target that is not a Qwen model (decisions.md "Flint is a design target").
+  **Amended 2026-12-07, by the owner:** Qwen4-35B-A3B (`ggml-org/Qwen4-35B-A3B-GGUF`,
+  Q8_0) is a tok/s target on the Qwen checkpoints' terms. The owner asked for it to be
+  supported at Q8 and for its perf fruit to be picked, so an arc of it may argue for a
+  hot-path change on its own behalf. It is the first target whose file is Q8_0 and not
+  a Q4 mix (decisions.md "Qwen4-35B-A3B is a design target").
 - TODO.md is the deferred-work ledger. Scope is never silently dropped: it ships, it
   becomes a ledger item with context, or it is retired with a dated reason and a reopen
   condition (retired means not planned, not forbidden). Ledger text is never deleted:
@@ -122,6 +127,14 @@ Rules for keeping it that way:
    layout: the GGUF has conversion-baked deltas (next section).
 4. HF `config.json` of Qwen/Qwen3.6-* — last resort; its text params nest under
    `text_config` and its single `eos_token_id` is wrong for chat.
+
+There are three llama.cpp pins and each checkpoint is graded against its own:
+`reference/llama.cpp` at 6fe7498 for the Qwen 3.6 and 3.8 files and Flash-Next,
+`reference/llama.cpp-flint` at a37cc461 for Flint, and `reference/llama.cpp-qwen4` at
+aace1f5 for Qwen4-35B-A3B, whose `src/models/qwen4exp.cpp` is the executable reference
+for that file (its merged tensors and its `qwen4` pre-tokenizer are not read by the
+other two). The pins do not agree with each other on every form; the L2 norm in the
+cheat sheet below is one.
 
 That order is for the GGUF archs. **For dense `qwen3` the order is different and HF is
 not demoted**: llama.cpp `src/models/qwen3.cpp` and HF `modeling_qwen3.py` are joint
@@ -157,7 +170,9 @@ Gated DeltaNet layer (all math per llama.cpp delta-net-base.cpp; state fp32):
 just v) → split q [128×16H] / k [128×16H] / v [128×H_v] → L2-norm q,k in ggml's
 clamp form `x / max(‖x‖, eps)` with eps = rms_norm_eps (ggml-cpu ops.cpp:4198-4204;
 NOTE: HF uses `x·rsqrt(Σx²+eps)` — the two differ only for near-zero vectors, but
-llama.cpp is the parity ground truth, so the clamp form is canonical here) →
+llama.cpp at the main pin 6fe7498 is the parity ground truth for these files, so the
+clamp form is canonical here; llama.cpp master moved every GDN graph to the rsqrt form
+by aace1f5, the Qwen4 pin, and xwen keeps the clamp form on every checkpoint) →
 repeat k-heads to H_v (GGUF V-order is TILED, so plain repeat, not interleave) →
 delta rule with `beta = sigmoid(ssm_beta @ x)`, `g = ssm_a * softplus(ssm_alpha @ x +
 ssm_dt.bias)` where `ssm_a` is pre-baked `-exp(A_log)`; recurrent step:
@@ -213,6 +228,11 @@ the fallback branch is dead code on purpose. The two gates that DID stay closed:
 `auto_fetch()` false — so on the wire Flash-Next is listed and selectable exactly when
 the file is really in the HF cache, and an uncached one is a 400 pointing at
 `xwen fetch` — and `supports_drafting()` false (no drafter exists for the graph; D6).
+**Qwen4-35B-A3B joined on 2026-12-07** as the second `qwen4exp` checkpoint:
+`ggml-org/Qwen4-35B-A3B-GGUF`, `Qwen4-35B-A3B-Q8_0-0000{1,2,3}-of-00003.gguf`, 49.0 GB
+on disk, alias `qwen4-35b`. Shard 1 is metadata only. 34.9 GB of weights are resident;
+the 11.5 GB IQ4_NL n-gram table is mapped and never uploaded. It is not the default, is
+not auto-fetched and has no drafter wired, on Flash-Next's terms (its section is below).
 Other repos/files (hub.rs): `ggml-org/Qwen3.6-27B-GGUF`,
 `ggml-org/Qwen3.6-35B-A3B-GGUF` and `ggml-org/Qwen3.8-27B-GGUF`, Q4_K_M. Sizes: 19.1 GB
 (27B), 20.4 GB (35B), 19.0 GB (3.8-27B). Q8_0: 28.6 / 36.9 / 28.6 GB. Drafter sidecars,
@@ -784,6 +804,125 @@ Traps that are silent:
   x 1.05`, priced at KV growth, so `--max-ctx` is the limit. The reference arm's
   uncapped score tiles (~1.9 GB at 57k) are not in the fit.
 
+## Qwen4-35B-A3B (`qwen4exp`, ggml-org GGUF)
+
+A design target since 2026-12-07, and the second checkpoint on the `qwen4exp` graph:
+Qwen's 35B-A3B MoE of 2026-12-03, Apache-2.0, `ggml-org/Qwen4-35B-A3B-GGUF` Q8_0 (three
+shards, 49.0 GB), alias `qwen4-35b`, full name `Qwen4-35B-A3B`. It is Flash-Next scaled
+down, so the graph, the caches and the kernels are the ones
+[docs/qwen4exp-port.md](docs/qwen4exp-port.md) describes and nothing in `src/qwen4exp/`
+was written for it. What is new is the file layout, the vocabulary and the chat
+template. [decisions/qwen4.md](docs/decisions/qwen4.md) is the decisions,
+[records/qwen4-35b-correctness.md](docs/records/qwen4-35b-correctness.md) the arc.
+Ground truth is llama.cpp `src/models/qwen4exp.cpp` at aace1f5 and the GGUF's own
+metadata and tensor table, in that order; transformers' `modular_qwen4_moe.py` is a thin
+subclass of `qwen4_exp` and is for intent.
+
+Shape, all of it read from the file: 40 layers, hidden 2048, three gated-DeltaNet layers
+then one QSA attention layer, ten times, so attention sits at 3, 7, ..., 39. Attention is
+16 Q / 2 KV heads of 256 with the sigmoid output gate, partial NEoX rope over 64 dims at
+theta 1e7, and an indexer of 4 heads of 128 with a budget of 2048 tokens in blocks of 4.
+DeltaNet is 16 K-heads and 32 V-heads of 128 with the sigmoid z-gate. Every layer is MoE:
+256 experts of 512, softmax, top-8, renormalized, plus a gated shared expert of 512. The
+residual is the hyper-connection carrier, 4 streams of 2048 at rank 256. The n-gram table
+sits on layer 1, `[160003584, 128]`, 16 hash heads of about 1e7 rows each. Vocab 248320,
+untied head, trained context 1,048,576. Stops are 248046 and 248044, as on 3.6.
+
+The plane dtypes are not Flash-Next's. Routed and shared experts, attention, `ssm_out`,
+`token_embd`, `output`, `ple_key`, `ple_value`, `hc_attn_up` and `hc_attn_down_inject`
+are Q8_0. `hc_ffn_up`, `hc_ffn_down_inject`, `output_hc_down/up`, `ssm_beta_alpha`,
+`ple_conv1d` and the indexer projections are BF16. Norms, routers, conv, `ssm_a` and
+`ssm_dt.bias` are F32. The n-gram table is IQ4_NL, 11.5 GB, mapped. The upstream README
+says the hyper-connections are BF16; the attention-side pair matched the converter's
+`attn_` rule first and is Q8_0.
+
+The seams, so a change lands in one place:
+
+- **Merged tensors are split at GGUF open, `split_merged_tensors` in `src/gguf.rs`.**
+  The file stores `attn_qkv_gate`, `ssm_beta_alpha` and `hc_{attn,ffn}_down_inject` as
+  one plane each, 140 of its 882 tensors, in `[a | b]` order: qkv then gate, beta then
+  alpha, down then inject. Each becomes two virtual table entries over the same bytes,
+  with the split point from the file's metadata, so every consumer keeps asking for
+  `attn_qkv`, `attn_gate`, `ssm_beta`, `ssm_alpha`, `hc_*_down` and `hc_*_inject` and
+  nothing is copied or dequantized. A file in the separate form is untouched, and a
+  file with both forms, or a merged plane whose rows disagree with the metadata, is
+  refused by name. `GgufFile::merged_tensors()` lists them and `xwen inspect` prints
+  them. A new merged pair goes in that one function.
+- **Two checkpoints share the arch, so the FILE says which it is.** `identify` tells
+  them apart by `general.name`, "Qwen4-35B-A3B" against Flash-Next's. `Arch::model()`
+  for `qwen4exp` is still Flash-Next, so an unnamed `qwen4exp` GGUF, a Qwen4 finetune
+  under another name included, runs with the 3.6 tokenizer and the 3.8 dialect and the
+  logged warning.
+- **The tokenizer is picked by vocab family, not by arch.**
+  `LagunaTokenizer::embedded_for(VocabFamily)` is the one place a family maps to its
+  compiled-in tokenizer, and `load_tokenizer` in `src/generate.rs` and `logits-dump`
+  both ask it with the family of the identified checkpoint. A new call site that picks
+  by arch gets the 3.6 tokenizer on this model.
+- **`VocabFamily::Qwen4`**, logit width 248320, is its own family with its own
+  `tokenizer.json`, vendored verbatim from upstream's `tokenizer-compat/` under
+  `reference/qwen4/` and embedded (`LagunaTokenizer::embedded_qwen4()`). The structural
+  ids are 3.6's, so the by-id `<think>` handling is unchanged. Tests hold the embedded
+  file equal to the GGUF's vocabulary and its ids equal to `llama-tokenize` on 25
+  prompts (`scripts/qwen4-fixtures.ts`, `tests/fixtures/qwen4-prompts.json`).
+- **`ChatDialect::Qwen4`** is its own builder, `build_qwen4_parts` in `src/chat.rs`,
+  held byte-exact to the upstream Jinja template on 34 conversations
+  (`scripts/verify_chat_template_qwen4.ts`, `tests/fixtures/qwen4-chat.json`). Every
+  prompt opens with a system block `Reasoning effort is set to {effort}.`, and a client
+  system message is a second system turn after it. The levels are low, high (the
+  default) and xhigh, with no medium, and thinking off is its own state. Thinking is
+  prompt-seeded and TIGHT: the generation prompt ends `<|im_start|>assistant\n<think>`
+  with no newline, and `<think></think>` with thinking off. Tool results are a `tool`
+  role turn. `preserve_thinking` defaults true. The tool-call XML is the one serve's
+  parser already reads. The per-dialect effort rules are `reasoning_efforts()`,
+  `default_reasoning_effort()`, `nearest_reasoning_effort()` and
+  `check_effort_with_thinking()` on `ChatDialect`.
+- **The oracle is `reference/llama.cpp-qwen4` at aace1f5**, a third submodule so the
+  other pins' floors never move; `bash scripts/build-llamacpp.sh
+  reference/llama.cpp-qwen4` builds it. The check is `bun scripts/flashnext-replay.ts
+  --model qwen4-35b`, which defaults to that checkout and to `/tmp/xwen-qwen4-replay`,
+  beside per-position logits from `logits-dump --all-positions` against
+  `llama-logits-all` (docs/parity.md "The Qwen4 track").
+
+Traps that are silent:
+
+- **The 3.6 tokenizer on this model produces wrong ids on a minority of words** and no
+  error. `ignore_merges` is on here, so a pre-token that is a whole vocabulary entry is
+  emitted before any merge: " Kaffee" is `[196502]` on Qwen4 and `[710, 2562, 2059]` on
+  3.6. There is no NFC normalizer either, so a decomposed accent stays decomposed, where
+  every other Qwen tokenizer here composes it.
+- **Six markers are `special: true` here** and false on 3.6: `<think>`, `</think>` and
+  the `<tool_call>` and `<tool_response>` pairs. xwen matches by added-vocabulary text
+  either way, so nothing changed, but a consumer that reads the flag will see a
+  different answer per vocabulary.
+- **Thinking is tight.** The model closes `….</think>Answer` with no newline on either
+  side. Any consumer that assumes `<think>\n` or `</think>\n\n` is wrong here. As of
+  d0e4d77 the think budget's forced close still writes a newline before `</think>`, the
+  3.6 shape; it closes and answers correctly, and the follow-up is fixing the shape.
+- **Effort levels differ per dialect.** 3.8 has low, medium and xhigh; Qwen4 has low,
+  high and xhigh. The OpenAI scale is nearest-mapped onto the target's set, `medium`
+  to `high` here. The raw template parameter (CLI flag, native and batch fields, the
+  `chat_template_kwargs` effort) is strict: a level the template lacks, or on Qwen4 any
+  level beside thinking off, is an error or a 400, because the template raises on both.
+- **Literal special-token text in client content is not upstream's ids.** xwen keeps its
+  own policy, demoting the marker and encoding the fragments, which is the stream
+  upstream's README shows for a conventional tokenizer. Qwen's tiktoken encoder encodes
+  each data segment whole (decisions/qwen4.md).
+- **The oracle's L2 norm is the rsqrt form at this pin** and xwen's is the clamp form.
+  They differ only for near-zero vectors and no comparison so far sees it.
+- **The indexer's selection is unverified against this oracle.** Every comparison as of
+  d0e4d77 is under 2048 tokens, where selection is dense and the indexer decides
+  nothing, and llama.cpp restructured its indexer between the two pins.
+- **The replay gate does not pass at Flash-Next's thresholds** on `long-mixed` (10
+  excused against a cap of 8, one hard step that llama.cpp's own CPU backend also
+  flips). The two short fixtures pass. The thresholds for this checkpoint are being
+  settled in the follow-up, and until then the per-position logits table is the bar.
+- **The FFN-side hyper-connection planes are BF16** and, by reading the predicates, miss
+  the fused decode gate and the dense gemm that take Q8_0 and the K quants, 41 of 81 hc
+  reads per token. Not profiled, and the first perf candidate.
+- **MTP sidecars exist and none is wired.** ggml-org ships `mtp-Qwen4-35B-A3B-*.gguf`,
+  each a full QSA and MoE layer with its own embedding and head. Qwen updated the MTP
+  weights on 2026-12-07 and every published sidecar predates that.
+
 ## The candle situation
 
 Identical to laguna, unchanged and not relitigated: candle git rev 21cca0b (ships
@@ -804,6 +943,8 @@ harness**; its check is `bun scripts/flashnext-replay.ts --control <kill switch>
 (forced replay against llama-server over the committed fixtures, oracle cached under
 /tmp; a mismatch is excused when the oracle OR the control arm held the decision by
 less than the band, ≤8 excuses, everything else hard; docs/parity.md "Limitations").
+The same script grades the other `qwen4exp` checkpoint with `--model qwen4-35b`, against
+its own oracle checkout and its own cache directory (docs/parity.md "The Qwen4 track").
 
 **A green `cargo test` does not mean the cache-backed tests ran.** A great many read the
 real checkpoints and self-skip when the HF cache lacks them. Every one of those skips goes
@@ -983,7 +1124,8 @@ accept-and-drop while `presence_penalty` is consumed on every dialect that has a
 for it (2026-09-06).
 
 API model names are FULL names only (`Qwen3.6-27B`, `Qwen3.6-35B-A3B`, `Qwen3.8-27B`,
-`Qwen3.8-Flash-Next`, and since 2026-09-07 `Qwen3-4B` and `Qwen3-4B-Instruct-2507` —
+`Qwen3.8-Flash-Next`, since 2026-09-07 `Qwen3-4B` and `Qwen3-4B-Instruct-2507`, and
+since 2026-12-07 `Qwen4-35B-A3B`, listed only while cached —
 `Model::full_name`, matching `general.name` and the repo), plus
 the served file's own id when that file is none of them. Flash-Next is listed and
 selectable only while its shards are in the HF cache (`auto_fetch` false — an uncached

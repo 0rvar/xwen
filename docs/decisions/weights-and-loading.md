@@ -18,7 +18,10 @@ uses a `.bias` suffix. Full-attention `attn_q` is double-width with per-head int
 `[q_h, gate_h]` layout (2026-07-28).
 
 **beta and alpha ship as two separate tensors; there is no fused `ssm_ba` on these
-architectures.** The loader briefly carried a fallback that split a
+architectures.** (Amended 2026-12-07: true of the files this paragraph was written about.
+ggml-org's Qwen4-35B-A3B stores them merged as `ssm_beta_alpha`, and recent upstream
+conversions of 3.5 and 3.6 merge too; the loader splits a merged plane at open and still
+has no fallback that guesses, qwen4.md "Merged tensors are split at GGUF open".) The loader briefly carried a fallback that split a
 `[2·v_heads, hidden]` `ssm_ba` on the theory that either conversion might exist. The
 shipped headers settle it: both files have `blk.N.ssm_beta.weight` and
 `blk.N.ssm_alpha.weight`, `[hidden, v_heads]` Q8_0 each, mapped one-to-one from HF's

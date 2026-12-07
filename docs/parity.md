@@ -1178,6 +1178,75 @@ XWEN_REQUIRE_HF_CACHE=1 cargo test --release --test flint_chunks -- --ignored --
 with the sink column; the production arm is what a kernel replaces, and a kernel is graded
 against the reference on captured activations before it is graded end to end here.
 
+## The Qwen4 track
+
+Qwen4-35B-A3B runs on the `qwen4exp` graph, so like Flash-Next it cannot run the tap
+harness and is graded by forced replay and by per-position logits. Its file stores merged
+tensors and a `qwen4` pre-tokenizer that neither older pin reads, so its oracle is a
+third checkout, `reference/llama.cpp-qwen4` at aace1f5. Decisions:
+[decisions/qwen4.md](decisions/qwen4.md); the tables and the oracle diff:
+[records/qwen4-35b-correctness.md](records/qwen4-35b-correctness.md).
+
+**The oracle build.** `just init` fetches all three submodules.
+
+```
+bash scripts/build-llamacpp.sh reference/llama.cpp-qwen4
+```
+
+**Tokenizer and template.** `bun scripts/qwen4-fixtures.ts` regenerates
+`tests/fixtures/qwen4-prompts.json` (25 prompts, the longest 3851 tokens) from
+`llama-tokenize`, and `src/tokenizer.rs` asserts the embedded tokenizer reproduces every
+id. llama.cpp refuses a split shard without its siblings, so the script copies the
+metadata shard with its `split.*` keys renamed. This tokenizer has no normalizer, so the
+fixtures are valid for any input. `bun scripts/verify_chat_template_qwen4.ts` checks
+`tests/fixtures/qwen4-chat.json` (34 conversations, three of which must raise) against
+the upstream Jinja template, rendered by `scripts/llama-jinja-render.cpp`, a small
+harness over llama.cpp's `common/jinja` that the script compiles on first use, because
+llama-server cannot load a vocab-only file. `XWEN_LLAMACPP_QWEN4` names the checkout and
+`XWEN_JINJA_RENDER` the built harness.
+
+**Per-position logits.** The same ids go to both sides and a comparison script reads
+argmax agreement, hard mismatches (the oracle's margin over xwen's pick above 1.0 logit)
+and KL:
+
+```
+target/release/logits-dump --model qwen4-35b --moe-impl fused --all-positions \
+  --ids <ids file> --out <prefix>.xwen
+reference/llama.cpp-qwen4/build/bin/llama-logits-all --model <shard 1> \
+  --ids <ids file> --out <prefix>.oracle -ngl 999
+```
+
+The bar met on 2026-12-07 is the Flint one: at least as close to llama.cpp Metal as
+llama.cpp's own CPU backend is on the same ids. On the 612-token `long-mixed` ids xwen
+agrees on argmax at 589 positions with no hard mismatch and mean KL 0.0106, where the
+oracle's CPU backend against its Metal backend reads 574, two hard and 0.0207. The other
+rows are in the record. The comparison script and the id files of that run are scratch
+under `tmp/qwen4-parity/` and not in the tree; committing them as a fixture and a test
+is part of settling the gate.
+
+**Forced replay.**
+
+```
+bun scripts/flashnext-replay.ts --model qwen4-35b
+```
+
+The script takes the checkpoint's own oracle checkout and caches under
+`/tmp/xwen-qwen4-replay`; `--oracle` and `--dir` override both. At Flash-Next's
+thresholds (64 steps, band 1.0, at most 8 excuses) `code-short` passes at 63/64 and
+`text-mixed` at 62/64, and **`long-mixed` fails**: 53/64, 10 excused and one hard step,
+on which llama.cpp's CPU backend and xwen's own prefill both pick xwen's token. **The
+thresholds for this checkpoint are not settled.** The follow-up to the correctness arc
+decides between a hard step judged by whether the oracle's CPU backend flips it too, a
+fixture whose continuation is less dense with near ties, and fixture ids made by the
+Qwen4 tokenizer; until it lands, the per-position logits above are the bar and the
+replay is a report.
+
+**Not covered yet.** Nothing above 2048 tokens has been compared, so the indexer's block
+selection is ungraded against this oracle, which restructured its indexer between the
+pins. Decode and prefill have not been separated by a control arm; decode disagreed with
+the oracle on 11 of the 64 replay positions where prefill disagreed on 6. Serve and batch
+were not run on the checkpoint.
+
 ## Limitations
 
 - The gate compares against llama.cpp's implementation, not against HF transformers;
