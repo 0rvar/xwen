@@ -439,7 +439,8 @@ pub(crate) const MV_Q8_NSG: usize = 4;
 
 /// ggml's per-dtype (N_R0, N_SG) for the vendored mat-vec kernels
 /// (ggml-metal-impl.h) plus the grid geometry the fork's host dispatch selects
-/// (ggml-metal-ops.cpp). Two shapes coexist:
+/// (ggml-metal-ops.cpp). Two shapes coexist, and the q8_0 row-group gather
+/// (`mv_id_q8_rows`) is a q8_0 kernel in the FIRST of them, `nr0` 1 and `nsg` 4:
 ///   * K-quants (q4_K/q5_K/q6_K, `row_split=false`): each simdgroup owns its own
 ///     `nr0` output rows, so grid.x covers `ceil(ne01/(nr0*nsg))` blocks and the
 ///     kernel needs no threadgroup memory (bare simd_sum per row).
@@ -508,6 +509,39 @@ pub fn mv_vendored_supported(dt: GgmlDType) -> bool {
     )
 }
 
+/// Widest expert row, in inputs, that the q8_0 gather hands to the row-group
+/// kernel (`kernel_mul_mv_id_q8_0_f32_r1`, mv.metal). 512 is the one width
+/// measured on pinned binaries (Qwen4-35B-A3B's down projection, +1.3% decode).
+/// The exclusion above it rests on a profiler reading at 2048 inputs and on
+/// nothing in between, so Flash-Next's 640-wide q8_0 down planes stay on the
+/// kernel they were measured on.
+pub(crate) const MV_ID_Q8_ROW_MAX_K: usize = 512;
+
+/// Simdgroups per threadgroup of the row-group gather; mv.metal MV_Q8_ROW_NSG.
+pub(crate) const MV_ID_Q8_ROW_NSG: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// Test override of `mv_id_q8_rows`: `Some(arm)` names the kernel whatever
+    /// the row width and the environment say, so one process can grade both.
+    pub(crate) static MV_ID_Q8_ROWS_FORCE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether a routed-expert gather of this dtype and row width takes the
+/// row-group q8_0 kernel. `XWEN_MV_ID_Q8_ROWS_CLASSIC` keeps
+/// `kernel_mul_mv_id_q8_0_f32_v` at every width.
+pub(crate) fn mv_id_q8_rows(dt: GgmlDType, k: usize) -> bool {
+    if dt != GgmlDType::Q8_0 {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(arm) = MV_ID_Q8_ROWS_FORCE.with(|f| f.get()) {
+        return arm;
+    }
+    k <= MV_ID_Q8_ROW_MAX_K && !super::mv_id_q8_rows_classic()
+}
+
 fn mv_vendored_id_kernel_name(dt: GgmlDType) -> Result<&'static str> {
     match dt {
         GgmlDType::Q4K => Ok("kernel_mul_mv_id_q4_K_f32_v"),
@@ -533,6 +567,8 @@ fn mv_vendored_plain_kernel_name(dt: GgmlDType) -> Result<&'static str> {
 /// the per-dtype `MvVendoredGeom`: the K-quant kernels give each simdgroup its
 /// own `nr0` rows (`ceil(n_out/(nr0*nsg))` row-blocks), the q8_0 kernel splits
 /// the K reduction over `nsg` simdgroups (`ceil(n_out/nr0)` row-blocks + shmem).
+/// A q8_0 stack whose rows `mv_id_q8_rows` admits takes
+/// `kernel_mul_mv_id_q8_0_f32_r1` instead, in the K-quant shape.
 /// grid.z enumerates every (token, slot) pair (the id wrapper decodes z). The
 /// argument struct goes to buffer(0) (ggml layout), matching the kernel signature.
 pub(crate) fn encode_mul_mv_id_vendored(
@@ -541,8 +577,17 @@ pub(crate) fn encode_mul_mv_id_vendored(
     dt: GgmlDType,
     d: &IdDispatch,
 ) -> Result<()> {
-    let name = mv_vendored_id_kernel_name(dt)?;
-    let geom = mv_vendored_geom(dt)?;
+    let mut name = mv_vendored_id_kernel_name(dt)?;
+    let mut geom = mv_vendored_geom(dt)?;
+    let rows = mv_id_q8_rows(dt, d.k);
+    if rows {
+        name = "kernel_mul_mv_id_q8_0_f32_r1";
+        geom = MvVendoredGeom {
+            nr0: 1,
+            nsg: MV_ID_Q8_ROW_NSG,
+            row_split: false,
+        };
+    }
     let pipeline = pipelines::mv_pipeline(device.device(), name)?;
 
     let args = MvIdArgs {
@@ -587,6 +632,9 @@ pub(crate) fn encode_mul_mv_id_vendored(
     let grid = mtl_size(geom.row_blocks(d.n_out), 1, d.top_k * d.t);
     let threads = mtl_size(32, geom.nsg, 1);
     encoder.dispatch_thread_groups(grid, threads);
+    if dt == GgmlDType::Q8_0 && d.k <= MV_ID_Q8_ROW_MAX_K {
+        super::count_q8_short_gather(rows);
+    }
     Ok(())
 }
 
@@ -2744,6 +2792,8 @@ struct MoeRouterArgs {
     sum_width: i32,
     sum_floor: f32,
     gating: i32,
+    sort_classic: i32,
+    flag_base: i32,
 }
 
 /// `moe_router_args.gating`'s two values, the `MOE_GATING_*` `#define`s in
@@ -2795,6 +2845,64 @@ pub(crate) fn run_moe_router(
     top_k: usize,
     sum_floor: f32,
     gating: crate::moe::Gating,
+) -> Result<(Tensor, Tensor)> {
+    let n_expert = logits.dim(candle_core::D::Minus1)?;
+    run_moe_router_arm(
+        logits,
+        top_k,
+        sum_floor,
+        gating,
+        moe_router_arm(n_expert, top_k),
+    )
+}
+
+/// Whether the counting selection can bound its shortlist at this shape: it
+/// needs `top_k` simdgroups that each hold an expert, and `n_expert` experts
+/// fill `ceil(n_expert / 32)` of them. Below that (128 experts with top-8, 256
+/// with top-16) counting would run against every expert, which costs more than
+/// the network, so such a shape is launched on the network alone. The kernel
+/// makes the same test on what it finds and falls back by itself.
+pub(crate) fn moe_router_counts(n_expert: usize, top_k: usize) -> bool {
+    n_expert.div_ceil(32) >= top_k
+}
+
+/// Which selection the router kernel is launched with. `Network` is the kernel
+/// as it was before counting existed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RouterArm {
+    Counting,
+    Network,
+}
+
+/// The arm `run_moe_router` launches for this shape:
+/// `XWEN_MOE_ROUTER_SORT_CLASSIC` and a shape counting cannot bound both mean
+/// the network.
+pub(crate) fn moe_router_arm(n_expert: usize, top_k: usize) -> RouterArm {
+    if super::moe_router_sort_classic() || !moe_router_counts(n_expert, top_k) {
+        RouterArm::Network
+    } else {
+        RouterArm::Counting
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The last router launch's `ids` buffer on this thread, flags included:
+    /// `[seq * top_k + seq]` u32, the tail being one word a token, 1 when the
+    /// network ordered it and 0 when counting did.
+    pub(crate) static MOE_ROUTER_LAST_IDS: std::cell::RefCell<Option<Tensor>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `run_moe_router` with the selection arm named by the caller, whatever the
+/// environment and the shape rule say. `Counting` on a shape it cannot bound is
+/// legal: the kernel sends every token to the network.
+pub(crate) fn run_moe_router_arm(
+    logits: &Tensor,
+    top_k: usize,
+    sum_floor: f32,
+    gating: crate::moe::Gating,
+    arm: RouterArm,
 ) -> Result<(Tensor, Tensor)> {
     let cdev = logits.device().clone();
     let Device::Metal(mdev) = &cdev else {
@@ -2851,7 +2959,10 @@ pub(crate) fn run_moe_router(
     }
 
     let n_sel = checked_elems(&[seq, top_k], "moe_router selection")?;
-    let ids = mdev.new_buffer(n_sel, DType::U32, "moe_router_ids")?;
+    // `seq` words past the selection carry the per-token arm flags.
+    let n_ids = checked_elems(&[n_sel + seq], "moe_router ids and flags")?;
+    glue_index_fits_i32(n_ids)?;
+    let ids = mdev.new_buffer(n_ids, DType::U32, "moe_router_ids")?;
     let weights = mdev.new_buffer(n_sel, DType::F32, "moe_router_weights")?;
 
     let (logits_guard, logits_layout) = logits.storage_and_layout();
@@ -2870,6 +2981,8 @@ pub(crate) fn run_moe_router(
             crate::moe::Gating::Softmax => MOE_GATING_SOFTMAX,
             crate::moe::Gating::Sigmoid => MOE_GATING_SIGMOID,
         },
+        sort_classic: i32::from(arm == RouterArm::Network),
+        flag_base: n_sel as i32,
     };
     {
         let cmd = mdev.command_encoder()?;
@@ -2883,8 +2996,40 @@ pub(crate) fn run_moe_router(
         encoder.set_output_buffer(3, Some(&weights), 0);
         encoder.dispatch_thread_groups(mtl_size(seq, 1, 1), mtl_size(n_expert_pad, 1, 1));
     }
+    super::count_router_launch(arm == RouterArm::Counting);
     drop(logits_guard);
 
+    if arm == RouterArm::Counting && super::moe_router_arm_stats() {
+        // Diagnostic only: reading the flags back is a synchronize per launch.
+        let all: Vec<u32> = Tensor::from_storage(
+            Storage::Metal(MetalStorage::new(
+                ids.clone(),
+                mdev.clone(),
+                n_ids,
+                DType::U32,
+            )),
+            n_ids,
+            candle_core::op::BackpropOp::none(),
+            false,
+        )
+        .to_vec1()?;
+        let sorted = all[n_sel..].iter().filter(|f| **f != 0).count();
+        super::count_router_tokens(seq as u64, sorted as u64);
+    }
+    #[cfg(test)]
+    MOE_ROUTER_LAST_IDS.with(|last| {
+        *last.borrow_mut() = Some(Tensor::from_storage(
+            Storage::Metal(MetalStorage::new(
+                ids.clone(),
+                mdev.clone(),
+                n_ids,
+                DType::U32,
+            )),
+            n_ids,
+            candle_core::op::BackpropOp::none(),
+            false,
+        ));
+    });
     let ids = Tensor::from_storage(
         Storage::Metal(MetalStorage::new(ids, mdev.clone(), n_sel, DType::U32)),
         (seq, top_k),

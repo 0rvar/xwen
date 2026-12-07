@@ -134,6 +134,17 @@ pub struct ProvenanceField {
 /// suggests: the logits feed a top-k, which is DISCRETE, so a near-tie between
 /// two experts can flip the selection outright. The strict tier pins
 /// XWEN_ROUTER_MV_CLASSIC on both sides and mm/decode/ppl grade the gemv.
+///
+/// NOT in this table, on purpose: the OBSERVED fields a dump derives from launch
+/// counters and that no tier pins. `hc_gate_prefill`, `hc_bf16` and `hc_routes`
+/// (2026-12-07, the fused hc decode gate on Qwen4-35B-A3B) and `moe_router_sort`,
+/// `mv_id_q8_rows` and `decode_routes` (same day, the counting router and the
+/// q8_0 row-group gather). They were added without a version bump: a dump
+/// lacking them is not stale for anything the gate grades. The router arms are
+/// bit-identical, and the row-group gather takes only q8_0 expert rows of at
+/// most 512 inputs, which neither gate checkpoint has and which the strict
+/// tier's XWEN_MV_CLASSIC closes anyway. Register one here, with a version, the
+/// day a tier has to pin it.
 pub const PROVENANCE_FIELDS: &[ProvenanceField] = &[
     ProvenanceField {
         name: "moe_impl",

@@ -345,6 +345,22 @@ fn logits_to_host(t: &Tensor) -> Result<Vec<f32>> {
 /// dump to its grandfather value instead of hard-failing, so adding a field
 /// no longer invalidates cached/committed references. Additive: readers that
 /// ignore these still parse older/newer dumps.
+/// The label of a two-armed route from its launch counts: the arm that ran,
+/// "mixed" when both did, "none" when neither.
+fn observed_arm(
+    first: u64,
+    second: u64,
+    first_name: &'static str,
+    second_name: &'static str,
+) -> &'static str {
+    match (first > 0, second > 0) {
+        (true, false) => first_name,
+        (false, true) => second_name,
+        (true, true) => "mixed",
+        (false, false) => "none",
+    }
+}
+
 fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value> {
     let attn_dtype = match model.attn_dtype() {
         DType::F32 => "f32",
@@ -355,6 +371,8 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
         other => unreachable!("attention computes in bf16, f16 or f32, not {other:?}"),
     };
     let hc = hc_provenance(model);
+    let (router_counting, router_network, q8_rows, q8_classic) = xwen::ops::decode_route_counts();
+    let (router_tokens, router_sorted) = xwen::ops::router_arm_stats();
     Ok(json!({
         "schema_version": xwen::parity_schema::PROVENANCE_SCHEMA_VERSION,
         "moe_impl": moe_impl,
@@ -526,6 +544,35 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
         } else {
             "classic"
         },
+        // OBSERVED, from this process's launch counters, like the hc fields:
+        // what the fused router kernel was launched with. "counting" selects
+        // the top_k by counting over a shortlist (a token with a tie inside its
+        // top_k still falls to the network inside the kernel), "network" is the
+        // bitonic network alone (XWEN_MOE_ROUTER_SORT_CLASSIC, or a shape
+        // counting cannot bound), "mixed" is both, and "none" means the kernel
+        // never ran: a dense file, XWEN_MOE_GLUE_CLASSIC, or a block the candle
+        // chain routes. The arms are bit-identical.
+        "moe_router_sort": observed_arm(router_counting, router_network, "counting", "network"),
+        // OBSERVED the same way: the kernel the vendored q8_0 expert gather
+        // took for rows of at most 512 inputs. "rows" is the row-group kernel,
+        // "classic" kernel_mul_mv_id_q8_0_f32_v (XWEN_MV_ID_Q8_ROWS_CLASSIC),
+        // and "none" means no such gather ran: experts that are not q8_0 or
+        // are wider, a prefill-only dump whose chunks all reach mm_id (a chunk
+        // under its minimum length gathers through mv_id and counts here), the
+        // Reference runner, or XWEN_MV_CLASSIC (candle's baked gather). NOT
+        // bit-identical: the summation order differs.
+        "mv_id_q8_rows": observed_arm(q8_rows, q8_classic, "rows", "classic"),
+        // The launch counts those two labels are derived from.
+        "decode_routes": json!({
+            // Zero unless XWEN_MOE_ROUTER_ARM_STATS is set: tokens routed on
+            // the counting arm, and how many of them fell to the network.
+            "router_counting_tokens": router_tokens,
+            "router_counting_tokens_sorted": router_sorted,
+            "router_counting": router_counting,
+            "router_network": router_network,
+            "q8_short_gather_rows": q8_rows,
+            "q8_short_gather_classic": q8_classic,
+        }),
         // The hyper-connection bottleneck's two projections at prefill:
         // "classic" when both stay on QMatMul (XWEN_HC_GEMM_QMATMUL=both, or
         // XWEN_DENSE_MM_CLASSIC), "fused" when both take the dense gemm,

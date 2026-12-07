@@ -1964,6 +1964,11 @@ impl Weights {
         }
     }
 
+    /// The tensor-name prefix this view is positioned at, `blk.7` for a layer.
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
     pub fn pp(&self, p: impl AsRef<str>) -> Weights {
         let prefix = if self.prefix.is_empty() {
             p.as_ref().to_string()

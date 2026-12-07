@@ -379,6 +379,294 @@ mod tests {
         }
     }
 
+    /// One router launch on the named arm, with the per-token flag the kernel
+    /// leaves behind its ids: 1 when the network ordered the token, 0 when
+    /// counting placed it.
+    fn route_arm(
+        logits: &Tensor,
+        top_k: usize,
+        gating: Gating,
+        arm: dispatch::RouterArm,
+    ) -> (Tensor, Tensor, Vec<u32>) {
+        let seq = logits.dim(0).unwrap();
+        let (ids, w) =
+            dispatch::run_moe_router_arm(logits, top_k, WEIGHTS_SUM_FLOOR as f32, gating, arm)
+                .unwrap();
+        let all: Vec<u32> = dispatch::MOE_ROUTER_LAST_IDS
+            .with(|last| last.borrow_mut().take())
+            .expect("the launch left its ids buffer")
+            .to_vec1()
+            .unwrap();
+        assert_eq!(all.len(), seq * top_k + seq);
+        (ids, w, all[seq * top_k..].to_vec())
+    }
+
+    /// The counting selection against the bitonic network it stands in for, arm
+    /// against arm in one process, both arms named so the environment cannot
+    /// change what is graded. Outputs must match to the bit, and the flag must
+    /// say the expected arm ordered each token, so a counting arm that always
+    /// fell back to the network fails here. The rows are the ones where the two
+    /// could part: distinct probabilities and a shared probability outside the
+    /// top_k (counting places them), a shared probability straddling the top_k
+    /// boundary or inside it, a NaN (in the middle and in slot 0), an all +inf
+    /// row, a single -inf, a floor so low its softmax probabilities are exact
+    /// zeros tied inside the top_k, a finite row beside a row with one +inf
+    /// (flags 0 then 1), and a row of logits past 30 that a sigmoid saturates to one shared
+    /// 1.0 while a softmax keeps them apart (the network orders those). The shapes are the shipped ones (256
+    /// with top-8 and top-6, 512 with top-10), a padded count (250), a count
+    /// that leaves a simdgroup with no expert (200) and two that counting
+    /// cannot bound (128 with top-8, 256 with top-16), which must come out of
+    /// the network even when the counting arm is asked for. The candle chain is
+    /// the oracle beside it wherever it is defined.
+    #[test]
+    fn router_counting_matches_the_network_bitwise() {
+        use dispatch::RouterArm;
+        let device = metal_device().unwrap();
+        let floor = WEIGHTS_SUM_FLOOR as f32;
+
+        for (n_expert, top_k, counts) in [
+            (256usize, 8usize, true),
+            (256, 6, true),
+            (512, 10, true),
+            (250, 8, true),
+            (200, 4, true),
+            (128, 8, false),
+            (256, 16, false),
+        ] {
+            assert_eq!(dispatch::moe_router_counts(n_expert, top_k), counts);
+            // Leaders spread over the row, one step apart, on a flat floor.
+            let leaders = |n: usize| -> Vec<usize> {
+                (0..n)
+                    .map(|i| (5 + i * (n_expert / (n + 1))) % n_expert)
+                    .collect()
+            };
+            let lead = |n: usize| -> Vec<f32> {
+                let mut row = vec![-4.0f32; n_expert];
+                for (i, slot) in leaders(n).iter().enumerate() {
+                    row[*slot] = 2.0 + 0.25 * i as f32;
+                }
+                row
+            };
+
+            let distinct = uniform(0xC0DE, n_expert, -3.0, 3.0);
+            // top_k + 1 distinct leaders: the floor's tie sits below the top_k.
+            let tie_outside = lead(top_k + 1);
+            // top_k - 1 leaders, then three experts sharing the last place.
+            let mut tie_straddles = lead(top_k - 1);
+            for slot in [1usize, n_expert / 2 + 3, n_expert - 1] {
+                tie_straddles[slot] = 1.0;
+            }
+            // Two experts sharing one place inside an otherwise distinct top_k.
+            let mut tie_inside = uniform(0xFACE, n_expert, -1.0, 1.0);
+            tie_inside[40] = 5.0;
+            tie_inside[41] = 4.0;
+            tie_inside[7] = 3.0;
+            tie_inside[n_expert - 3] = 3.0;
+            let mut nan_mid = uniform(0xD00D, n_expert, -1.0, 1.0);
+            nan_mid[77] = f32::NAN;
+            let mut nan_first = uniform(0xD00E, n_expert, -1.0, 1.0);
+            nan_first[0] = f32::NAN;
+            let all_inf = vec![f32::INFINITY; n_expert];
+            // Twenty distinct logits of 30 and up: twenty distinct softmax
+            // probabilities, and twenty sigmoids that are all exactly 1.0, the
+            // saturated plateau a sigmoid router really produces.
+            let mut saturated = uniform(0x5A7, n_expert, -1.0, 1.0);
+            for i in 0..20 {
+                saturated[(3 + i * 6) % n_expert] = 30.0 + i as f32;
+            }
+            let multi = uniform(0xABCD, 5 * n_expert, -2.0, 2.0);
+            // One -inf among distinct logits: a probability of exactly zero
+            // under either gating, far below the top_k, and still a row the
+            // network orders, the flag being raised on the raw logit.
+            let mut neg_inf = uniform(0xD00F, n_expert, -1.0, 1.0);
+            neg_inf[n_expert / 3] = f32::NEG_INFINITY;
+            // top_k - 2 leaders over a floor 300 below them. Every floor
+            // softmax probability underflows to exactly 0.0, so the last two
+            // places are a tie among zeros; a sigmoid keeps the same tie at
+            // its own tiny value.
+            let mut zeros = vec![-300.0f32; n_expert];
+            for (i, slot) in leaders(top_k - 2).iter().enumerate() {
+                zeros[*slot] = 2.0 + 0.25 * i as f32;
+            }
+
+            // (label, row, tokens, the network orders it, candle defines it)
+            for (label, row, seq, by_network, has_oracle) in [
+                ("distinct", distinct, 1usize, false, true),
+                ("tie-outside", tie_outside, 1, false, true),
+                ("tie-straddles", tie_straddles, 1, true, true),
+                ("tie-inside", tie_inside, 1, true, true),
+                ("nan", nan_mid, 1, true, false),
+                ("nan-first", nan_first, 1, true, false),
+                ("all-inf", all_inf, 1, true, false),
+                ("neg-inf", neg_inf, 1, true, false),
+                ("underflowed-zeros", zeros, 1, true, true),
+                ("saturated", saturated, 1, false, true),
+                ("multi-token", multi, 5, false, true),
+            ] {
+                let logits = on_device(row, (seq, n_expert), &device);
+                for gating in [Gating::Softmax, Gating::Sigmoid] {
+                    // A sigmoid of +inf is a finite 1.0 everywhere, a tie the
+                    // network orders either way.
+                    let what = format!("router {n_expert}/{top_k} {label} {gating:?}");
+                    let (ids, w, flags) = route_arm(&logits, top_k, gating, RouterArm::Counting);
+                    let (net_ids, net_w, net_flags) =
+                        route_arm(&logits, top_k, gating, RouterArm::Network);
+                    assert_u32_eq(&ids, &net_ids, &what);
+                    assert_f32_bits_eq(&w, &net_w, &what);
+                    assert_eq!(net_flags, vec![1u32; seq], "{what}: the network arm");
+                    let plateau = label == "saturated" && gating == Gating::Sigmoid;
+                    let want = u32::from(by_network || plateau || !counts);
+                    assert_eq!(flags, vec![want; seq], "{what}: which arm ordered it");
+                    if has_oracle {
+                        let (want_ids, want_w) = match gating {
+                            Gating::Softmax => candle_route(&logits, top_k),
+                            Gating::Sigmoid => candle_route_sigmoid(&logits, top_k, floor),
+                        };
+                        assert_u32_eq(&ids, &want_ids, &format!("{what} against candle"));
+                        assert_f32_bits_eq(&w, &want_w, &format!("{what} against candle"));
+                    }
+                }
+            }
+
+            // A finite row and a row holding a single +inf, in one launch: the
+            // flags are per token, and only the raw-logit test can raise the
+            // second one under a sigmoid, +inf scoring a finite 1.0 that ties
+            // with nothing and counts into first place.
+            let mut pair = uniform(0x1F00, 2 * n_expert, -3.0, 3.0);
+            pair[n_expert + n_expert / 2 + 1] = f32::INFINITY;
+            let logits = on_device(pair, (2, n_expert), &device);
+            for gating in [Gating::Softmax, Gating::Sigmoid] {
+                let what = format!("router {n_expert}/{top_k} finite then +inf {gating:?}");
+                let (ids, w, flags) = route_arm(&logits, top_k, gating, RouterArm::Counting);
+                let (net_ids, net_w, _) = route_arm(&logits, top_k, gating, RouterArm::Network);
+                assert_u32_eq(&ids, &net_ids, &what);
+                assert_f32_bits_eq(&w, &net_w, &what);
+                let want = if counts { vec![0u32, 1] } else { vec![1u32, 1] };
+                assert_eq!(flags, want, "{what}: which arm ordered each token");
+            }
+
+            // The tie-outside row is a test of counting only if its selection
+            // really is the leaders, largest first, with no floor expert in it.
+            let logits = on_device(lead(top_k + 1), (1, n_expert), &device);
+            let (ids, _, _) = route_arm(&logits, top_k, Gating::Softmax, RouterArm::Counting);
+            let got: Vec<u32> = ids.flatten_all().unwrap().to_vec1().unwrap();
+            let want: Vec<u32> = leaders(top_k + 1)
+                .iter()
+                .rev()
+                .take(top_k)
+                .map(|&s| s as u32)
+                .collect();
+            assert_eq!(got, want, "router {n_expert}/{top_k} leaders");
+        }
+
+        // What an unnamed launch takes: counting on a shape it can bound unless
+        // the switch is set, the network on one it cannot.
+        assert_eq!(
+            dispatch::moe_router_arm(256, 8) == RouterArm::Counting,
+            !crate::ops::moe_router_sort_classic()
+        );
+        assert_eq!(dispatch::moe_router_arm(128, 8), RouterArm::Network);
+        assert_eq!(dispatch::moe_router_arm(256, 16), RouterArm::Network);
+    }
+
+    /// Per-launch time of the router kernel on each arm, at the shipped shapes
+    /// and one token, the decode case. `#[ignore]`d: run on a quiet GPU with
+    ///   cargo test --release --lib router_arm_microbench -- --ignored --nocapture
+    /// The arms alternate in blocks and the block order flips every round, so a
+    /// drifting machine lands on both. Each launch is its own command buffer and
+    /// the block is closed by one synchronize, so the figure is throughput of
+    /// back-to-back launches and ranks the arms; it is not a decode-step price.
+    #[test]
+    #[ignore = "perf bench"]
+    fn router_arm_microbench() {
+        use dispatch::RouterArm;
+        let device = metal_device().unwrap();
+        let floor = WEIGHTS_SUM_FLOOR as f32;
+        const BLOCK: usize = 400;
+        const ROUNDS: usize = 12;
+        for (name, n_expert, top_k, gating, lo, hi) in [
+            (
+                "qwen35moe/qwen4 256/8 softmax",
+                256usize,
+                8usize,
+                Gating::Softmax,
+                -3.0f32,
+                3.0f32,
+            ),
+            (
+                "flash-next 512/10 softmax",
+                512,
+                10,
+                Gating::Softmax,
+                -3.0,
+                3.0,
+            ),
+            ("flint 256/6 sigmoid", 256, 6, Gating::Sigmoid, -3.0, 3.0),
+            // Logits wide enough that a sigmoid saturates several experts to
+            // exactly 1.0: counting, then the network, on every token.
+            (
+                "flint 256/6 sigmoid, saturated",
+                256,
+                6,
+                Gating::Sigmoid,
+                -40.0,
+                40.0,
+            ),
+        ] {
+            let rows: Vec<Tensor> = (0..8)
+                .map(|i| {
+                    on_device(
+                        uniform(0xBE00 + i, n_expert, lo, hi),
+                        (1, n_expert),
+                        &device,
+                    )
+                })
+                .collect();
+            let block = |arm: RouterArm| -> f64 {
+                device.synchronize().unwrap();
+                let t0 = std::time::Instant::now();
+                for i in 0..BLOCK {
+                    let out = dispatch::run_moe_router_arm(
+                        &rows[i % rows.len()],
+                        top_k,
+                        floor,
+                        gating,
+                        arm,
+                    )
+                    .unwrap();
+                    drop(out);
+                }
+                device.synchronize().unwrap();
+                t0.elapsed().as_secs_f64() * 1e6 / BLOCK as f64
+            };
+            block(RouterArm::Counting);
+            block(RouterArm::Network);
+            let mut ratios = Vec::new();
+            let (mut c_sum, mut n_sum) = (0.0, 0.0);
+            for r in 0..ROUNDS {
+                let (c, n) = if r % 2 == 0 {
+                    let c = block(RouterArm::Counting);
+                    (c, block(RouterArm::Network))
+                } else {
+                    let n = block(RouterArm::Network);
+                    (block(RouterArm::Counting), n)
+                };
+                c_sum += c;
+                n_sum += n;
+                ratios.push(c / n);
+            }
+            ratios.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "{name}: counting {:.2} us, network {:.2} us a launch; counting/network median {:.3}, range {:.3}..{:.3}",
+                c_sum / ROUNDS as f64,
+                n_sum / ROUNDS as f64,
+                ratios[ROUNDS / 2],
+                ratios[0],
+                ratios[ROUNDS - 1]
+            );
+        }
+    }
+
     /// Every op resolves its operand via `start_offset * dtype_size`; the other
     /// tests build inputs at offset 0. Feed the router a contiguous view that
     /// starts mid-buffer — a dropped offset would route on the buffer head.

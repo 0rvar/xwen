@@ -28,7 +28,8 @@ pub fn mv_classic() -> bool {
 /// dtypes — q4_K (the current official file's experts) and q8_0, plus q6_K and
 /// q5_K from the retired checkpoints' expert mixes —
 /// in current ggml geometry (the K-quant per-simdgroup row fan-out, or q8_0's
-/// shmem K-split). `XWEN_MV_CLASSIC` (or an unsupported dtype) falls back to
+/// shmem K-split), except a q8_0 stack with rows of at most 512 inputs, which
+/// takes the row-group kernel (`dispatch::mv_id_q8_rows`). `XWEN_MV_CLASSIC` (or an unsupported dtype) falls back to
 /// candle's baked `kernel_mul_mv_id_<dtype>_f32`.
 ///
 /// x: [t, x_per_row, k] f32 — x_per_row is 1 when every selected expert of a
@@ -141,6 +142,96 @@ mod tests {
                 "{name} shared-row rel_l2 {rel} too high (max_abs {max})"
             );
         }
+    }
+
+    /// The row-group q8_0 gather against the f32 oracle and against the kernel
+    /// it replaces on short rows. Each arm is forced in turn, so the grade does
+    /// not depend on the width rule: the production down shape, a ragged
+    /// `n_out` that leaves the last threadgroup's simdgroups without a row, a
+    /// row longer than one pass, two widths whose last pass fills only part of
+    /// a simdgroup (96 and 160 inputs, 3 and 5 blocks against 8 a pass), a
+    /// full pass followed by a partial one (288 inputs, 8 blocks then 1),
+    /// several tokens with a per-slot activation. Both arms go through
+    /// `Mode::MvVendored` by name, so an inherited `XWEN_MV_CLASSIC` or
+    /// `XWEN_MV_ID_Q8_ROWS_CLASSIC` cannot change which kernels are graded.
+    /// The arms sum the same products in a different order, so they agree to
+    /// rounding and must not agree to the bit, or the test would be grading one
+    /// kernel against itself.
+    #[test]
+    fn q8_row_gather_matches_reference_and_differs_from_classic() {
+        let device = metal_device().unwrap();
+        let dt = GgmlDType::Q8_0;
+
+        for &(n_expert, n_out, k, t, top_k, x_per_row) in &[
+            (64usize, 2048usize, 512usize, 1usize, 8usize, 8usize),
+            (8, 13, 512, 2, 4, 4),  // ragged: 13 % 4 != 0
+            (8, 6, 32, 1, 2, 1),    // one block a row
+            (8, 16, 1024, 3, 4, 1), // four passes a row
+            (8, 9, 96, 2, 4, 1),    // one ragged pass
+            (8, 10, 160, 1, 4, 4),  // one ragged pass, five blocks
+            (8, 7, 288, 2, 4, 1),   // a full pass of eight blocks, then one block
+        ] {
+            let (stack, deq) = build_stack(&device, dt, n_expert, n_out, k, 0x7001).unwrap();
+            let x_vec = pseudo_random(t * x_per_row * k, 0x7002, -1.0, 1.0);
+            let x = Tensor::from_vec(x_vec.clone(), (t, x_per_row, k), &device).unwrap();
+            let ids_v = random_ids(t, top_k, n_expert, 0x7003);
+            let ids = Tensor::from_vec(ids_v.clone(), (t, top_k), &device).unwrap();
+            let want = oracle(&deq, &x_vec, &ids_v, n_out, k, t, top_k, x_per_row);
+
+            let arm = |rows: bool| -> Vec<f32> {
+                dispatch::MV_ID_Q8_ROWS_FORCE.with(|f| f.set(Some(rows)));
+                let out = dispatch::run(
+                    &stack,
+                    &x,
+                    &ids,
+                    Mode::MvVendored,
+                    crate::ops::MmVariant::ClassicHp,
+                )
+                .unwrap();
+                dispatch::MV_ID_Q8_ROWS_FORCE.with(|f| f.set(None));
+                out.flatten_all().unwrap().to_vec1().unwrap()
+            };
+            let rows = arm(true);
+            let classic = arm(false);
+            let what = format!("q8 rows n_out={n_out} k={k} t={t}");
+            assert!(rel_l2(&rows, &want) < 1e-3, "{what}: against the oracle");
+            assert!(
+                rel_l2(&classic, &want) < 1e-3,
+                "{what}: classic against the oracle"
+            );
+            assert!(rel_l2(&rows, &classic) < 1e-5, "{what}: arm against arm");
+            // Up to 256 inputs the old kernel's first simdgroup holds the whole
+            // row, the same partition as here, and the arms agree to the bit.
+            if k > 256 {
+                assert!(
+                    rows.iter()
+                        .zip(&classic)
+                        .any(|(a, b)| a.to_bits() != b.to_bits()),
+                    "{what}: the two arms agree to the bit, so they are not two kernels"
+                );
+            }
+        }
+
+        // The host's grid divides the rows by the kernel's simdgroup count, so
+        // the two constants are one number.
+        let nsg = include_str!("mv.metal")
+            .lines()
+            .find_map(|l| l.strip_prefix("#define MV_Q8_ROW_NSG "))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .expect("mv.metal defines MV_Q8_ROW_NSG");
+        assert_eq!(nsg, dispatch::MV_ID_Q8_ROW_NSG);
+
+        // The width rule itself: the down projection's rows qualify, gate/up's do not.
+        // 544 and 640 are refused: Flash-Next's q8_0 down planes are 640 wide and
+        // were never measured on this kernel.
+        assert_eq!(
+            dispatch::mv_id_q8_rows(dt, 512),
+            !crate::ops::mv_id_q8_rows_classic()
+        );
+        for k in [544usize, 640, 2048] {
+            assert!(!dispatch::mv_id_q8_rows(dt, k), "k={k}");
+        }
+        assert!(!dispatch::mv_id_q8_rows(GgmlDType::Q4K, 512));
     }
 
     /// The dual-weight gate|up kernel must reproduce the three-dispatch chain it

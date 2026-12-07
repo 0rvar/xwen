@@ -9,7 +9,7 @@
 // retired checkpoints' q6_K (original experts + lm_head) and q5_K (unsloth UD
 // experts) — all four decode through the gather.
 //
-// Two distinct ggml geometries live here, both current:
+// Three geometries live here, the first two ggml's:
 //   * K-quants (q4_K/q5_K/q6_K): each simdgroup owns its own `N_R0` output rows
 //     (`first_row = (r0*N_SG + sgitg)*N_R0`) and finishes with a bare simd_sum
 //     per row — no threadgroup memory. The host grid covers
@@ -19,6 +19,9 @@
 //     memory (`helper_mv_reduce_and_write`). The host grid covers
 //     `ceil(ne01/N_R0)` row-blocks and reserves `N_R0*N_SIMDWIDTH` floats of
 //     shmem.
+//   * q8_0 expert rows of at most 512 inputs (`kernel_mul_mv_id_q8_0_f32_r1`,
+//     ours): the K-quant shape, one row per simdgroup and no threadgroup
+//     memory, `ceil(ne01/4)` row-blocks. See the section at its definition.
 //
 // Deliberately a SEPARATE library from mm_id.metal so this decode-critical file
 // carries no Metal-4 `<metal_tensor>` dependency (mm_id.metal requires it) and no
@@ -567,7 +570,11 @@ static inline void mul_mv_q8_0_impl(
     // pointers to src0 rows
     device const block_q8_0 * ax[NR0];
     for (short row = 0; row < NR0; ++row) {
-        const uint64_t offset0 = (r0 + row)*args.nb01;
+        // An odd row count leaves the last threadgroup one row short. Its
+        // second pointer re-reads the last real row and the store below drops
+        // the result, so nothing past the plane is read (ggml reads one row
+        // past it there).
+        const uint64_t offset0 = (uint64_t) min(r0 + row, args.ne01 - 1)*args.nb01;
 
         ax[row] = (device const block_q8_0 *) ((device const char *) src0 + offset0);
     }
@@ -758,6 +765,104 @@ kernel void kernel_mul_mv_id_q8_0_f32_v(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     MUL_MV_ID_BODY_SHMEM(mul_mv_q8_0_impl)
 }
+
+// ---- q8_0 gather with one simdgroup per row group ---------------------------
+//
+// mul_mv_q8_0_impl splits ONE pair of rows' K reduction over four simdgroups and
+// joins them through threadgroup memory and two barriers. That is the right
+// shape for a long row. A routed expert's down rows are 512 inputs, 16 blocks,
+// which two of those four simdgroups cover in one pass while the other two
+// idle. Here each simdgroup owns NR0 rows of its own and reduces them with a
+// bare simd_sum, the layout the K-quant impls use: no threadgroup memory, no
+// barrier. A lane takes 8 quants of one block, a simdgroup 8 blocks a pass, as
+// in mul_mv_q8_0_impl.
+//
+// The 512-input choice is MEASURED on Qwen4-35B-A3B decode, pinned binaries
+// (2026-12-07): this kernel against mul_mv_q8_0_impl on the down projection is
+// +1.3% tok/s. The rest are PROFILER readings, which rank and do not price: a
+// 512-input launch 20.3 us against 24.4, one row a simdgroup ahead of two and
+// four (20.9, 21.9), and a 2048-input launch no faster than mul_mv_q8_0_impl
+// (21.3 against 20.9). On those readings the host takes this kernel only up to
+// MV_ID_Q8_ROW_MAX_K inputs (dispatch.rs), and no width between 512 and 2048
+// has been timed at all.
+//
+// Not bitwise against mul_mv_q8_0_impl: the same products are summed in a
+// different order. Graded against the f32 reference (mv_id.rs).
+// Simdgroups per threadgroup; mirrored by dispatch.rs MV_ID_Q8_ROW_NSG.
+#define MV_Q8_ROW_NSG 4
+
+template<short NR0>
+static inline void mul_mv_q8_0_rows_impl(
+        mv_args args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    constexpr short NQ = 8;
+    constexpr short NB = N_SIMDWIDTH / (QK8_0 / NQ); // blocks a simdgroup covers a pass
+
+    const int nb = args.ne00 / QK8_0;
+    const int first_row = (tgpig.x * MV_Q8_ROW_NSG + sgitg) * NR0;
+
+    device const float * y = (device const float *) src1;
+
+    const short ix = tiisg / (QK8_0 / NQ);
+    const short il = tiisg % (QK8_0 / NQ);
+
+    float sumf[NR0];
+    for (short row = 0; row < NR0; ++row) {
+        sumf[row] = 0.f;
+    }
+
+    device const float * yb = y + ix * QK8_0 + il * NQ;
+    for (int ib = ix; ib < nb; ib += NB) {
+        float yl[NQ];
+        for (short i = 0; i < NQ; ++i) {
+            yl[i] = yb[i];
+        }
+        for (short row = 0; row < NR0; ++row) {
+            // A ragged last group reads no row past the plane; the guard is
+            // simdgroup-uniform.
+            if (first_row + row < args.ne01) {
+                device const block_q8_0 * blk = (device const block_q8_0 *)
+                    (src0 + (uint64_t) (first_row + row) * args.nb01) + ib;
+                device const int8_t * qs = blk->qs + il * NQ;
+                float sumq = 0.f;
+                for (short i = 0; i < NQ; ++i) {
+                    sumq += qs[i] * yl[i];
+                }
+                sumf[row] += sumq * blk->d;
+            }
+        }
+        yb += NB * QK8_0;
+    }
+
+    device float * dst_f32 = (device float *) dst;
+    for (short row = 0; row < NR0; ++row) {
+        const float tot = simd_sum(sumf[row]);
+        if (tiisg == 0 && first_row + row < args.ne01) {
+            dst_f32[first_row + row] = tot;
+        }
+    }
+}
+
+#define MUL_MV_ID_Q8_ROWS(NAME, NR0)                                               \
+kernel void NAME(                                                                   \
+        constant mv_id_args & args  [[buffer(0)]],                                  \
+        device const char *  src0s  [[buffer(1)]],                                  \
+        device const char *  src1   [[buffer(2)]],                                  \
+        device       char *  dst    [[buffer(3)]],                                  \
+        device const char *  ids    [[buffer(4)]],                                  \
+        uint3  tgpig[[threadgroup_position_in_grid]],                               \
+        ushort tiisg[[thread_index_in_simdgroup]],                                  \
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {                           \
+    MUL_MV_ID_DECODE                                                                \
+    mul_mv_q8_0_rows_impl<NR0>(args0, src0_cur, src1_cur, dst_cur, tgpig, tiisg, sgitg); \
+}
+
+MUL_MV_ID_Q8_ROWS(kernel_mul_mv_id_q8_0_f32_r1, 1)
 
 // ---- Dual-weight indexed gather (gate|up + SwiGLU, one dispatch) ------------
 

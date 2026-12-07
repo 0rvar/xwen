@@ -106,6 +106,8 @@ using namespace metal;
 #define MOE_ROUTER_MAX_EXPERTS 512
 #define MOE_ROUTER_MAX_SOFTMAX 256
 #define MOE_ROUTER_MAX_TOP_K 32
+// Simdgroups the router's shortlist bound can read: one maximum each.
+#define MOE_ROUTER_MAX_SIMDGROUPS 64
 
 // Matches dispatch.rs MoeRouterArgs (#[repr(C)]).
 typedef struct {
@@ -116,6 +118,8 @@ typedef struct {
     int32_t sum_width;     // candle's fast_sum threadgroup width for top_k
     float   sum_floor;     // renormalization denominator floor
     int32_t gating;        // MOE_GATING_SOFTMAX or MOE_GATING_SIGMOID
+    int32_t sort_classic;  // nonzero: the bitonic network alone, no counting
+    int32_t flag_base;     // seq * top_k: where the per-token arm flags start in `ids`
 } moe_router_args;
 
 // moe_router_args.gating. Mirrored by dispatch.rs MOE_GATING_SOFTMAX /
@@ -154,7 +158,10 @@ static inline moe_md moe_md_shuffle_down(moe_md v, ushort delta) {
 // `n_expert` logits, descending bitonic arg-sort, top_k gather, sum,
 // floor-clamp, renormalize.
 // `logits` is [seq, n_expert] f32 contiguous; `ids` [seq, top_k] u32 and
-// `weights` [seq, top_k] f32 are the outputs. One threadgroup per token, with
+// `weights` [seq, top_k] f32 are the outputs. `ids` is allocated `seq` words
+// longer than its tensor: word `flag_base + row` is 1 when the token's order
+// came from the network and 0 when counting placed it, which is how the tests
+// and nothing else see which arm ran. One threadgroup per token, with
 // `n_expert_pad` threads (the bitonic network's width, which is always >= the
 // softmax width since next_pow2(n) >= next_pow2(n/2)).
 kernel void kernel_moe_router(
@@ -163,6 +170,9 @@ kernel void kernel_moe_router(
         device       uint  * ids     [[buffer(2)]],
         device       float * weights [[buffer(3)]],
         uint tid [[thread_index_in_threadgroup]],
+        uint sgid [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint sgcount [[simdgroups_per_threadgroup]],
         uint row [[threadgroup_position_in_grid]]) {
     threadgroup moe_md md_shared[MOE_ROUTER_MAX_SOFTMAX];
     threadgroup moe_md md_total;
@@ -170,6 +180,12 @@ kernel void kernel_moe_router(
     threadgroup uint order[MOE_ROUTER_MAX_EXPERTS];
     threadgroup float selected[MOE_ROUTER_MAX_TOP_K];
     threadgroup float denom;
+    threadgroup atomic_uint need_sort;
+    threadgroup atomic_uint n_listed;
+    threadgroup atomic_uint n_placed;
+    threadgroup float group_max[MOE_ROUTER_MAX_SIMDGROUPS];
+    threadgroup float listed_p[MOE_ROUTER_MAX_EXPERTS];
+    threadgroup uint listed_id[MOE_ROUTER_MAX_EXPERTS];
 
     const int n_expert = args.n_expert;
     const int pad = args.n_expert_pad;
@@ -178,6 +194,12 @@ kernel void kernel_moe_router(
     const int col = (int) tid;
 
     device const float * row_logits = logits + (int) row * n_expert;
+
+    if (col == 0) {
+        atomic_store_explicit(&need_sort, 0u, memory_order_relaxed);
+        atomic_store_explicit(&n_listed, 0u, memory_order_relaxed);
+        atomic_store_explicit(&n_placed, 0u, memory_order_relaxed);
+    }
 
     if (args.gating == MOE_GATING_SIGMOID) {
         // --- 1'. candle usigmoid, elementwise: `recip(1 + exp(-x))`, a true
@@ -240,32 +262,132 @@ kernel void kernel_moe_router(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // --- 2. candle asort_desc_f32: llama.cpp's bitonic network, verbatim ---
-    order[col] = (uint) col;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int k = 2; k <= pad; k *= 2) {
-        for (int j = k / 2; j > 0; j /= 2) {
-            const int ixj = col ^ j;
-            if (ixj > col) {
-                if ((col & k) == 0) {
-                    if (order[col] >= (uint) n_expert ||
-                        (order[ixj] < (uint) n_expert &&
-                         probs[order[col]] < probs[order[ixj]])) {
-                        const uint t = order[col];
-                        order[col] = order[ixj];
-                        order[ixj] = t;
-                    }
-                } else {
-                    if (order[ixj] >= (uint) n_expert ||
-                        (order[col] < (uint) n_expert &&
-                         probs[order[col]] > probs[order[ixj]])) {
-                        const uint t = order[col];
-                        order[col] = order[ixj];
-                        order[ixj] = t;
-                    }
+    // --- 2a. Selection by counting, over a shortlist. An expert's place in the
+    // descending order is the number of experts with a strictly larger
+    // probability, whenever no other expert shares its probability; the network
+    // below sorts distinct keys to that same unique order. Counting against all
+    // n_expert on one threadgroup costs as much as the network, so the count
+    // runs over a shortlist: the maxima of top_k different simdgroups are top_k
+    // different experts, so the top_k-th largest probability is at least the
+    // smallest of them, and every expert at or above that bound is listed. An
+    // expert that lands inside the top_k with a distinct probability writes
+    // itself straight to its place.
+    //
+    // The network alone defines the order, it not being a stable sort, for a
+    // probability shared at a place inside the top_k and for any row holding a
+    // NaN or an infinity. Each of those sends the whole token through it, and
+    // so does anything that leaves the count short: fewer than top_k
+    // simdgroups holding an expert, or fewer or more than top_k places written.
+    // A row flagged non-finite is never ranked at all, fast math promising
+    // nothing about a comparison on such a value, and the network below
+    // rewrites every entry of `order` before anything reads it.
+    //
+    // `sort_classic` skips all of it: the kernel is then the network alone, as
+    // it was before the counting arm existed. Threadgroup-uniform, so the
+    // barriers inside are reached by every thread or by none.
+    bool sort = true;
+    if (args.sort_classic == 0) {
+        const bool real = col < n_expert;
+        const float p = real ? probs[col] : 0.0f;
+        if (real) {
+            // Non-finite input by its bits, read as integers: this library
+            // compiles with fast math, which is free to fold `p != p` away. The
+            // raw logit first, before any arithmetic touched it (an all +inf
+            // softmax row is `inf - inf`), then the probability itself.
+            const uint lbits = ((device const uint *) row_logits)[col];
+            const uint pbits = as_type<uint>(p);
+            if ((lbits & 0x7f800000u) == 0x7f800000u || (pbits & 0x7f800000u) == 0x7f800000u) {
+                atomic_fetch_or_explicit(&need_sort, 1u, memory_order_relaxed);
+            }
+        }
+        // A probability is never negative, so -1 marks a lane, and a whole
+        // simdgroup, that holds no expert.
+        const float sg_max = simd_max(real ? p : -1.0f);
+        if (lane == 0 && sgid < MOE_ROUTER_MAX_SIMDGROUPS) {
+            group_max[sgid] = sg_max;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // The bound is the smallest maximum among the simdgroups that hold an
+        // expert, and it is a bound only when there are top_k of them.
+        float bound = numeric_limits<float>::max();
+        uint holders = 0;
+        if (sgcount <= MOE_ROUTER_MAX_SIMDGROUPS) {
+            for (uint g = 0; g < sgcount; ++g) {
+                const float m = group_max[g];
+                if (m >= 0.0f) {
+                    bound = min(bound, m);
+                    holders += 1;
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const bool bounded = holders >= (uint) top_k;
+        // A row flagged non-finite lists nobody. Its comparisons promise
+        // nothing under fast math, so two of its experts could count themselves
+        // into one place and store to the same entry of `order` at once. The
+        // flag was raised before the barrier above, and nothing else raises it
+        // until the ranking below, so every thread reads the same value here.
+        const bool finite = atomic_load_explicit(&need_sort, memory_order_relaxed) == 0u;
+        if (bounded && finite && real && p >= bound) {
+            const uint slot = atomic_fetch_add_explicit(&n_listed, 1u, memory_order_relaxed);
+            listed_p[slot] = p;
+            listed_id[slot] = (uint) col;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int listed = (int) atomic_load_explicit(&n_listed, memory_order_relaxed);
+        if (col < listed) {
+            const float mine = listed_p[col];
+            int larger = 0;
+            bool shared = false;
+            for (int j = 0; j < listed; ++j) {
+                const float q = listed_p[j];
+                larger += q > mine ? 1 : 0;
+                shared = shared || (q == mine && j != col);
+            }
+            if (larger < top_k) {
+                if (shared) {
+                    atomic_fetch_or_explicit(&need_sort, 1u, memory_order_relaxed);
+                } else {
+                    order[larger] = listed_id[col];
+                    atomic_fetch_add_explicit(&n_placed, 1u, memory_order_relaxed);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sort = atomic_load_explicit(&need_sort, memory_order_relaxed) != 0u ||
+               atomic_load_explicit(&n_placed, memory_order_relaxed) != (uint) top_k;
+    }
+    if (col == 0) {
+        ids[args.flag_base + (int) row] = sort ? 1u : 0u;
+    }
+
+    // --- 2b. candle asort_desc_f32: llama.cpp's bitonic network, verbatim ---
+    if (sort) {
+        order[col] = (uint) col;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int k = 2; k <= pad; k *= 2) {
+            for (int j = k / 2; j > 0; j /= 2) {
+                const int ixj = col ^ j;
+                if (ixj > col) {
+                    if ((col & k) == 0) {
+                        if (order[col] >= (uint) n_expert ||
+                            (order[ixj] < (uint) n_expert &&
+                             probs[order[col]] < probs[order[ixj]])) {
+                            const uint t = order[col];
+                            order[col] = order[ixj];
+                            order[ixj] = t;
+                        }
+                    } else {
+                        if (order[ixj] >= (uint) n_expert ||
+                            (order[col] < (uint) n_expert &&
+                             probs[order[col]] > probs[order[ixj]])) {
+                            const uint t = order[col];
+                            order[col] = order[ixj];
+                            order[ixj] = t;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
     }
 

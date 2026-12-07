@@ -67,6 +67,7 @@ pub use silu_mul::{silu_mul, silu_mul_l2, silu_mul_l2_supported};
 pub use crate::gguf::ExpertStack;
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Prefill token-count threshold at/above which the fused MoE switches from
 /// per-token mv_id to the mm_id two-pass matmul (ggml's mm_id break-even point).
@@ -805,6 +806,99 @@ pub fn hc_gemm_qmatmul() -> HcGemmQmatmul {
 pub fn moe_glue_classic() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var_os("XWEN_MOE_GLUE_CLASSIC").is_some())
+}
+
+/// `XWEN_MOE_ROUTER_SORT_CLASSIC=1` makes `kernel_moe_router` run its bitonic
+/// arg-sort network on every token, as it did before the counting selection.
+///
+/// The default counts, per expert, the experts with a strictly larger
+/// probability and writes the top_k straight to their places, and falls back to
+/// the network for a token whose top_k holds a shared probability, where the
+/// network's unstable tie order is the contract. Both arms are bit-identical on
+/// every input (moe_glue.rs `router_counting_matches_the_network_bitwise`), so
+/// this is a perf switch: the network is 36 barrier rounds at 256 experts and
+/// the kernel ran 10 us a launch for a few kilobytes.
+pub fn moe_router_sort_classic() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_MOE_ROUTER_SORT_CLASSIC").is_some())
+}
+
+static ROUTER_COUNTING_LAUNCHES: AtomicU64 = AtomicU64::new(0);
+static ROUTER_NETWORK_LAUNCHES: AtomicU64 = AtomicU64::new(0);
+static Q8_SHORT_GATHER_ROWS: AtomicU64 = AtomicU64::new(0);
+static Q8_SHORT_GATHER_CLASSIC: AtomicU64 = AtomicU64::new(0);
+
+static ROUTER_STAT_TOKENS: AtomicU64 = AtomicU64::new(0);
+static ROUTER_STAT_SORTED: AtomicU64 = AtomicU64::new(0);
+
+/// `XWEN_MOE_ROUTER_ARM_STATS=1` reads back, after every counting launch of
+/// the router kernel, how many of its tokens the kernel sent to the network
+/// (a tie inside the top_k, a non-finite row). A DIAGNOSTIC: the readback is a
+/// synchronize per launch, so a run with it set is not a timing. `logits-dump`
+/// reports the totals in `decode_routes`.
+pub fn moe_router_arm_stats() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_MOE_ROUTER_ARM_STATS").is_some())
+}
+
+pub(crate) fn count_router_tokens(tokens: u64, sorted: u64) {
+    ROUTER_STAT_TOKENS.fetch_add(tokens, Ordering::Relaxed);
+    ROUTER_STAT_SORTED.fetch_add(sorted, Ordering::Relaxed);
+}
+
+/// `(tokens routed on the counting arm, of which the kernel sent to the
+/// network)`, both zero unless `XWEN_MOE_ROUTER_ARM_STATS` is set.
+pub fn router_arm_stats() -> (u64, u64) {
+    (
+        ROUTER_STAT_TOKENS.load(Ordering::Relaxed),
+        ROUTER_STAT_SORTED.load(Ordering::Relaxed),
+    )
+}
+
+/// One `kernel_moe_router` launch, by the arm it was launched with.
+pub(crate) fn count_router_launch(counting: bool) {
+    let c = if counting {
+        &ROUTER_COUNTING_LAUNCHES
+    } else {
+        &ROUTER_NETWORK_LAUNCHES
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
+/// One vendored q8_0 expert gather over rows short enough for the row-group
+/// kernel, by the kernel it took.
+pub(crate) fn count_q8_short_gather(rows: bool) {
+    let c = if rows {
+        &Q8_SHORT_GATHER_ROWS
+    } else {
+        &Q8_SHORT_GATHER_CLASSIC
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
+/// What this process has launched so far, for a dump's provenance:
+/// `(router launches on the counting arm, router launches on the network alone,
+/// short q8_0 gathers on the row-group kernel, short q8_0 gathers on
+/// kernel_mul_mv_id_q8_0_f32_v)`. A token the counting arm sends to the network
+/// by itself (a tie inside its top_k) still counts as a counting launch.
+pub fn decode_route_counts() -> (u64, u64, u64, u64) {
+    (
+        ROUTER_COUNTING_LAUNCHES.load(Ordering::Relaxed),
+        ROUTER_NETWORK_LAUNCHES.load(Ordering::Relaxed),
+        Q8_SHORT_GATHER_ROWS.load(Ordering::Relaxed),
+        Q8_SHORT_GATHER_CLASSIC.load(Ordering::Relaxed),
+    )
+}
+
+/// `XWEN_MV_ID_Q8_ROWS_CLASSIC=1` keeps a q8_0 expert gather on
+/// `kernel_mul_mv_id_q8_0_f32_v` at every row width. Unset, a row of at most
+/// `MV_ID_Q8_ROW_MAX_K` inputs (the down projection's 512) takes
+/// `kernel_mul_mv_id_q8_0_f32_r1`, where each simdgroup owns one row and reduces
+/// it without threadgroup memory. The two differ in summation order, so this is
+/// a real control arm: bounded against each other, not bitwise.
+pub fn mv_id_q8_rows_classic() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_MV_ID_Q8_ROWS_CLASSIC").is_some())
 }
 
 /// `XWEN_MOE_DUAL=1` opts the routed experts' gate|up gather INTO the

@@ -106,8 +106,8 @@ impl MoeBlock {
         let router_t = router.t()?.contiguous()?;
         let n_expert = router_t.dim(1)?;
         let experts: Box<dyn ExpertFfn> = match runner {
-            ExpertRunner::Reference => Box::new(ReferenceExperts::new(w)?),
-            ExpertRunner::Fused => Box::new(FusedExperts::new(w)?),
+            ExpertRunner::Reference => Box::new(ReferenceExperts::new(w, n_expert)?),
+            ExpertRunner::Fused => Box::new(FusedExperts::new(w, n_expert)?),
         };
         let gating = Gating::for_arch(cfg.arch);
         let shared = SharedExpert::new(w)?;
@@ -430,13 +430,35 @@ struct ReferenceExperts {
 }
 
 impl ReferenceExperts {
-    fn new(w: &Weights) -> Result<Self> {
-        Ok(Self {
-            gate: w.expert_qtensors("ffn_gate_exps")?,
-            up: w.expert_qtensors("ffn_up_exps")?,
-            down: w.expert_qtensors("ffn_down_exps")?,
-        })
+    /// `router_width` is the number of experts the router scores; see
+    /// [`ensure_stacks_cover_router`].
+    fn new(w: &Weights, router_width: usize) -> Result<Self> {
+        let gate = w.expert_qtensors("ffn_gate_exps")?;
+        let up = w.expert_qtensors("ffn_up_exps")?;
+        let down = w.expert_qtensors("ffn_down_exps")?;
+        ensure_stacks_cover_router(w.prefix(), router_width, gate.len(), up.len(), down.len())?;
+        Ok(Self { gate, up, down })
     }
+}
+
+/// Every expert stack of a layer must hold exactly as many experts as the
+/// router scores. Both runners index the stacks by the router's ids with no
+/// check of their own: the reference runner would panic on an id past a
+/// shallow stack and the fused gather kernels would read past it, so the
+/// mismatch is refused at load, whichever runner is built.
+fn ensure_stacks_cover_router(
+    layer: &str,
+    router_width: usize,
+    gate: usize,
+    up: usize,
+    down: usize,
+) -> Result<()> {
+    anyhow::ensure!(
+        gate == router_width && up == router_width && down == router_width,
+        "MoE layer {layer}: the router scores {router_width} experts and the expert stacks hold \
+         gate={gate}, up={up}, down={down}"
+    );
+    Ok(())
 }
 
 impl ExpertFfn for ReferenceExperts {
@@ -499,7 +521,9 @@ struct FusedExperts {
 }
 
 impl FusedExperts {
-    fn new(w: &Weights) -> Result<Self> {
+    /// `router_width` is the number of experts the router scores; see
+    /// [`ensure_stacks_cover_router`].
+    fn new(w: &Weights, router_width: usize) -> Result<Self> {
         let gate = w.expert_stack("ffn_gate_exps")?;
         let up = w.expert_stack("ffn_up_exps")?;
         let down = w.expert_stack("ffn_down_exps")?;
@@ -514,6 +538,13 @@ impl FusedExperts {
             up.n_expert,
             down.n_expert
         );
+        ensure_stacks_cover_router(
+            w.prefix(),
+            router_width,
+            gate.n_expert,
+            up.n_expert,
+            down.n_expert,
+        )?;
         Ok(Self { gate, up, down })
     }
 }
@@ -1750,6 +1781,28 @@ mod tests {
             v.push((u - 0.5) * 2.0 * scale);
         }
         Tensor::from_vec(v, dims, &Device::Cpu).unwrap()
+    }
+
+    /// A stack that disagrees with the router's width is refused for either
+    /// runner, in any of the three planes and in either direction.
+    #[test]
+    fn expert_stacks_must_match_the_router_width() {
+        ensure_stacks_cover_router("blk.3", 256, 256, 256, 256).unwrap();
+        for (gate, up, down) in [
+            (255, 256, 256),
+            (256, 255, 256),
+            (256, 256, 255),
+            (257, 257, 257),
+        ] {
+            let err = ensure_stacks_cover_router("blk.3", 256, gate, up, down)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("blk.3") && err.contains("256"), "{err}");
+            assert!(
+                err.contains(&format!("gate={gate}, up={up}, down={down}")),
+                "{err}"
+            );
+        }
     }
 
     /// A quantized f32 stack, sliced per-expert, must reproduce a
