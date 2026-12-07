@@ -42,6 +42,13 @@
 //     so the plain comparison is always in the output;
 //   - a non-finite logit anywhere fails the fixture.
 //
+// A gap is computable only for a token inside a recorded list. Flash-Next's
+// lists are the top 5; Qwen4-35B-A3B's are the top 20 on every arm (oracle,
+// CPU witness, candidate and control), because its near-tie-dense steps put
+// the candidate's pick below fifth place on the oracle often enough to leave a
+// step with no gap at all. The rules are the same at either width: a pick
+// outside every list has no excuse and is hard.
+//
 // Flash-Next's grading is rules (a) and (b) and the cap of 8, unchanged.
 //
 // Usage:
@@ -50,6 +57,8 @@
 //                                   [--oracle reference/llama.cpp-qwen4]
 //                                   [--dir /tmp/xwen-flashnext-replay]
 //                                   [--rebuild-oracle] [--port 18099] [--steps 64]
+//                                   [--bin target/release/logits-dump]
+//                                   [--candidate XWEN_HC_BF16_PREFILL=1[,K=V...]]
 //
 // Both qwen4exp checkpoints are graded here, each against its own oracle
 // checkout and into its own cache directory: Flash-Next against the main pin
@@ -59,10 +68,12 @@
 // otherwise.
 //
 // The oracle dumps are cached under --dir and reused while the llama.cpp pin,
-// the fixture tokens and the step count match; --rebuild-oracle forces a fresh
-// run. Inherited XWEN_* variables are stripped from every arm so a stray switch
+// the fixture tokens, the step count and the list width match; --rebuild-oracle
+// forces a fresh run. --bin grades another build's logits-dump (a pinned
+// baseline) against the same caches. Inherited XWEN_* variables are stripped from every arm so a stray switch
 // in the caller's shell cannot grade a path the report does not name; the
-// candidate arm is the binary's defaults, the control arm adds --control.
+// candidate arm is the binary's defaults plus --candidate (an opt-in path
+// under test), the control arm adds --control on top.
 // Needs the oracle built once (`bash scripts/build-llamacpp.sh`) and exclusive
 // use of the GPU: no bench, no serve, no test suite alongside.
 
@@ -88,16 +99,23 @@ const fail = (msg: string): never => {
   process.exit(2);
 };
 
-rejectUnknownFlags("flashnext-replay", args, ["dir", "steps", "port", "control", "model", "oracle", "rebuild-oracle"]);
+rejectUnknownFlags("flashnext-replay", args, ["dir", "steps", "port", "control", "model", "oracle", "rebuild-oracle", "bin", "candidate"]);
 const port = Number(opt("port", "18099"));
-const controlSpec = opt("control", "");
-const control: Record<string, string> = {};
-for (const kv of controlSpec ? controlSpec.split(",") : []) {
-  const eq = kv.indexOf("=");
-  if (eq <= 0) fail(`--control expects KEY=VALUE, got "${kv}"`);
-  control[kv.slice(0, eq)] = kv.slice(eq + 1);
-}
-const bin = join(root, "target/release/logits-dump");
+const envSpec = (name: string) => {
+  const env: Record<string, string> = {};
+  const spec = opt(name, "");
+  for (const kv of spec ? spec.split(",") : []) {
+    const eq = kv.indexOf("=");
+    if (eq <= 0) fail(`--${name} expects KEY=VALUE, got "${kv}"`);
+    env[kv.slice(0, eq)] = kv.slice(eq + 1);
+  }
+  return env;
+};
+const control = envSpec("control");
+// Switches the CANDIDATE arm runs under, for grading an opt-in path. The
+// control arm gets them too, so --control still switches off one thing.
+const candidate = envSpec("candidate");
+const bin = resolve(root, opt("bin", "target/release/logits-dump"));
 if (!existsSync(bin)) fail(`${bin} missing; cargo build --release --bin logits-dump`);
 
 // `--model`, else $XWEN_MODEL, else the cached Flash-Next. Both consumers below
@@ -108,7 +126,7 @@ if (!existsSync(bin)) fail(`${bin} missing; cargo build --release --bin logits-d
 // Each checkpoint also names its fixtures, which hold ids from ITS tokenizer
 // (the two share an id space and split a minority of words differently), and
 // whether the oracle's CPU backend is run as a second witness.
-type Checkpoint = { oracle: string; dir: string; fixtures: string; ids: Record<string, string> | null; cpuWitness: boolean; steps: number };
+type Checkpoint = { oracle: string; dir: string; fixtures: string; ids: Record<string, string> | null; cpuWitness: boolean; steps: number; topN: number };
 const QWEN4EXP: Record<string, Checkpoint> = {
   "flash-next": {
     oracle: "reference/llama.cpp",
@@ -117,6 +135,7 @@ const QWEN4EXP: Record<string, Checkpoint> = {
     ids: null,
     cpuWitness: false,
     steps: 64,
+    topN: 5,
   },
   "qwen4-35b": {
     oracle: "reference/llama.cpp-qwen4",
@@ -125,6 +144,7 @@ const QWEN4EXP: Record<string, Checkpoint> = {
     ids: { "code-short": "parity-code-short", "text-mixed": "parity-text-mixed", "long-mixed": "parity-long-mixed" },
     cpuWitness: true,
     steps: 256,
+    topN: 20,
   },
 };
 const { model, checkpoint } = (() => {
@@ -139,6 +159,9 @@ const { model, checkpoint } = (() => {
   }
 })();
 const steps = Number(opt("steps", String(checkpoint.steps)));
+const topN = checkpoint.topN;
+// A dump written before the width was recorded holds the top 5.
+const widthOf = (j: { oracleProvenance?: Record<string, unknown> }) => Number(j.oracleProvenance?.topN ?? 5);
 const dir = opt("dir", checkpoint.dir);
 const oracleDir = resolve(root, opt("oracle", checkpoint.oracle));
 const oracleBin = join(oracleDir, "build/bin/llama-server");
@@ -192,6 +215,7 @@ async function cachedOracle(id: string, tokens: number[]): Promise<OracleDump | 
       j.model === model &&
       j.steps?.length === steps &&
       JSON.stringify(j.tokens) === JSON.stringify(tokens) &&
+      widthOf(j) === topN &&
       j.oracleProvenance?.oraclePin === pin;
     return ok ? j : null;
   } catch {
@@ -200,8 +224,8 @@ async function cachedOracle(id: string, tokens: number[]): Promise<OracleDump | 
 }
 
 // `forced` set: the CPU witness, teacher-forced along the Metal oracle's
-// trajectory and recording its own top-20 at each step. Unset: the oracle
-// itself, free-running greedy on Metal.
+// trajectory and recording its own list at each step. Unset: the oracle
+// itself, free-running greedy on Metal. Both keep the checkpoint's width.
 async function buildOracles(missing: { id: string; tokens: number[] }[], forced: Map<string, number[]> | null = null) {
   try {
     await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(500) });
@@ -242,7 +266,7 @@ async function buildOracles(missing: { id: string; tokens: number[] }[], forced:
           seed: 0,
           cache_prompt: i > 0,
           return_tokens: true,
-          n_probs: 20,
+          n_probs: Math.max(20, topN),
           post_sampling_probs: false,
           ignore_eos: false,
           repeat_penalty: 1,
@@ -258,9 +282,9 @@ async function buildOracles(missing: { id: string; tokens: number[] }[], forced:
         if (probs?.length !== 1) fail(`oracle ${f.id} step ${i}: expected one probability row`);
         const top: [number, number][] = probs[0].top_logprobs.map((p: any) => [p.id, p.logprob]);
         top.sort((a, b) => b[1] - a[1]);
-        if (top.length < 5 || !top.every((p) => Number.isInteger(p[0]) && Number.isFinite(p[1]))) fail(`oracle ${f.id} step ${i}: bad probabilities`);
+        if (top.length < topN || !top.every((p) => Number.isInteger(p[0]) && Number.isFinite(p[1]))) fail(`oracle ${f.id} step ${i}: bad probabilities`);
         const next = forced ? forced.get(f.id)![i] : top[0][0];
-        out.push({ token: next, top1: top[0], top2: top[1], top5: forced ? top : top.slice(0, 5) });
+        out.push({ token: next, top1: top[0], top2: top[1], top5: forced ? top.slice(0, Math.max(20, topN)) : top.slice(0, topN) });
         tokens.push(next);
       }
       const dump = {
@@ -268,7 +292,7 @@ async function buildOracles(missing: { id: string; tokens: number[] }[], forced:
         model,
         tokens: f.tokens,
         steps: out,
-        oracleProvenance: { oraclePin: pin, oracleVersion, oracleSha256: await sha256(oracleBin), date: new Date().toISOString(), steps },
+        oracleProvenance: { oraclePin: pin, oracleVersion, oracleSha256: await sha256(oracleBin), date: new Date().toISOString(), steps, topN },
       };
       await Bun.write(join(dir, `${f.id}.${forced ? "oraclecpu" : "oracle"}.json`), JSON.stringify(dump));
       console.log(JSON.stringify({ fixture: f.id, [forced ? "cpuWitness" : "oracle"]: "built", steps }));
@@ -297,6 +321,7 @@ async function cachedWitness(id: string, oracle: OracleDump): Promise<OracleDump
       j.steps?.length === steps &&
       JSON.stringify(j.tokens) === JSON.stringify(oracle.tokens) &&
       j.steps.every((st, i) => st.token === oracle.steps[i].token) &&
+      widthOf(j) === topN &&
       j.oracleProvenance?.oraclePin === pin;
     return ok ? j : null;
   } catch {
@@ -322,14 +347,16 @@ type ReplayDump = { kind: "replay"; tokens: number[]; steps: ReplayStep[]; prove
 
 async function replay(id: string, arm: string, env: Record<string, string>): Promise<ReplayDump> {
   const out = join(dir, `${id}.${arm}.json`);
-  await run([bin, "--model", model, "--moe-impl", "fused", "--replay", join(dir, `${id}.oracle.json`), "--output", out], env);
+  const width = topN === 5 ? [] : ["--top-n", String(topN)];
+  await run([bin, "--model", model, "--moe-impl", "fused", "--replay", join(dir, `${id}.oracle.json`), "--output", out, ...width], env);
   const d = (await Bun.file(out).json()) as ReplayDump;
   if (d.kind !== "replay" || d.steps.length !== steps) fail(`${id}/${arm}: bad replay dump`);
+  if (!d.steps.every((st) => st.top5.length === topN)) fail(`${id}/${arm}: the replay dump does not hold the top ${topN} at every step`);
   return d;
 }
 
-const candidateEnv = { ...baseEnv };
-const controlEnv = { ...baseEnv, ...control };
+const candidateEnv = { ...baseEnv, ...candidate };
+const controlEnv = { ...baseEnv, ...candidate, ...control };
 const hasControl = Object.keys(control).length > 0;
 const binarySha = await sha256(bin);
 const grades: any[] = [];
@@ -396,6 +423,7 @@ for (const f of fixtures) {
     promptTokens: f.tokens.length,
     steps,
     band,
+    topN,
     agree,
     excused,
     excuseCap: cap,
@@ -438,7 +466,7 @@ const report = {
   repoDirty: (await run(["git", "status", "--porcelain"])) !== "",
   model,
   oraclePin: pin,
-  candidate: { binary: bin, sha256: binarySha, env: {} },
+  candidate: { binary: bin, sha256: binarySha, env: candidate },
   control: hasControl ? control : null,
   spread,
   grades,

@@ -6873,9 +6873,139 @@ pub(crate) fn run_qsa_tile_q(q: &Tensor, t: usize) -> Result<Tensor> {
 /// spelled out in both languages, so keep them in step.
 pub(crate) const HC_MAX_STREAMS: usize = 8;
 
-/// Threads per threadgroup in `kernel_hc_gate_down` — five simdgroups, and a
-/// divisor of the 320 q8_0 blocks a production carrier row holds.
-pub(crate) const HC_GATE_THREADS: usize = 160;
+/// The thread partitions `kernel_hc_gate_down` is instantiated for, in the
+/// order they are tried: 160 threads (five simdgroups, two runs each) divides
+/// the 320 runs of a 4 x 2560 carrier, 256 (eight simdgroups, one run each) the
+/// 256 runs of a 4 x 2048 one. A run is 32 carrier elements, one q8_0 block of
+/// the weight.
+pub(crate) const HC_GATE_DOWN_THREADS: [usize; 2] = [160, 256];
+
+/// The widest of [`HC_GATE_DOWN_THREADS`]; sizes the kernel's threadgroup
+/// memory (`HC_GATE_MAX_THREADS` in hc.metal).
+pub(crate) const HC_GATE_MAX_THREADS: usize = 256;
+const _: () = {
+    let mut i = 0;
+    while i < HC_GATE_DOWN_THREADS.len() {
+        assert!(HC_GATE_DOWN_THREADS[i] <= HC_GATE_MAX_THREADS);
+        assert!(HC_GATE_DOWN_THREADS[i] % 32 == 0);
+        i += 1;
+    }
+};
+
+/// Carrier elements per run of the down kernel's partition (`HC_GATE_BLK`).
+pub(crate) const HC_GATE_BLK: usize = 32;
+
+/// Threads per threadgroup `kernel_hc_gate_down` launches with for a carrier
+/// of `nblk` runs: the first instantiated partition that divides it and leaves
+/// each thread at most [`HC_GATE_MAX_BLK_PER_THREAD`] runs. `None` when no
+/// partition fits, and the gate then keeps the split path.
+pub(crate) fn hc_gate_down_threads(nblk: usize) -> Option<usize> {
+    HC_GATE_DOWN_THREADS
+        .into_iter()
+        .find(|&t| nblk > 0 && nblk.is_multiple_of(t) && nblk / t <= HC_GATE_MAX_BLK_PER_THREAD)
+}
+
+/// The name of the `kernel_hc_gate_down` instantiation for a thread partition
+/// and weight dtype (hc.metal's `HC_GATE_DOWN_KERNEL` list).
+pub(crate) fn hc_gate_down_kernel(threads: usize, dtype: GgmlDType) -> Result<&'static str> {
+    Ok(match (threads, dtype) {
+        (160, GgmlDType::Q8_0) => "kernel_hc_gate_down",
+        (256, GgmlDType::Q8_0) => "kernel_hc_gate_down_t256",
+        (160, GgmlDType::BF16) => "kernel_hc_gate_down_bf16",
+        (256, GgmlDType::BF16) => "kernel_hc_gate_down_bf16_t256",
+        (t, d) => bail!("no kernel_hc_gate_down instantiation for {t} threads and {d:?} weights"),
+    })
+}
+
+/// The name of the `kernel_hc_gate_up_mix` instantiation for a weight dtype.
+pub(crate) fn hc_gate_up_mix_kernel(dtype: GgmlDType) -> Result<&'static str> {
+    Ok(match dtype {
+        GgmlDType::Q8_0 => "kernel_hc_gate_up_mix",
+        GgmlDType::BF16 => "kernel_hc_gate_up_mix_bf16",
+        d => bail!("no kernel_hc_gate_up_mix instantiation for {d:?} weights"),
+    })
+}
+
+/// A bottleneck projection as the fused gate kernels read it: the raw q8_0
+/// blocks of a [`QuantPlane`], or a dense rank-2 BF16 tensor `[out, in]`
+/// (usually a no-copy view of the GGUF bytes).
+#[derive(Clone, Copy)]
+pub enum HcGateWeight<'a> {
+    Q8(&'a QuantPlane),
+    Bf16(&'a Tensor),
+}
+
+impl HcGateWeight<'_> {
+    /// The stored dtype, which picks the kernel instantiation.
+    pub fn dtype(&self) -> GgmlDType {
+        match self {
+            Self::Q8(p) => p.dtype,
+            Self::Bf16(_) => GgmlDType::BF16,
+        }
+    }
+
+    /// `(out_dim, in_dim)`.
+    fn dims(&self) -> Result<(usize, usize)> {
+        match self {
+            Self::Q8(p) => Ok((p.out_dim, p.in_dim)),
+            Self::Bf16(t) => t
+                .dims2()
+                .map_err(|e| anyhow::anyhow!("a bf16 hc projection must be rank-2: {e}")),
+        }
+    }
+
+    /// Checks the weight is bindable next to `stream` and calls `f` with its
+    /// device buffer and the byte offset of its first element, holding the
+    /// tensor's storage guard for the duration.
+    fn bind<R>(
+        &self,
+        stream: &Tensor,
+        what: &str,
+        f: impl FnOnce(&Buffer, usize) -> Result<R>,
+    ) -> Result<R> {
+        match self {
+            Self::Q8(plane) => {
+                if plane.dtype != GgmlDType::Q8_0 {
+                    bail!("the {what} plane is {:?}, expected Q8_0", plane.dtype);
+                }
+                // The kernel indexes the weight through `device const
+                // hc_block_q8_0 *`, whose alignment is that of its `half`
+                // scale. Rows are whole blocks, so only the bound base offset
+                // could break it.
+                if !plane.base_off.is_multiple_of(2) {
+                    bail!(
+                        "the {what} needs a 2-byte-aligned weight view, got offset {}",
+                        plane.base_off
+                    );
+                }
+                check_plane_fits(plane, what)?;
+                f(&plane.buffer, plane.base_off)
+            }
+            Self::Bf16(t) => {
+                if t.dtype() != DType::BF16 || !t.is_contiguous() {
+                    bail!(
+                        "the {what} must be a contiguous BF16 tensor, got {:?}",
+                        t.dtype()
+                    );
+                }
+                if !stream.device().same_device(t.device()) {
+                    bail!("the {what} must live on the same Metal device as the carrier");
+                }
+                let (guard, layout) = t.storage_and_layout();
+                let Storage::Metal(storage) = &*guard else {
+                    bail!("the {what} is not on a Metal device");
+                };
+                let off = layout.start_offset() * DType::BF16.size_in_bytes();
+                let need = off + t.elem_count() * DType::BF16.size_in_bytes();
+                let have = storage.buffer().length();
+                if need > have {
+                    bail!("the {what} needs {need} bytes of a {have}-byte buffer");
+                }
+                f(storage.buffer(), off)
+            }
+        }
+    }
+}
 
 /// q8_0 blocks of the carrier ONE thread of `kernel_hc_gate_down` stages in
 /// registers. It bounds the kernel's register footprint (32 floats per block),
@@ -6901,15 +7031,17 @@ pub(crate) const HC_GATE_MAX_LOW_RANK: usize = 1024;
 /// bound is a kernel's, and a gate outside them keeps the seven-dispatch split
 /// path rather than failing:
 ///
-/// * both bottleneck projections q8_0 — the two gate kernels read the GGUF
-///   block layout directly rather than through `QMatMul`;
+/// * the bottleneck projection q8_0 or bf16 — the two gate kernels read the
+///   GGUF layout directly rather than through `QMatMul`, and are instantiated
+///   for those two;
 /// * `hc_count` a power of two dividing [`HC_GATE_MIX_THREADS`], and at most
 ///   [`HC_MAX_STREAMS`], so the mix's stream fold is a simd_shuffle butterfly
 ///   over adjacent lanes of one simdgroup;
 /// * `hidden` a whole number of q8_0 blocks, so each block of the carrier
 ///   belongs to exactly one stream and the per-stream statistics stay disjoint;
-/// * the carrier a whole number of `HC_GATE_THREADS`-block passes, at most
-///   [`HC_GATE_MAX_BLK_PER_THREAD`] of them — the register bound above;
+/// * the carrier a whole number of passes of one of the instantiated thread
+///   partitions, at most [`HC_GATE_MAX_BLK_PER_THREAD`] of them
+///   ([`hc_gate_down_threads`]) — the register bound above;
 /// * `low_rank` a whole number of blocks (the up projection's k) and no wider
 ///   than [`HC_GATE_MAX_LOW_RANK`] — the threadgroup-memory bound above.
 pub(crate) fn hc_gate_fused_supported(
@@ -6918,10 +7050,10 @@ pub(crate) fn hc_gate_fused_supported(
     low_rank: usize,
     dtype: GgmlDType,
 ) -> bool {
-    if dtype != GgmlDType::Q8_0 {
+    if !matches!(dtype, GgmlDType::Q8_0 | GgmlDType::BF16) {
         return false;
     }
-    let block = GgmlDType::Q8_0.block_size();
+    let block = HC_GATE_BLK;
     if hc_count == 0
         || hc_count > HC_MAX_STREAMS
         || !hc_count.is_power_of_two()
@@ -6938,8 +7070,53 @@ pub(crate) fn hc_gate_fused_supported(
     let Some(width) = hc_count.checked_mul(hidden) else {
         return false;
     };
-    let nblk = width / block;
-    nblk.is_multiple_of(HC_GATE_THREADS) && nblk / HC_GATE_THREADS <= HC_GATE_MAX_BLK_PER_THREAD
+    hc_gate_down_threads(width / block).is_some()
+}
+
+/// Whether THIS device can launch the fused decode gate's two kernels for a
+/// gate [`hc_gate_fused_supported`] admits: both pipelines compile, the down
+/// kernel's is allowed its whole thread partition, the mix kernel's its 256,
+/// and simdgroups execute at the width the folds are written for. The
+/// launchers hard-error on each of these, so the read path asks first and a
+/// gate that fails keeps the split path.
+pub(crate) fn hc_gate_pipelines_ok(
+    device: &Device,
+    hc_count: usize,
+    hidden: usize,
+    down: GgmlDType,
+    up: GgmlDType,
+) -> bool {
+    let Device::Metal(mdev) = device else {
+        return false;
+    };
+    let Some(threads) = hc_count
+        .checked_mul(hidden)
+        .and_then(|width| hc_gate_down_threads(width / HC_GATE_BLK))
+    else {
+        return false;
+    };
+    let launches = |kernel: Result<&'static str>, threads: usize| -> bool {
+        let Ok(kernel) = kernel else {
+            return false;
+        };
+        let Ok(pipeline) = pipelines::hc_pipeline(mdev.device(), kernel) else {
+            return false;
+        };
+        pipeline.max_total_threads_per_threadgroup() >= threads
+            && check_delta_simd_width(&pipeline, kernel).is_ok()
+    };
+    launches(hc_gate_down_kernel(threads, down), threads)
+        && launches(hc_gate_up_mix_kernel(up), HC_GATE_MIX_THREADS)
+}
+
+/// Row count up to which [`run_matmul_bf16`] takes the widening gemv; above
+/// it the gemm, which stages the weight to half.
+pub(crate) const BF16_GEMV_MAX_ROWS: usize = F16_MM_MIN_SEQ;
+
+/// Whether [`run_matmul_bf16`] accepts an `[n_out, k]` weight: its kernels
+/// stream K in runs of 32 and write output rows four wide.
+pub(crate) fn matmul_bf16_shape_ok(n_out: usize, k: usize) -> bool {
+    n_out > 0 && k > 0 && k.is_multiple_of(32) && n_out.is_multiple_of(4)
 }
 
 /// Threadgroup width for `kernel_hc_norm`: the largest multiple of the simd
@@ -7501,7 +7678,7 @@ pub(crate) fn run_hc_gate_down(
     stream: &Tensor,
     norm_w: &Tensor,
     inject_w: Option<&Tensor>,
-    down: &QuantPlane,
+    down: HcGateWeight,
     hc_count: usize,
     hidden: usize,
     low_rank: usize,
@@ -7511,11 +7688,11 @@ pub(crate) fn run_hc_gate_down(
     let Device::Metal(mdev) = &cdev else {
         bail!("hc_gate_down requires the carrier on a Metal device");
     };
-    if !hc_gate_fused_supported(hc_count, hidden, low_rank, down.dtype) {
+    if !hc_gate_fused_supported(hc_count, hidden, low_rank, down.dtype()) {
         bail!(
             "hc_gate_down does not cover hc_count {hc_count}, hidden {hidden}, low_rank \
              {low_rank}, {:?} weights",
-            down.dtype
+            down.dtype()
         );
     }
     let width = checked_elems(&[hc_count, hidden], "hc_gate carrier width")?;
@@ -7528,12 +7705,9 @@ pub(crate) fn run_hc_gate_down(
     if row != width {
         bail!("the carrier is {row} wide, expected hc_count * hidden = {width}");
     }
-    if down.out_dim != low_rank || down.in_dim != width {
-        bail!(
-            "the down projection is [{}, {}], expected [{low_rank}, {width}]",
-            down.out_dim,
-            down.in_dim
-        );
+    let (down_out, down_in) = down.dims()?;
+    if down_out != low_rank || down_in != width {
+        bail!("the down projection is [{down_out}, {down_in}], expected [{low_rank}, {width}]");
     }
     check_f32(stream, &[n, width], "carrier")?;
     check_f32(norm_w, &[width], "hc norm weight")?;
@@ -7551,29 +7725,23 @@ pub(crate) fn run_hc_gate_down(
             bail!("{name} must live on the same Metal device as the carrier");
         }
     }
-    // The kernel indexes the weight through `device const hc_block_q8_0 *`,
-    // whose alignment is that of its `half` scale. Rows are whole blocks, so
-    // only the bound base offset could break it.
-    if !down.base_off.is_multiple_of(2) {
-        bail!(
-            "hc_gate_down needs a 2-byte-aligned weight view, got offset {}",
-            down.base_off
-        );
-    }
-    check_plane_fits(down, "hc down projection")?;
     glue_index_fits_i32(checked_elems(&[n, width], "hc_gate carrier")?)?;
     let n_low = checked_elems(&[n, low_rank], "hc_gate bottleneck")?;
     let n_inject = checked_elems(&[n, hc_count], "hc_gate injection")?;
 
-    let pipeline = pipelines::hc_pipeline(mdev.device(), "kernel_hc_gate_down")?;
-    if pipeline.max_total_threads_per_threadgroup() < HC_GATE_THREADS {
+    let nblk = width / HC_GATE_BLK;
+    let Some(threads) = hc_gate_down_threads(nblk) else {
+        bail!("hc_gate_down has no thread partition for a carrier of {nblk} runs");
+    };
+    let kernel = hc_gate_down_kernel(threads, down.dtype())?;
+    let pipeline = pipelines::hc_pipeline(mdev.device(), kernel)?;
+    if pipeline.max_total_threads_per_threadgroup() < threads {
         bail!(
-            "kernel_hc_gate_down needs {HC_GATE_THREADS} threads per threadgroup, the pipeline \
-             allows {}",
+            "{kernel} needs {threads} threads per threadgroup, the pipeline allows {}",
             pipeline.max_total_threads_per_threadgroup()
         );
     }
-    check_delta_simd_width(&pipeline, "kernel_hc_gate_down")?;
+    check_delta_simd_width(&pipeline, kernel)?;
 
     let low = mdev.new_buffer(n_low, DType::F32, "hc_gate_low")?;
     // Allocated whether or not there is a head: the kernel takes both output
@@ -7601,7 +7769,7 @@ pub(crate) fn run_hc_gate_down(
         hidden: hidden as i32,
         width: width as i32,
         low_rank: low_rank as i32,
-        nblk: (width / GgmlDType::Q8_0.block_size()) as i32,
+        nblk: nblk as i32,
         n_down_tg: n_down_tg as i32,
         eps,
         // The classic chain scales by candle's `affine(1/hc_count, 0)`, a
@@ -7623,23 +7791,26 @@ pub(crate) fn run_hc_gate_down(
         // threadgroup of that launch dereferences it, and a bound buffer keeps
         // the argument table uniform across both grids.
         let (inj_buf, inj_off) = inj_bind.unwrap_or((w_storage.buffer(), f32_off(w_layout)));
-        let cmd = mdev.command_encoder()?;
-        let ep = &cmd;
-        let encoder = ep.encoder();
-        let encoder: &ComputeCommandEncoder = encoder.as_ref();
-        encoder.set_compute_pipeline_state(&pipeline);
-        encoder.set_bytes(0, &args);
-        encoder.set_input_buffer(1, Some(x_storage.buffer()), f32_off(x_layout));
-        encoder.set_input_buffer(2, Some(w_storage.buffer()), f32_off(w_layout));
-        encoder.set_input_buffer(3, Some(inj_buf), inj_off);
-        encoder.set_input_buffer(4, Some(&down.buffer), down.base_off);
-        encoder.set_output_buffer(5, Some(&low), 0);
-        encoder.set_output_buffer(6, Some(&inject), 0);
-        encoder.set_output_buffer(7, Some(&scales), 0);
-        // One threadgroup per (row tile of the down weight, token), plus one for
-        // the injection head where there is one.
-        let grid_x = n_down_tg + usize::from(inject_w.is_some());
-        encoder.dispatch_thread_groups(mtl_size(grid_x, n, 1), mtl_size(HC_GATE_THREADS, 1, 1));
+        down.bind(stream, "hc down projection", |down_buf, down_off| {
+            let cmd = mdev.command_encoder()?;
+            let ep = &cmd;
+            let encoder = ep.encoder();
+            let encoder: &ComputeCommandEncoder = encoder.as_ref();
+            encoder.set_compute_pipeline_state(&pipeline);
+            encoder.set_bytes(0, &args);
+            encoder.set_input_buffer(1, Some(x_storage.buffer()), f32_off(x_layout));
+            encoder.set_input_buffer(2, Some(w_storage.buffer()), f32_off(w_layout));
+            encoder.set_input_buffer(3, Some(inj_buf), inj_off);
+            encoder.set_input_buffer(4, Some(down_buf), down_off);
+            encoder.set_output_buffer(5, Some(&low), 0);
+            encoder.set_output_buffer(6, Some(&inject), 0);
+            encoder.set_output_buffer(7, Some(&scales), 0);
+            // One threadgroup per (row tile of the down weight, token), plus one
+            // for the injection head where there is one.
+            let grid_x = n_down_tg + usize::from(inject_w.is_some());
+            encoder.dispatch_thread_groups(mtl_size(grid_x, n, 1), mtl_size(threads, 1, 1));
+            Ok(())
+        })?;
     }
     drop(x_guard);
     drop(w_guard);
@@ -7663,7 +7834,7 @@ pub(crate) fn run_hc_gate_down(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_hc_gate_up_mix(
     low: &Tensor,
-    up: &QuantPlane,
+    up: HcGateWeight,
     stream: &Tensor,
     norm_w: &Tensor,
     scales: &Tensor,
@@ -7675,11 +7846,11 @@ pub(crate) fn run_hc_gate_up_mix(
     let Device::Metal(mdev) = &cdev else {
         bail!("hc_gate_up_mix requires the carrier on a Metal device");
     };
-    if !hc_gate_fused_supported(hc_count, hidden, low_rank, up.dtype) {
+    if !hc_gate_fused_supported(hc_count, hidden, low_rank, up.dtype()) {
         bail!(
             "hc_gate_up_mix does not cover hc_count {hc_count}, hidden {hidden}, low_rank \
              {low_rank}, {:?} weights",
-            up.dtype
+            up.dtype()
         );
     }
     let width = checked_elems(&[hc_count, hidden], "hc_gate carrier width")?;
@@ -7692,12 +7863,9 @@ pub(crate) fn run_hc_gate_up_mix(
     if row != width {
         bail!("the carrier is {row} wide, expected hc_count * hidden = {width}");
     }
-    if up.out_dim != width || up.in_dim != low_rank {
-        bail!(
-            "the up projection is [{}, {}], expected [{width}, {low_rank}]",
-            up.out_dim,
-            up.in_dim
-        );
+    let (up_out, up_in) = up.dims()?;
+    if up_out != width || up_in != low_rank {
+        bail!("the up projection is [{up_out}, {up_in}], expected [{width}, {low_rank}]");
     }
     check_f32(stream, &[n, width], "carrier")?;
     check_f32(norm_w, &[width], "hc norm weight")?;
@@ -7712,25 +7880,18 @@ pub(crate) fn run_hc_gate_up_mix(
             bail!("{name} must live on the same Metal device as the carrier");
         }
     }
-    if !up.base_off.is_multiple_of(2) {
-        bail!(
-            "hc_gate_up_mix needs a 2-byte-aligned weight view, got offset {}",
-            up.base_off
-        );
-    }
-    check_plane_fits(up, "hc up projection")?;
     glue_index_fits_i32(checked_elems(&[n, width], "hc_gate carrier")?)?;
     let n_out = checked_elems(&[n, hidden], "hc_gate mixed")?;
 
-    let pipeline = pipelines::hc_pipeline(mdev.device(), "kernel_hc_gate_up_mix")?;
+    let kernel = hc_gate_up_mix_kernel(up.dtype())?;
+    let pipeline = pipelines::hc_pipeline(mdev.device(), kernel)?;
     if pipeline.max_total_threads_per_threadgroup() < HC_GATE_MIX_THREADS {
         bail!(
-            "kernel_hc_gate_up_mix needs {HC_GATE_MIX_THREADS} threads per threadgroup, the \
-             pipeline allows {}",
+            "{kernel} needs {HC_GATE_MIX_THREADS} threads per threadgroup, the pipeline allows {}",
             pipeline.max_total_threads_per_threadgroup()
         );
     }
-    check_delta_simd_width(&pipeline, "kernel_hc_gate_up_mix")?;
+    check_delta_simd_width(&pipeline, kernel)?;
 
     let dst = mdev.new_buffer(n_out, DType::F32, "hc_gate_mixed")?;
 
@@ -7756,10 +7917,10 @@ pub(crate) fn run_hc_gate_up_mix(
         hidden: hidden as i32,
         width: width as i32,
         low_rank: low_rank as i32,
-        nblk_low: (low_rank / GgmlDType::Q8_0.block_size()) as i32,
+        nblk_low: (low_rank / HC_GATE_BLK) as i32,
         inv_hc: (1.0 / hc_count as f64) as f32,
     };
-    {
+    up.bind(stream, "hc up projection", |up_buf, up_off| {
         let cmd = mdev.command_encoder()?;
         let ep = &cmd;
         let encoder = ep.encoder();
@@ -7767,7 +7928,7 @@ pub(crate) fn run_hc_gate_up_mix(
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_bytes(0, &args);
         encoder.set_input_buffer(1, Some(l_storage.buffer()), f32_off(l_layout));
-        encoder.set_input_buffer(2, Some(&up.buffer), up.base_off);
+        encoder.set_input_buffer(2, Some(up_buf), up_off);
         encoder.set_input_buffer(3, Some(x_storage.buffer()), f32_off(x_layout));
         encoder.set_input_buffer(4, Some(w_storage.buffer()), f32_off(w_layout));
         encoder.set_input_buffer(5, Some(s_storage.buffer()), f32_off(s_layout));
@@ -7778,7 +7939,8 @@ pub(crate) fn run_hc_gate_up_mix(
             mtl_size(hidden.div_ceil(HC_GATE_MIX_THREADS / hc_count), n, 1),
             mtl_size(HC_GATE_MIX_THREADS, 1, 1),
         );
-    }
+        Ok(())
+    })?;
     drop(l_guard);
     drop(x_guard);
     drop(w_guard);

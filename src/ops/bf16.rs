@@ -25,6 +25,17 @@ pub fn matmul_bf16(weight: &Tensor, x: &Tensor) -> Result<Tensor> {
     dispatch::run_matmul_bf16(weight, x)
 }
 
+/// Row count up to which [`matmul_bf16`] is the exact-widening gemv. Above it
+/// the weight is staged to half.
+pub const MATMUL_BF16_GEMV_MAX_ROWS: usize = dispatch::BF16_GEMV_MAX_ROWS;
+
+/// Whether [`matmul_bf16`] takes an `[n_out, k]` weight at all. A caller with
+/// another route for the same projection asks this instead of failing a
+/// forward on the launcher's refusal.
+pub fn matmul_bf16_shape_ok(n_out: usize, k: usize) -> bool {
+    dispatch::matmul_bf16_shape_ok(n_out, k)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

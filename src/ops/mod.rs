@@ -30,7 +30,7 @@ pub mod silu_mul;
 
 pub use attn_decode::attn_decode;
 pub use attn_glue::{attn_gate, cast_f16, cast_f32, permute_01, permute_01_f16, rope_neox};
-pub use bf16::matmul_bf16;
+pub use bf16::{MATMUL_BF16_GEMV_MAX_ROWS, matmul_bf16, matmul_bf16_shape_ok};
 pub use channel_l2_norm::channel_l2_norm;
 pub use combine::combine;
 pub use conv2d_direct::{
@@ -50,8 +50,8 @@ pub use flash_t::{FlashTGeometry, flash_attn_tensor, flash_attn_tensor_with};
 pub use gated_residual::gated_residual;
 pub use group_norm::{group_norm, group_norm_apply, group_norm_fold};
 pub use hc::{
-    hc_gate_down, hc_gate_fused_supported, hc_gate_up_mix, hc_mix, hc_norm, hc_norm_supported,
-    hc_silu_quarter, hc_write,
+    HcGateWeight, hc_gate_down, hc_gate_fused_supported, hc_gate_pipelines_ok, hc_gate_up_mix,
+    hc_mix, hc_norm, hc_norm_supported, hc_silu_quarter, hc_write,
 };
 pub use mm_id::mul_mm_id;
 pub use moe_glue::{
@@ -1197,9 +1197,13 @@ pub fn hc_gate_fused_max_n() -> usize {
 
 /// `XWEN_HC_GATE_CLASSIC=1` reverts the fused decode gate — `ops::hc_gate_down`
 /// and `ops::hc_gate_up_mix`, which fold the grouped norm, the injection head,
-/// both q8_0 bottleneck projections, the activation and the mix into two
+/// both bottleneck projections, the activation and the mix into two
 /// dispatches — back to the split path's six: `ops::hc_norm`'s split pair, the
-/// two `QLinear` matmuls, `ops::hc_silu_quarter` and `ops::hc_mix`.
+/// two bottleneck matmuls, `ops::hc_silu_quarter` and `ops::hc_mix`. Those
+/// two matmuls are `QMatMul` on a Q8_0 projection and the bf16 gemv
+/// (`ops::matmul_bf16`) on one the file stores BF16, so on a checkpoint with
+/// BF16 hyper-connection planes the pre-gate path is this switch AND
+/// `XWEN_HC_BF16_CLASSIC` together.
 ///
 /// Counted per GATE, the write-back included, that is seven dispatches against
 /// three — the count hc.metal and docs/parity.md use, and the one the ledger's
@@ -1213,8 +1217,10 @@ pub fn hc_gate_fused_max_n() -> usize {
 /// fold per-thread `simd_sum` partials where the gemv folds its own partition,
 /// the stream mean runs as a simd-shuffle butterfly, and the per-stream
 /// statistics are partitioned per q8_0 block), so they are bounded-close, the
-/// same class as `XWEN_HC_CLASSIC`. Flash-Next only, and no parity tier grades
-/// it: `scripts/flashnext-replay.ts --control XWEN_HC_GATE_CLASSIC=1` is the
+/// same class as `XWEN_HC_CLASSIC`. It is different code on both qwen4exp
+/// checkpoints (Flash-Next's 320-run carrier and Qwen4-35B-A3B's 256-run one
+/// each have a thread partition), and no parity tier grades it:
+/// `scripts/flashnext-replay.ts --control XWEN_HC_GATE_CLASSIC=1` is the
 /// check. `XWEN_HC_CLASSIC` disables it too — the fused gate is the fused read
 /// path's small-batch arm, and the older switch promises the candle chains.
 ///
@@ -1224,6 +1230,41 @@ pub fn hc_gate_fused_max_n() -> usize {
 pub fn hc_gate_classic() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var_os("XWEN_HC_GATE_CLASSIC").is_some())
+}
+
+/// `XWEN_HC_BF16_CLASSIC=1` puts a hyper-connection bottleneck projection the
+/// file stores as BF16 back on `QMatMul` at every token count. `QMatMul`
+/// holds such a weight as dense f32 and reads twice the bytes. Unset, the
+/// projection is ALSO kept as a 16-bit plane, which the small-batch paths read:
+/// the fused decode gate's bf16 kernels, and on the split path the widening
+/// bf16 gemv up to its 8 rows. Above that the split path stays on the exact
+/// f32 `QMatMul` either way, unless [`hc_bf16_prefill`] opts in. Read at
+/// LOAD, where the planes are chosen, so it cannot differ between two gates of
+/// one model. A file whose projections are Q8_0 is untouched either way.
+///
+/// The f32 copy is loaded whether or not this is set (prefill reads it), so
+/// the planes ADD memory: the mapped BF16 bytes become resident beside it.
+///
+/// PRESENCE-BASED and cached, like the sibling switches.
+pub fn hc_bf16_classic() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_HC_BF16_CLASSIC").is_some())
+}
+
+/// `XWEN_HC_BF16_PREFILL=1` opts a BF16-stored hyper-connection projection
+/// into the bf16 tensor gemm (`ops::matmul_bf16` above 8 rows) at prefill,
+/// from `ops::dense_mm_min_seq()` rows up. OFF by default, because that gemm
+/// stages the weight to half and is the reduced-precision class: on
+/// Qwen4-35B-A3B it moved 41 gates off exact f32, bought 4% of prefill and
+/// turned one replay step hard (2026-12-07), so it is kept as the measured
+/// candidate and not shipped. `XWEN_DENSE_MM_CLASSIC` revokes it like every
+/// dense-gemm route, and `XWEN_HC_GEMM_QMATMUL` per arm. Without BF16 planes
+/// (a Q8_0 file, or [`hc_bf16_classic`]) it does nothing.
+///
+/// PRESENCE-BASED and cached, like the sibling switches.
+pub fn hc_bf16_prefill() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_HC_BF16_PREFILL").is_some())
 }
 
 /// Whether the fused decode gate can run in this process AT ALL: neither kill

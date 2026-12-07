@@ -175,13 +175,58 @@ impl Qwen4ExpParts {
             });
         }
 
-        Ok(Self {
+        let parts = Self {
             layers,
             output_hc: HcRead::load(w, "output_hc", cfg, false)?,
             hc_count: q4.hc_count,
             hidden: cfg.hidden,
             pending: None,
+        };
+        // A gate off the fused decode gate costs four launches a token and
+        // nothing else says so: the model runs, slower. Silent only when the
+        // operator turned the gate off, or there is no Metal device to ask.
+        let (fused, total) = parts.hc_gates_decode_fused_count();
+        if fused < total && device.is_metal() && crate::ops::hc_gate_fused_enabled() {
+            eprintln!(
+                "xwen: {fused} of {total} hyper-connection gates take the fused decode gate; \
+                 the other {} decode on the split path (carrier {} x {}, bottleneck {}: a \
+                 carrier size, a projection dtype or a pipeline the fused kernels do not cover)",
+                total - fused,
+                parts.hc_count,
+                parts.hidden,
+                parts.output_hc.low_rank,
+            );
+        }
+        Ok(parts)
+    }
+
+    fn hc_gates(&self) -> impl Iterator<Item = &HcRead> {
+        self.layers
+            .iter()
+            .flat_map(|l| [&l.hc_attn, &l.hc_ffn])
+            .chain(std::iter::once(&self.output_hc))
+    }
+
+    /// `(fused, total)`: how many hyper-connection gates take the fused decode
+    /// gate at one token, of both gates of each layer and the tail mixer.
+    pub fn hc_gates_decode_fused_count(&self) -> (usize, usize) {
+        let gates = self.hc_gates();
+        gates.fold((0, 0), |(f, t), g| {
+            (f + usize::from(g.decodes_fused()), t + 1)
         })
+    }
+
+    /// Whether EVERY hyper-connection gate takes the fused decode gate at one
+    /// token.
+    pub fn hc_gates_decode_fused(&self) -> bool {
+        let (fused, total) = self.hc_gates_decode_fused_count();
+        fused == total
+    }
+
+    /// How many bottleneck projections are held as BF16 planes, of two per
+    /// gate.
+    pub fn hc_bf16_planes(&self) -> usize {
+        self.hc_gates().map(HcRead::bf16_planes).sum()
     }
 
     /// Width of the residual carrier.

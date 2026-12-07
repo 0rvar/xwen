@@ -30,16 +30,138 @@
 //! matmuls as well, three dispatches per gate with the write-back instead of
 //! seven. `XWEN_HC_GATE_CLASSIC` restores the seven.
 //!
+//! A file may store a bottleneck projection BF16 instead of Q8_0
+//! (Qwen4-35B-A3B's `hc_ffn_*` and `output_hc_*`). `QMatMul` holds it as
+//! f32, and that exact f32 matmul is what such a projection runs at prefill.
+//! The gate ALSO keeps it as a dense BF16 plane for the small-batch paths,
+//! which widen bf16 to f32 exactly: the fused decode gate has bf16 kernels,
+//! and the split path runs the bf16 gemv up to its 8 rows. The bf16 tensor
+//! gemm above that stages the weight to half, so it is opt-in
+//! (`XWEN_HC_BF16_PREFILL`) and off under `XWEN_DENSE_MM_CLASSIC`.
+//! `XWEN_HC_BF16_CLASSIC` drops the planes and with them every bf16 route.
+//!
 //! Each fused path is taken only for a geometry its kernels cover
-//! (`ops::hc_norm_supported`, `ops::hc_gate_fused_supported`); anything else
-//! falls back rather than failing.
+//! (`ops::hc_norm_supported`, `ops::hc_gate_fused_supported`), weights they
+//! can read and pipelines this device can launch; anything else falls back
+//! rather than failing, a BF16 plane the bf16 kernels would refuse included.
 
 use anyhow::{Context, Result, bail, ensure};
+use candle_core::quantized::GgmlDType;
 use candle_core::{DType, Tensor};
 use candle_nn::ops::{sigmoid, silu};
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::config::XwenConfig;
 use crate::gguf::{QLinear, Weights};
+
+/// What one bottleneck matmul of the split read path ran on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HcMatmul {
+    /// candle's `QMatMul`: exact f32 over the dequantized weight.
+    QMatMul,
+    /// The vendored dense gemm over a quantized plane (`ops::matmul_dense_q`).
+    Gemm,
+    /// The widening bf16 gemv (`ops::matmul_bf16` up to 8 rows).
+    Bf16Gemv,
+    /// The bf16 tensor gemm (`ops::matmul_bf16` above 8 rows).
+    Bf16Gemm,
+}
+
+/// Reads and bottleneck matmuls per route since process start, for one phase:
+/// one-token reads (decode) or multi-token ones (prefill).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HcRouteCounts {
+    /// Reads that took the fused decode gate.
+    pub gate_fused: u64,
+    /// Reads that took the vendored split path.
+    pub gate_split: u64,
+    /// Reads that took the candle chain (`XWEN_HC_CLASSIC`, or a gate the norm
+    /// kernel does not cover).
+    pub gate_candle: u64,
+    /// Split-path down projections, indexed by [`HcMatmul`] in declaration
+    /// order.
+    pub down: [u64; 4],
+    /// Split-path up projections, likewise.
+    pub up: [u64; 4],
+}
+
+impl HcRouteCounts {
+    /// `fused`, `classic`, `mixed f/t` in lowest terms, or `none` when no read
+    /// of this phase ran.
+    pub fn gate_label(&self) -> String {
+        let total = self.gate_fused + self.gate_split + self.gate_candle;
+        if total == 0 {
+            "none".to_string()
+        } else if self.gate_fused == total {
+            "fused".to_string()
+        } else if self.gate_fused == 0 {
+            "classic".to_string()
+        } else {
+            let gcd = |mut a: u64, mut b: u64| {
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                a
+            };
+            let g = gcd(self.gate_fused, total);
+            format!("mixed {}/{}", self.gate_fused / g, total / g)
+        }
+    }
+
+    /// The parity dump's `hc_gemm` value for the split path's matmuls of this
+    /// phase: `classic` when every one ran on `QMatMul`, `fused` when every one
+    /// ran the dense gemm, `down-only` / `up-only` for the two per-arm cases,
+    /// `mixed` for anything else (a bf16 route, or gates that differ), and
+    /// `None` when the phase ran no split matmul.
+    pub fn gemm_label(&self) -> Option<&'static str> {
+        let all = |c: &[u64; 4], r: HcMatmul| c.iter().sum::<u64>() == c[r as usize];
+        if self.down.iter().chain(&self.up).sum::<u64>() == 0 {
+            return None;
+        }
+        let (dq, dg) = (
+            all(&self.down, HcMatmul::QMatMul),
+            all(&self.down, HcMatmul::Gemm),
+        );
+        let (uq, ug) = (
+            all(&self.up, HcMatmul::QMatMul),
+            all(&self.up, HcMatmul::Gemm),
+        );
+        Some(match (dq, dg, uq, ug) {
+            (true, _, true, _) => "classic",
+            (_, true, _, true) => "fused",
+            (_, true, true, _) => "down-only",
+            (true, _, _, true) => "up-only",
+            _ => "mixed",
+        })
+    }
+}
+
+const ROUTE_SLOTS: usize = 11;
+static ROUTES: [[AtomicU64; ROUTE_SLOTS]; 2] =
+    [const { [const { AtomicU64::new(0) }; ROUTE_SLOTS] }; 2];
+
+fn count_route(rows: usize, slot: usize) {
+    ROUTES[usize::from(rows > 1)][slot].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `(decode, prefill)` route counts since process start: what the
+/// hyper-connection reads of this process actually ran, which is what the
+/// parity dump records. Process-global, like `delta_path_counts`.
+pub fn hc_route_counts() -> (HcRouteCounts, HcRouteCounts) {
+    let phase = |p: usize| {
+        let v = |i: usize| ROUTES[p][i].load(Ordering::Relaxed);
+        HcRouteCounts {
+            gate_fused: v(0),
+            gate_split: v(1),
+            gate_candle: v(2),
+            down: [v(3), v(4), v(5), v(6)],
+            up: [v(7), v(8), v(9), v(10)],
+        }
+    };
+    (phase(0), phase(1))
+}
 
 /// One hyper-connection read gate: the grouped norm, the low-rank mix-weight
 /// bottleneck, and — for a block gate, but not for the tail mixer — the
@@ -64,6 +186,19 @@ pub struct HcRead {
     down: QLinear,
     /// `[hc_count * hidden, low_rank]`.
     up: QLinear,
+    /// `down` and `up` again as dense BF16 planes, each present when the file
+    /// stores it BF16, `XWEN_HC_BF16_CLASSIC` is unset and the bf16 kernels
+    /// can read it ([`bf16_plane`](Self::bf16_plane)). `QMatMul` holds such a
+    /// weight as f32, twice the bytes per read; the small-batch paths read
+    /// these instead (the fused decode gate's bf16 kernels, the bf16 gemv on
+    /// the split path), and the prefill tensor gemm when opted in. The f32
+    /// copy stays loaded for prefill, so on an mmap load these are the file's
+    /// own pages made resident beside it: about 0.33 GB on Qwen4-35B-A3B.
+    down_bf16: Option<Tensor>,
+    up_bf16: Option<Tensor>,
+    /// Whether this device can launch the fused gate's two kernels for this
+    /// gate's weights, asked once.
+    gate_launches: OnceLock<bool>,
     /// `[hc_count, hc_count * hidden]`; absent on the tail mixer.
     inject: Option<QLinear>,
     /// The same injection head as a dense f32 `[hc_count, hc_count * hidden]`
@@ -129,6 +264,8 @@ impl HcRead {
             .qlinear_with_buffer(&format!("{prefix}_up"))?
             .0
             .without_mv_ext();
+        let down_bf16 = Self::bf16_plane(w, &format!("{prefix}_down"))?;
+        let up_bf16 = Self::bf16_plane(w, &format!("{prefix}_up"))?;
         let inject = if with_inject {
             Some(w.qlinear(&format!("{prefix}_inject"))?)
         } else {
@@ -142,7 +279,7 @@ impl HcRead {
             None
         };
 
-        Self::assemble(
+        let mut gate = Self::assemble(
             hc_count,
             hidden,
             low_rank,
@@ -152,7 +289,157 @@ impl HcRead {
             up,
             inject,
             inject_dense,
-        )
+        )?;
+        gate.down_bf16 = down_bf16;
+        gate.up_bf16 = up_bf16;
+        Ok(gate)
+    }
+
+    /// `name` as a dense BF16 plane when the file stores it BF16, the weights
+    /// are on Metal, neither `XWEN_HC_BF16_CLASSIC` nor `XWEN_HC_CLASSIC` is
+    /// set and the bf16 kernels can
+    /// read it; `None` otherwise, and the projection then runs on its
+    /// `QLinear` everywhere.
+    ///
+    /// "Can read it" is the union of what the routes need, so that one plane
+    /// serves all of them: a shape `ops::matmul_bf16` accepts, and every value
+    /// inside f16's range, which the opt-in tensor gemm stages to. A plane
+    /// that fails either leaves THIS projection on `QMatMul`, on a mapped
+    /// and on a copying load alike, where before these planes existed it ran.
+    fn bf16_plane(w: &Weights, name: &str) -> Result<Option<Tensor>> {
+        // `XWEN_HC_CLASSIC` promises the candle chain, which reads no plane.
+        if crate::ops::hc_bf16_classic()
+            || crate::ops::hc_classic()
+            || !w.device().is_metal()
+            || w.stored_dtype(name)? != GgmlDType::BF16
+        {
+            return Ok(None);
+        }
+        Ok(w.dense_bf16_in_f16_range(name)?.filter(Self::bf16_readable))
+    }
+
+    /// Whether the bf16 kernels take `plane` as an `[out, in]` weight.
+    fn bf16_readable(plane: &Tensor) -> bool {
+        plane.dtype() == DType::BF16
+            && plane.is_contiguous()
+            && plane
+                .dims2()
+                .is_ok_and(|(n_out, k)| crate::ops::matmul_bf16_shape_ok(n_out, k))
+    }
+
+    /// The same gate with projections replaced by dense BF16 planes of the
+    /// same values, as a file that stores them BF16 loads; `None` leaves that
+    /// projection on its `QLinear`. A plane the bf16 kernels cannot read is
+    /// dropped, as the loader drops it. For tests.
+    #[cfg(test)]
+    pub(crate) fn with_bf16_planes(mut self, down: Option<Tensor>, up: Option<Tensor>) -> Self {
+        self.down_bf16 = down.filter(Self::bf16_readable);
+        self.up_bf16 = up.filter(Self::bf16_readable);
+        self.gate_launches = OnceLock::new();
+        self
+    }
+
+    /// How many of the two projections are held as BF16 planes.
+    pub fn bf16_planes(&self) -> usize {
+        usize::from(self.down_bf16.is_some()) + usize::from(self.up_bf16.is_some())
+    }
+
+    /// The projection the fused decode gate reads: the BF16 plane when there
+    /// is one, else the `QLinear`'s raw plane when that is q8_0, else nothing.
+    fn gate_weight<'a>(
+        lin: &'a QLinear,
+        bf16: &'a Option<Tensor>,
+    ) -> Option<crate::ops::HcGateWeight<'a>> {
+        match bf16 {
+            Some(t) => Some(crate::ops::HcGateWeight::Bf16(t)),
+            None => lin
+                .plane()
+                .filter(|p| p.dtype == GgmlDType::Q8_0)
+                .map(crate::ops::HcGateWeight::Q8),
+        }
+    }
+
+    /// The BF16 plane a split-path matmul of `rows` rows reads, when it reads
+    /// one: always inside the gemv's row window, where bf16 widens exactly,
+    /// and above it only when the prefill opt-in is on, no switch revokes the
+    /// gemm (`on_qmatmul` is this arm's `XWEN_HC_GEMM_QMATMUL`) and the batch
+    /// is one the dense gemm would also take.
+    fn bf16_at(plane: &Option<Tensor>, rows: usize, on_qmatmul: bool) -> Option<&Tensor> {
+        let gemm = crate::ops::hc_bf16_prefill()
+            && !on_qmatmul
+            && !crate::ops::dense_mm_classic()
+            && rows > crate::ops::dense_mm_min_seq();
+        plane
+            .as_ref()
+            .filter(|_| rows <= crate::ops::MATMUL_BF16_GEMV_MAX_ROWS || gemm)
+    }
+
+    /// One bottleneck matmul of the split path, and the route it took.
+    fn bottleneck(
+        lin: &QLinear,
+        bf16: &Option<Tensor>,
+        x: &Tensor,
+        rows: usize,
+        on_qmatmul: bool,
+    ) -> Result<(Tensor, HcMatmul)> {
+        if let Some(w) = Self::bf16_at(bf16, rows, on_qmatmul) {
+            let route = if rows <= crate::ops::MATMUL_BF16_GEMV_MAX_ROWS {
+                HcMatmul::Bf16Gemv
+            } else {
+                HcMatmul::Bf16Gemm
+            };
+            Ok((crate::ops::matmul_bf16(w, x)?, route))
+        } else if on_qmatmul {
+            Ok((lin.forward(x)?, HcMatmul::QMatMul))
+        } else if lin.gemm_at(rows) {
+            Ok((lin.forward_gemm(x)?, HcMatmul::Gemm))
+        } else {
+            Ok((lin.forward_gemm(x)?, HcMatmul::QMatMul))
+        }
+    }
+
+    /// Whether a one-token read of a carrier on the weights' own device takes
+    /// the fused decode gate, asked of the same predicates [`read`](Self::read)
+    /// branches on. For the parity dump's provenance, which has to name the
+    /// path that ran and not the one the switches allow.
+    pub fn decodes_fused(&self) -> bool {
+        // The norm weight stands in for the carrier: `fused` asks only for a
+        // contiguous Metal tensor the operands share a device with.
+        self.fused(&self.norm_w) && self.gate_weights(1).is_some()
+    }
+
+    /// The two projections as the fused decode gate takes them, when it covers
+    /// this gate at `rows` tokens.
+    fn gate_weights(
+        &self,
+        rows: usize,
+    ) -> Option<(crate::ops::HcGateWeight<'_>, crate::ops::HcGateWeight<'_>)> {
+        if !crate::ops::hc_gate_fused_enabled() || rows > crate::ops::hc_gate_fused_max_n() {
+            return None;
+        }
+        let down = Self::gate_weight(&self.down, &self.down_bf16)?;
+        let up = Self::gate_weight(&self.up, &self.up_bf16)?;
+        let covered = |w: &crate::ops::HcGateWeight| {
+            crate::ops::hc_gate_fused_supported(
+                self.hc_count,
+                self.hidden,
+                self.low_rank,
+                w.dtype(),
+            )
+        };
+        if !(covered(&down) && covered(&up)) {
+            return None;
+        }
+        let launches = *self.gate_launches.get_or_init(|| {
+            crate::ops::hc_gate_pipelines_ok(
+                self.norm_w.device(),
+                self.hc_count,
+                self.hidden,
+                down.dtype(),
+                up.dtype(),
+            )
+        });
+        launches.then_some((down, up))
     }
 
     /// A gate over weights the caller already holds as dense f32 device tensors
@@ -265,6 +552,9 @@ impl HcRead {
             norm_w,
             down,
             up,
+            down_bf16: None,
+            up_bf16: None,
+            gate_launches: OnceLock::new(),
             inject,
             inject_dense,
             eps,
@@ -327,6 +617,7 @@ impl HcRead {
         if self.fused(stream) {
             return self.read_fused(stream);
         }
+        count_route(n, 2);
         let normed = self.grouped_norm(stream)?;
 
         // Low-rank bottleneck. The 1/hc_count scale is on the bottleneck
@@ -397,25 +688,16 @@ impl HcRead {
         // At the token counts a decode step runs, the seven launch latencies
         // below cost more than the bytes they save: the fused gate folds all of
         // them, both bottleneck matmuls included, into two dispatches. It needs
-        // the projections as raw q8_0 planes and a geometry that tiles its fixed
-        // thread partition; anything else keeps the split path.
+        // the projections as raw q8_0 or bf16 planes and a geometry that tiles
+        // one of its thread partitions; anything else keeps the split path.
         //
         // Both calls sit under the `dup` probe like the split path's, so a
         // probed run in the 2..8-token window prices whichever arm it took. The
         // bottleneck gemms have no `HcGemm` bracket of their own here — they are
         // inside these two kernels, and there is no dispatch to repeat
         // separately.
-        if crate::ops::hc_gate_fused_enabled()
-            && rows <= crate::ops::hc_gate_fused_max_n()
-            && let (Some(down), Some(up)) = (self.down.plane(), self.up.plane())
-            && crate::ops::hc_gate_fused_supported(
-                self.hc_count,
-                self.hidden,
-                self.low_rank,
-                down.dtype,
-            )
-            && up.dtype == down.dtype
-        {
+        if let Some((down, up)) = self.gate_weights(rows) {
+            count_route(rows, 0);
             let (low, inject, scales) = crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
                 crate::ops::hc_gate_down(
                     stream,
@@ -442,6 +724,7 @@ impl HcRead {
             })?;
             return Ok((mixed, inject));
         }
+        count_route(rows, 1);
         let (normed, inject) = crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
             crate::ops::hc_norm(
                 stream,
@@ -455,30 +738,33 @@ impl HcRead {
         // The bottleneck's two matmuls take the vendored dense gemm at prefill
         // (`QLinear::forward_gemm`, above `dense_mm_min_seq()`), each arm
         // separately revocable by `XWEN_HC_GEMM_QMATMUL` because their shapes
-        // differ (down k = hc_count*hidden, up k = low_rank). Decode is the same
-        // `QMatMul` gemv either way.
+        // differ (down k = hc_count*hidden, up k = low_rank). Below the gemm's
+        // row threshold a Q8_0 projection is the same `QMatMul` gemv either
+        // way. A projection held as a BF16 plane takes the bf16 gemv inside
+        // its row window and the exact f32 `QMatMul` above it, where the bf16
+        // tensor gemm is the opt-in (`bf16_at`).
         let arms = crate::ops::hc_gemm_qmatmul();
-        let low_in = crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
+        let (low_in, down_route) = crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
             crate::ops::dup(crate::ops::DupStage::HcGemm, rows, || {
-                if arms.down_on_qmatmul() {
-                    Ok(self.down.forward(&normed)?)
-                } else {
-                    Ok(self.down.forward_gemm(&normed)?)
-                }
+                Self::bottleneck(
+                    &self.down,
+                    &self.down_bf16,
+                    &normed,
+                    rows,
+                    arms.down_on_qmatmul(),
+                )
             })
         })?;
+        count_route(rows, 3 + down_route as usize);
         let low = crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
             crate::ops::hc_silu_quarter(&low_in, self.hc_count)
         })?;
-        let up = crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
+        let (up, up_route) = crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
             crate::ops::dup(crate::ops::DupStage::HcGemm, rows, || {
-                if arms.up_on_qmatmul() {
-                    Ok(self.up.forward(&low)?)
-                } else {
-                    Ok(self.up.forward_gemm(&low)?)
-                }
+                Self::bottleneck(&self.up, &self.up_bf16, &low, rows, arms.up_on_qmatmul())
             })
         })?;
+        count_route(rows, 7 + up_route as usize);
         let mixed = crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
             crate::ops::hc_mix(&up, &normed, self.hc_count, self.hidden)
         })?;
@@ -1170,7 +1456,7 @@ mod tests {
             &stream,
             &gate.norm_w,
             gate.inject_dense.as_ref(),
-            gate.down.plane().unwrap(),
+            crate::ops::HcGateWeight::Q8(gate.down.plane().unwrap()),
             hc_count,
             hidden,
             low_rank,
@@ -1179,7 +1465,7 @@ mod tests {
         .unwrap();
         let want = crate::ops::hc_gate_up_mix(
             &low,
-            gate.up.plane().unwrap(),
+            crate::ops::HcGateWeight::Q8(gate.up.plane().unwrap()),
             &stream,
             &gate.norm_w,
             &scales,
@@ -1219,6 +1505,539 @@ mod tests {
             bits(&want),
             "at n = {n} the read must be the split path, bit for bit"
         );
+    }
+
+    /// bf16-rounded values three ways: the dense BF16 plane, the same values
+    /// as dense f32 on the device, and on the host.
+    fn bf16_rounded(
+        dev: &Device,
+        v: Vec<f32>,
+        rows: usize,
+        cols: usize,
+    ) -> (Tensor, Tensor, Vec<f32>) {
+        let bf = Tensor::from_vec(v, (rows, cols), &Device::Cpu)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap();
+        let f = bf.to_dtype(DType::F32).unwrap();
+        (
+            bf.to_device(dev).unwrap(),
+            f.to_device(dev).unwrap(),
+            flat(&f),
+        )
+    }
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        flat(t).iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// A gate whose projections the file stores BF16, at Qwen4-35B-A3B's
+    /// geometry (four streams of 2048, bottleneck 256, a 256-run carrier). It
+    /// decodes on the fused gate's bf16 kernels, takes the bf16 gemv on the
+    /// split path inside that kernel's row window, and above it runs the exact
+    /// f32 `QMatMul` unless the prefill opt-in is on. Each arm is pinned
+    /// BITWISE against the kernels it should have called, which is what proves
+    /// the route; the oracle bound is what proves the numbers.
+    #[test]
+    fn a_bf16_gate_decodes_on_bf16_kernels_and_prefills_on_f32() {
+        let dev = dev();
+        let (hc_count, hidden, low_rank) = (4usize, 2048usize, 256usize);
+        let width = hc_count * hidden;
+        let eps = 1e-6f64;
+        let ceiling = if crate::ops::hc_gate_fused_enabled() {
+            crate::ops::hc_gate_fused_max_n()
+        } else {
+            0
+        };
+        let gemv_rows = crate::ops::MATMUL_BF16_GEMV_MAX_ROWS;
+        let arms = crate::ops::hc_gemm_qmatmul();
+
+        let norm_w: Vec<f32> = seeded(width, 2121).iter().map(|v| 1.0 + 0.1 * v).collect();
+        let inject_v: Vec<f32> = seeded(hc_count * width, 2222)
+            .iter()
+            .map(|v| 0.04 * v)
+            .collect();
+        let down_src: Vec<f32> = seeded(low_rank * width, 2323)
+            .iter()
+            .map(|v| 0.06 * v)
+            .collect();
+        let up_src: Vec<f32> = seeded(width * low_rank, 2424)
+            .iter()
+            .map(|v| 0.1 * v)
+            .collect();
+        let (down_bf, down_f, down_v) = bf16_rounded(&dev, down_src, low_rank, width);
+        let (up_bf, up_f, up_v) = bf16_rounded(&dev, up_src, width, low_rank);
+        let inject_t = tensor2(&inject_v, hc_count, width, &dev);
+
+        let f32_gate = HcRead::from_tensors(
+            hc_count,
+            hidden,
+            low_rank,
+            eps,
+            Tensor::from_slice(&norm_w, width, &dev).unwrap(),
+            &down_f,
+            &up_f,
+            Some(&inject_t),
+        )
+        .unwrap();
+        // Without planes there is nothing for the gate kernels to read: this
+        // is the state of a BF16 file under XWEN_HC_BF16_CLASSIC, and of this
+        // checkpoint before the planes existed.
+        assert!(!f32_gate.decodes_fused());
+        assert_eq!(f32_gate.bf16_planes(), 0);
+        let gate = f32_gate.with_bf16_planes(Some(down_bf.clone()), Some(up_bf.clone()));
+        assert_eq!(gate.bf16_planes(), 2);
+        assert_eq!(
+            gate.decodes_fused(),
+            ceiling >= 1,
+            "a bf16 gate at this geometry takes the fused decode gate when it is on"
+        );
+
+        let reference = GatedResidualRef {
+            hc_count,
+            hidden,
+            low_rank,
+            norm_w: norm_w.clone(),
+            down_w: down_v,
+            up_w: up_v,
+            inject_w: inject_v,
+        };
+
+        let mut sizes = vec![1usize, gemv_rows, gemv_rows + 1, 64];
+        if ceiling >= 1 {
+            sizes.extend([ceiling, ceiling + 1]);
+        }
+        for n in sizes {
+            let stream_v: Vec<f32> = seeded(n * width, 2525 + n as u64)
+                .iter()
+                .map(|v| 4.0 * v)
+                .collect();
+            let stream = tensor2(&stream_v, n, width, &dev);
+            assert!(gate.fused(&stream));
+            let (mixed, inject) = gate.read(&stream).unwrap();
+            let inject = inject.expect("a block gate has an injection head");
+
+            let split = |bf16_down: bool, bf16_up: bool| {
+                let (normed, _) = crate::ops::hc_norm(
+                    &stream,
+                    &gate.norm_w,
+                    gate.inject_dense.as_ref(),
+                    hc_count,
+                    hidden,
+                    eps as f32,
+                )
+                .unwrap();
+                let low_in = if bf16_down {
+                    crate::ops::matmul_bf16(&down_bf, &normed).unwrap()
+                } else {
+                    gate.down.forward(&normed).unwrap()
+                };
+                let low = crate::ops::hc_silu_quarter(&low_in, hc_count).unwrap();
+                let up = if bf16_up {
+                    crate::ops::matmul_bf16(&up_bf, &low).unwrap()
+                } else {
+                    gate.up.forward(&low).unwrap()
+                };
+                crate::ops::hc_mix(&up, &normed, hc_count, hidden).unwrap()
+            };
+            // The opt-in tensor gemm, with everything that revokes it.
+            let gemm = |on_qmatmul: bool| {
+                crate::ops::hc_bf16_prefill()
+                    && !on_qmatmul
+                    && !crate::ops::dense_mm_classic()
+                    && n > crate::ops::dense_mm_min_seq()
+            };
+            let (want, exact) = if n <= ceiling {
+                let (low, _, scales) = crate::ops::hc_gate_down(
+                    &stream,
+                    &gate.norm_w,
+                    gate.inject_dense.as_ref(),
+                    crate::ops::HcGateWeight::Bf16(&down_bf),
+                    hc_count,
+                    hidden,
+                    low_rank,
+                    eps as f32,
+                )
+                .unwrap();
+                let mixed = crate::ops::hc_gate_up_mix(
+                    &low,
+                    crate::ops::HcGateWeight::Bf16(&up_bf),
+                    &stream,
+                    &gate.norm_w,
+                    &scales,
+                    hc_count,
+                    hidden,
+                    low_rank,
+                )
+                .unwrap();
+                (mixed, true)
+            } else if n <= gemv_rows {
+                (split(true, true), true)
+            } else {
+                let (d, u) = (gemm(arms.down_on_qmatmul()), gemm(arms.up_on_qmatmul()));
+                (split(d, u), !(d || u))
+            };
+            assert_eq!(
+                bits(&mixed),
+                bits(&want),
+                "n = {n}: the read took another route"
+            );
+            if n > gemv_rows && exact {
+                // The two prefill routes are different code with different
+                // numbers, so the pin above is not one chain compared with
+                // itself.
+                assert_ne!(
+                    bits(&mixed),
+                    bits(&split(true, true)),
+                    "n = {n}: the f32 route and the bf16 tensor gemm must differ"
+                );
+            }
+
+            // 1e-5 wherever every product is f32 over exactly widened weights;
+            // the bf16 tensor gemm stages half tiles, the reduced-precision
+            // class every prefill gemm here is in.
+            let tol = if exact { 1e-5 } else { 2e-3 };
+            let (want_mixed, want_inject) = reference.read_batch(&stream_v, eps as f32);
+            let e = rel_l2(&flat(&mixed), &want_mixed);
+            assert!(e <= tol, "n = {n}: mixed vs ref_hc rel_l2 {e}");
+            let e = rel_l2(&flat(&inject), &want_inject);
+            assert!(e <= 1e-5, "n = {n}: inject vs ref_hc rel_l2 {e}");
+        }
+    }
+
+    /// One gate may hold its two projections in different forms; each kernel
+    /// is picked from its own weight. BF16 down and Q8_0 up here, checked
+    /// against the kernels called by hand and against the candle chain over
+    /// the same weights.
+    #[test]
+    fn a_gate_with_a_bf16_down_and_a_q8_up_decodes_fused() {
+        let dev = dev();
+        let (hc_count, hidden, low_rank) = (4usize, 2048usize, 256usize);
+        let width = hc_count * hidden;
+        let eps = 1e-6f64;
+        let norm_w: Vec<f32> = seeded(width, 3131).iter().map(|v| 1.0 + 0.1 * v).collect();
+        let inject_v = seeded(hc_count * width, 3232);
+        let inject_dense = tensor2(&inject_v, hc_count, width, &dev);
+        let f32_lin = |t: &Tensor| {
+            QLinear::from_qtensor(std::sync::Arc::new(
+                candle_core::quantized::QTensor::quantize(t, GgmlDType::F32).unwrap(),
+            ))
+            .unwrap()
+        };
+        let down_src: Vec<f32> = seeded(low_rank * width, 3333)
+            .iter()
+            .map(|v| 0.06 * v)
+            .collect();
+        let (down_bf, down_f, _) = bf16_rounded(&dev, down_src, low_rank, width);
+        let gate = HcRead::assemble(
+            hc_count,
+            hidden,
+            low_rank,
+            eps,
+            Tensor::from_slice(&norm_w, width, &dev).unwrap(),
+            f32_lin(&down_f),
+            q8_linear(&dev, width, low_rank, &seeded(width * low_rank, 3434)),
+            Some(f32_lin(&inject_dense)),
+            Some(inject_dense),
+        )
+        .unwrap()
+        .with_bf16_planes(Some(down_bf.clone()), None);
+        assert_eq!(gate.bf16_planes(), 1);
+        if !crate::ops::hc_gate_fused_enabled() {
+            assert!(!gate.decodes_fused());
+            return;
+        }
+        let (down, up) = gate.gate_weights(1).expect("both forms are covered");
+        assert_eq!(
+            (down.dtype(), up.dtype()),
+            (GgmlDType::BF16, GgmlDType::Q8_0)
+        );
+        assert!(gate.decodes_fused());
+
+        let stream = tensor2(&seeded(width, 3535), 1, width, &dev);
+        let (mixed, inject) = gate.read(&stream).unwrap();
+        let (low, want_inject, scales) = crate::ops::hc_gate_down(
+            &stream,
+            &gate.norm_w,
+            gate.inject_dense.as_ref(),
+            crate::ops::HcGateWeight::Bf16(&down_bf),
+            hc_count,
+            hidden,
+            low_rank,
+            eps as f32,
+        )
+        .unwrap();
+        let want = crate::ops::hc_gate_up_mix(
+            &low,
+            crate::ops::HcGateWeight::Q8(gate.up.plane().unwrap()),
+            &stream,
+            &gate.norm_w,
+            &scales,
+            hc_count,
+            hidden,
+            low_rank,
+        )
+        .unwrap();
+        assert_eq!(bits(&mixed), bits(&want), "the read took another route");
+        assert_eq!(
+            bits(&inject.unwrap()),
+            bits(&want_inject.unwrap()),
+            "the write strengths took another route"
+        );
+
+        let normed = gate.grouped_norm(&stream).unwrap();
+        let low = silu(
+            &gate
+                .down
+                .forward(&normed)
+                .unwrap()
+                .affine(1.0 / hc_count as f64, 0.0)
+                .unwrap(),
+        )
+        .unwrap();
+        let mix = sigmoid(&gate.up.forward(&low).unwrap()).unwrap();
+        let chain = (mix * &normed)
+            .unwrap()
+            .reshape((1, hc_count, hidden))
+            .unwrap()
+            .sum(1)
+            .unwrap()
+            .affine(1.0 / hc_count as f64, 0.0)
+            .unwrap();
+        let e = rel_l2(&flat(&mixed), &flat(&chain));
+        assert!(e > 0.0 && e <= 1e-5, "mixed vs the candle chain rel_l2 {e}");
+    }
+
+    /// A BF16 projection the bf16 kernels would refuse keeps its `QLinear`
+    /// instead of failing the read. A bottleneck of 48 is not a whole number of
+    /// 32-wide runs, which the up projection's kernels need, so that plane is
+    /// dropped as the loader drops it; the down plane is fine and stays. The
+    /// gate then reads on the split path, bf16 gemv down and `QMatMul` up, and
+    /// still agrees with the oracle.
+    #[test]
+    fn a_bf16_plane_the_kernels_refuse_leaves_that_projection_on_qmatmul() {
+        let dev = dev();
+        let (hc_count, hidden, low_rank) = (4usize, 512usize, 48usize);
+        let width = hc_count * hidden;
+        let eps = 1e-6f64;
+        let norm_w: Vec<f32> = seeded(width, 4141).iter().map(|v| 1.0 + 0.1 * v).collect();
+        let inject_v: Vec<f32> = seeded(hc_count * width, 4242)
+            .iter()
+            .map(|v| 0.04 * v)
+            .collect();
+        let down_src: Vec<f32> = seeded(low_rank * width, 4343)
+            .iter()
+            .map(|v| 0.06 * v)
+            .collect();
+        let up_src: Vec<f32> = seeded(width * low_rank, 4444)
+            .iter()
+            .map(|v| 0.1 * v)
+            .collect();
+        let (down_bf, down_f, down_v) = bf16_rounded(&dev, down_src, low_rank, width);
+        let (up_bf, up_f, up_v) = bf16_rounded(&dev, up_src, width, low_rank);
+        let inject_t = tensor2(&inject_v, hc_count, width, &dev);
+        let gate = HcRead::from_tensors(
+            hc_count,
+            hidden,
+            low_rank,
+            eps,
+            Tensor::from_slice(&norm_w, width, &dev).unwrap(),
+            &down_f,
+            &up_f,
+            Some(&inject_t),
+        )
+        .unwrap()
+        .with_bf16_planes(Some(down_bf), Some(up_bf));
+        assert!(gate.down_bf16.is_some(), "the down plane is readable");
+        assert!(
+            gate.up_bf16.is_none(),
+            "an up plane with k = 48 is not one the bf16 kernels read"
+        );
+        assert!(!gate.decodes_fused());
+        // A plane of another dtype is no plane either.
+        let f32_plane = HcRead::from_tensors(
+            hc_count,
+            hidden,
+            low_rank,
+            eps,
+            Tensor::from_slice(&norm_w, width, &dev).unwrap(),
+            &down_f,
+            &up_f,
+            Some(&inject_t),
+        )
+        .unwrap()
+        .with_bf16_planes(Some(down_f.clone()), None);
+        assert_eq!(f32_plane.bf16_planes(), 0);
+
+        let reference = GatedResidualRef {
+            hc_count,
+            hidden,
+            low_rank,
+            norm_w,
+            down_w: down_v,
+            up_w: up_v,
+            inject_w: inject_v,
+        };
+        for n in [1usize, 5, 40] {
+            let stream_v: Vec<f32> = seeded(n * width, 4545 + n as u64)
+                .iter()
+                .map(|v| 4.0 * v)
+                .collect();
+            let stream = tensor2(&stream_v, n, width, &dev);
+            let (mixed, _) = gate.read(&stream).unwrap();
+            let (want_mixed, _) = reference.read_batch(&stream_v, eps as f32);
+            let tol = if crate::ops::hc_bf16_prefill() && n > 8 {
+                2e-3
+            } else {
+                1e-5
+            };
+            let e = rel_l2(&flat(&mixed), &want_mixed);
+            assert!(e <= tol, "n = {n}: mixed vs ref_hc rel_l2 {e}");
+        }
+    }
+
+    /// The dump's labels over the route counters.
+    #[test]
+    fn route_counts_label_what_ran() {
+        let none = HcRouteCounts::default();
+        assert_eq!(none.gate_label(), "none");
+        assert_eq!(none.gemm_label(), None);
+        let c = |gate_fused, gate_split, down: [u64; 4], up: [u64; 4]| HcRouteCounts {
+            gate_fused,
+            gate_split,
+            gate_candle: 0,
+            down,
+            up,
+        };
+        assert_eq!(c(162, 0, [0; 4], [0; 4]).gate_label(), "fused");
+        assert_eq!(
+            c(0, 162, [162, 0, 0, 0], [162, 0, 0, 0]).gate_label(),
+            "classic"
+        );
+        assert_eq!(c(80, 82, [0; 4], [0; 4]).gate_label(), "mixed 40/81");
+        let q = [5, 0, 0, 0];
+        let g = [0, 5, 0, 0];
+        assert_eq!(c(0, 5, q, q).gemm_label(), Some("classic"));
+        assert_eq!(c(0, 5, g, g).gemm_label(), Some("fused"));
+        assert_eq!(c(0, 5, g, q).gemm_label(), Some("down-only"));
+        assert_eq!(c(0, 5, q, g).gemm_label(), Some("up-only"));
+        // Qwen4-35B-A3B's default prefill: Q8_0 gates on the gemm, BF16 gates
+        // on QMatMul.
+        assert_eq!(
+            c(0, 81, [41, 40, 0, 0], [41, 40, 0, 0]).gemm_label(),
+            Some("mixed")
+        );
+        assert_eq!(
+            c(0, 5, [0, 0, 0, 5], [0, 0, 0, 5]).gemm_label(),
+            Some("mixed")
+        );
+    }
+
+    /// Every hyper-connection gate of both shipped qwen4exp files, through the
+    /// real loader: each one decodes on the fused gate, Qwen4-35B-A3B's BF16
+    /// planes hold exactly the weights `QMatMul` dequantizes (the down plane
+    /// is the first rows of the merged `hc_ffn_down_inject` tensor, read as a
+    /// view into the mapped file), and a real BF16 gate read on the bf16
+    /// kernels agrees with the oracle over the file's own weights.
+    #[test]
+    fn every_gate_of_the_shipped_files_decodes_fused() {
+        use crate::hub::Model;
+        for model in [Model::Qwen4_35BA3B, Model::Qwen38FlashNext] {
+            let Some(path) = crate::test_support::checkpoint_or_skip(model) else {
+                continue;
+            };
+            let dev = dev();
+            let gguf = crate::gguf::open(&path, &dev).unwrap();
+            let cfg = XwenConfig::from_gguf(&gguf.content).unwrap();
+            let w = Weights::from_gguf(gguf.clone());
+            let q4 = cfg.qwen4exp.as_ref().unwrap();
+            let (hc_count, hidden, low_rank) = (q4.hc_count, cfg.hidden, q4.hc_low_rank);
+            let width = hc_count * hidden;
+
+            let mut gates: Vec<(String, HcRead)> = Vec::new();
+            for il in 0..cfg.n_layer {
+                let lw = w.pp(format!("blk.{il}"));
+                for prefix in ["hc_attn", "hc_ffn"] {
+                    gates.push((
+                        format!("blk.{il}.{prefix}"),
+                        HcRead::load(&lw, prefix, &cfg, true).unwrap(),
+                    ));
+                }
+            }
+            gates.push((
+                "output_hc".to_string(),
+                HcRead::load(&w, "output_hc", &cfg, false).unwrap(),
+            ));
+            assert_eq!(gates.len(), 2 * cfg.n_layer + 1);
+
+            if crate::ops::hc_gate_fused_enabled() {
+                for (name, gate) in &gates {
+                    assert!(
+                        gate.decodes_fused(),
+                        "{name} of {model:?} does not take the fused decode gate"
+                    );
+                }
+            }
+            let planes: usize = gates.iter().map(|(_, g)| g.bf16_planes()).sum();
+            if model == Model::Qwen38FlashNext {
+                assert_eq!(planes, 0, "Flash-Next stores every hc projection Q8_0");
+                continue;
+            }
+            if crate::ops::hc_bf16_classic() {
+                assert_eq!(planes, 0);
+                continue;
+            }
+            // hc_ffn of every layer and the tail mixer, two projections each.
+            assert_eq!(planes, 2 * (cfg.n_layer + 1));
+
+            let mut offset_views = 0;
+            for il in [0usize, cfg.n_layer - 1] {
+                let lw = w.pp(format!("blk.{il}"));
+                let gate = &gates[2 * il + 1].1;
+                for (plane, name) in [
+                    (gate.down_bf16.as_ref().unwrap(), "hc_ffn_down"),
+                    (gate.up_bf16.as_ref().unwrap(), "hc_ffn_up"),
+                ] {
+                    let start = {
+                        let (_guard, layout) = plane.storage_and_layout();
+                        layout.start_offset()
+                    };
+                    offset_views += usize::from(start != 0);
+                    assert_eq!(
+                        bits(&plane.to_dtype(DType::F32).unwrap()),
+                        bits(&lw.dense_f32(name).unwrap()),
+                        "blk.{il}.{name}: the BF16 plane is not the weight QMatMul holds"
+                    );
+                }
+                let vec = |name: &str| flat(&lw.dense_f32(name).unwrap());
+                let reference = GatedResidualRef {
+                    hc_count,
+                    hidden,
+                    low_rank,
+                    norm_w: vec("hc_ffn_norm"),
+                    down_w: vec("hc_ffn_down"),
+                    up_w: vec("hc_ffn_up"),
+                    inject_w: vec("hc_ffn_inject"),
+                };
+                let stream_v: Vec<f32> = seeded(width, 5151 + il as u64)
+                    .iter()
+                    .map(|v| 4.0 * v)
+                    .collect();
+                let stream = tensor2(&stream_v, 1, width, &dev);
+                let (mixed, inject) = gate.read(&stream).unwrap();
+                let (want_mixed, want_inject) = reference.read_batch(&stream_v, cfg.rms_eps as f32);
+                let e = rel_l2(&flat(&mixed), &want_mixed);
+                assert!(e <= 1e-5, "blk.{il}.hc_ffn mixed vs ref_hc rel_l2 {e}");
+                let e = rel_l2(&flat(&inject.unwrap()), &want_inject);
+                assert!(e <= 1e-5, "blk.{il}.hc_ffn inject vs ref_hc rel_l2 {e}");
+            }
+            if !crate::gguf::load_classic() {
+                assert!(
+                    offset_views > 0,
+                    "on a mapped load a BF16 plane is a view at an offset into its pages"
+                );
+            }
+        }
     }
 
     /// The carrier is seeded by TILING the embedding — `[x, x, x, x]` — not by

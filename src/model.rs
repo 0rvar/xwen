@@ -867,6 +867,26 @@ impl XwenModel {
         self.attn_decode
     }
 
+    /// Whether every hyper-connection gate takes the fused decode gate at one
+    /// token; `None` on a checkpoint with no hyper-connections.
+    pub fn hc_gates_decode_fused(&self) -> Option<bool> {
+        self.qwen4exp.as_ref().map(|p| p.hc_gates_decode_fused())
+    }
+
+    /// `(fused, total)` over the hyper-connection gates at one token; `None`
+    /// on a checkpoint with no hyper-connections.
+    pub fn hc_gates_decode_fused_count(&self) -> Option<(usize, usize)> {
+        self.qwen4exp
+            .as_ref()
+            .map(|p| p.hc_gates_decode_fused_count())
+    }
+
+    /// How many hyper-connection bottleneck projections are held as BF16
+    /// planes; `None` on a checkpoint with no hyper-connections.
+    pub fn hc_bf16_planes(&self) -> Option<usize> {
+        self.qwen4exp.as_ref().map(|p| p.hc_bf16_planes())
+    }
+
     /// Ask every PLE layer to fault in the n-gram table rows a LATER forward
     /// over `tokens` will gather, given the state each layer is in right now.
     ///

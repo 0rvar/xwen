@@ -9,8 +9,9 @@
 //! four-kernel read gate — the up projection's raw pre-sigmoid logits feeding
 //! [`hc_mix`] are that matmul's output. The FUSED DECODE GATE
 //! ([`hc_gate_down`], [`hc_gate_up_mix`], `XWEN_HC_GATE_CLASSIC`) swallows them
-//! too, reading the q8_0 blocks directly, for the small token counts where the
-//! seven launch latencies cost more than the bytes do.
+//! too, reading the q8_0 blocks (or a BF16-stored projection's rows) directly,
+//! for the small token counts where the seven launch latencies cost more than
+//! the bytes do.
 //!
 //! `src/qwen4exp/hc.rs` is the caller and `src/qwen4exp/ref_hc.rs` the frozen
 //! CPU oracle both paths grade against; the kill-switch back to the candle
@@ -20,8 +21,8 @@ use anyhow::Result;
 use candle_core::Tensor;
 use candle_core::quantized::GgmlDType;
 
-use crate::gguf::QuantPlane;
 use crate::ops::dispatch;
+pub use crate::ops::dispatch::HcGateWeight;
 
 /// Whether the fused read kernels cover this gate's geometry. The bounds are
 /// the kernel's — at most [`dispatch::HC_MAX_STREAMS`] streams, and a `hidden`
@@ -81,8 +82,8 @@ pub fn hc_mix(up: &Tensor, normed: &Tensor, hc_count: usize, hidden: usize) -> R
 /// Whether the FUSED DECODE GATE covers this gate's geometry and bottleneck
 /// dtype — the two kernels that swallow the norm, the head, both q8_0
 /// projections and all the glue between them into three dispatches per gate.
-/// The bounds are the kernels' (q8_0 weights, a power-of-two stream count, a
-/// carrier that tiles the fixed thread partition, a bottleneck that fits
+/// The bounds are the kernels' (q8_0 or bf16 weights, a power-of-two stream
+/// count, a carrier that tiles one of the thread partitions, a bottleneck that fits
 /// threadgroup memory), so a gate outside them keeps the seven-dispatch split
 /// path rather than failing. See [`hc_gate_down`] for the split.
 pub fn hc_gate_fused_supported(
@@ -94,13 +95,28 @@ pub fn hc_gate_fused_supported(
     dispatch::hc_gate_fused_supported(hc_count, hidden, low_rank, dtype)
 }
 
+/// Whether `device` can launch the fused decode gate's kernels for a gate
+/// [`hc_gate_fused_supported`] admits with these two weight dtypes. False on
+/// anything the launchers would refuse (a pipeline capped below the kernel's
+/// thread partition, another simdgroup width, a device that is not Metal), so
+/// the caller keeps the split path instead of failing a step.
+pub fn hc_gate_pipelines_ok(
+    device: &candle_core::Device,
+    hc_count: usize,
+    hidden: usize,
+    down: GgmlDType,
+    up: GgmlDType,
+) -> bool {
+    dispatch::hc_gate_pipelines_ok(device, hc_count, hidden, down, up)
+}
+
 /// First half of the fused decode gate: the grouped norm, the injection head,
-/// the q8_0 down projection and `silu(·/hc_count)`, in ONE dispatch.
+/// the down projection and `silu(·/hc_count)`, in ONE dispatch.
 ///
 /// `stream` is the raw carrier `[n, hc_count · hidden]` f32, `norm_w` the
 /// full-width multiply-ready norm weight, `inject_w` the dense
 /// `[hc_count, hc_count · hidden]` head (`None` on the tail mixer) and `down`
-/// the `[low_rank, hc_count · hidden]` q8_0 projection's raw device bytes.
+/// the `[low_rank, hc_count · hidden]` projection, q8_0 blocks or dense bf16.
 /// Returns the bottleneck activation `[n, low_rank]`, the write strengths
 /// `[n, hc_count]` when there is a head, and the per-stream scales
 /// `[n, hc_count]` — which [`hc_gate_up_mix`] needs, because neither kernel
@@ -115,7 +131,7 @@ pub fn hc_gate_down(
     stream: &Tensor,
     norm_w: &Tensor,
     inject_w: Option<&Tensor>,
-    down: &QuantPlane,
+    down: HcGateWeight,
     hc_count: usize,
     hidden: usize,
     low_rank: usize,
@@ -126,7 +142,7 @@ pub fn hc_gate_down(
     )
 }
 
-/// Second half of the fused decode gate: the q8_0 up projection, its sigmoid and
+/// Second half of the fused decode gate: the up projection, its sigmoid and
 /// the mix-and-collapse, in ONE dispatch. `low` and `scales` are
 /// [`hc_gate_down`]'s outputs; `stream` and `norm_w` are what the normed carrier
 /// is rebuilt from, one element per thread. Returns `[n, hidden]`.
@@ -137,7 +153,7 @@ pub fn hc_gate_down(
 #[allow(clippy::too_many_arguments)]
 pub fn hc_gate_up_mix(
     low: &Tensor,
-    up: &QuantPlane,
+    up: HcGateWeight,
     stream: &Tensor,
     norm_w: &Tensor,
     scales: &Tensor,
@@ -161,7 +177,7 @@ pub fn hc_write(stream: &Tensor, block_out: &Tensor, inject: &Tensor) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gguf::metal_device;
+    use crate::gguf::{QuantPlane, metal_device};
     use crate::ops::dispatch::testutil::{pseudo_random, rel_l2};
     use crate::qwen4exp::ref_hc::{GatedResidualRef, grouped_rms_norm_batch};
     use candle_core::quantized::{QStorage, QTensor};
@@ -1053,7 +1069,7 @@ mod tests {
                 &stream,
                 &w.norm_w,
                 Some(&w.inject_w),
-                &w.down,
+                HcGateWeight::Q8(&w.down),
                 HC,
                 HIDDEN,
                 LOW_RANK,
@@ -1062,7 +1078,14 @@ mod tests {
             .unwrap();
             let inject = inject.expect("a gate with an injection head returns one");
             let mixed = hc_gate_up_mix(
-                &low, &w.up, &stream, &w.norm_w, &scales, HC, HIDDEN, LOW_RANK,
+                &low,
+                HcGateWeight::Q8(&w.up),
+                &stream,
+                &w.norm_w,
+                &scales,
+                HC,
+                HIDDEN,
+                LOW_RANK,
             )
             .unwrap();
             assert_eq!(mixed.dims(), &[n, HIDDEN]);
@@ -1121,9 +1144,10 @@ mod tests {
     /// Every carrier shape the predicate admits, graded against the frozen
     /// oracle.
     ///
-    /// [`gate_fused_matches_reference`] runs one of them. The bounds admit
-    /// exactly two carrier widths — 160 or 320 q8_0 blocks, one or two per
-    /// thread — crossed with a power-of-two stream count up to
+    /// [`gate_fused_matches_reference`] runs one of them. This walks the
+    /// 160-thread partition's two carrier widths — 160 or 320 q8_0 blocks, one
+    /// or two per thread ([`gate_fused_covers_the_256_thread_partition`] walks
+    /// the other partition's) — crossed with a power-of-two stream count up to
     /// [`dispatch::HC_MAX_STREAMS`], and the cases below walk both sides of that
     /// split at one, two, four and eight streams. Each corner is a different
     /// kernel path, not a different number: one block per thread takes the
@@ -1164,7 +1188,7 @@ mod tests {
                 &stream,
                 &w.norm_w,
                 Some(&w.inject_w),
-                &w.down,
+                HcGateWeight::Q8(&w.down),
                 hc_count,
                 hidden,
                 LOW_RANK,
@@ -1173,7 +1197,14 @@ mod tests {
             .unwrap();
             let inject = inject.expect("a gate with an injection head returns one");
             let mixed = hc_gate_up_mix(
-                &low, &w.up, &stream, &w.norm_w, &scales, hc_count, hidden, LOW_RANK,
+                &low,
+                HcGateWeight::Q8(&w.up),
+                &stream,
+                &w.norm_w,
+                &scales,
+                hc_count,
+                hidden,
+                LOW_RANK,
             )
             .unwrap();
             assert_eq!(mixed.dims(), &[n, hidden], "{case}");
@@ -1202,11 +1233,27 @@ mod tests {
         let stream_v = pseudo_random(width, 0xF6, -2.0, 2.0);
         let stream = t2(stream_v.clone(), 1, width, &dev);
 
-        let (low, inject, scales) =
-            hc_gate_down(&stream, &w.norm_w, None, &w.down, HC, HIDDEN, LOW_RANK, EPS).unwrap();
+        let (low, inject, scales) = hc_gate_down(
+            &stream,
+            &w.norm_w,
+            None,
+            HcGateWeight::Q8(&w.down),
+            HC,
+            HIDDEN,
+            LOW_RANK,
+            EPS,
+        )
+        .unwrap();
         assert!(inject.is_none(), "the tail mixer has no injection head");
         let mixed = hc_gate_up_mix(
-            &low, &w.up, &stream, &w.norm_w, &scales, HC, HIDDEN, LOW_RANK,
+            &low,
+            HcGateWeight::Q8(&w.up),
+            &stream,
+            &w.norm_w,
+            &scales,
+            HC,
+            HIDDEN,
+            LOW_RANK,
         )
         .unwrap();
 
@@ -1224,7 +1271,7 @@ mod tests {
             &stream,
             &w.norm_w,
             Some(&w.inject_w),
-            &w.down,
+            HcGateWeight::Q8(&w.down),
             HC,
             HIDDEN,
             LOW_RANK,
@@ -1264,7 +1311,7 @@ mod tests {
                 stream,
                 &w.norm_w,
                 Some(&w.inject_w),
-                &w.down,
+                HcGateWeight::Q8(&w.down),
                 HC,
                 HIDDEN,
                 LOW_RANK,
@@ -1284,7 +1331,14 @@ mod tests {
             let low_view = padded.narrow(0, 1, stream.dim(0).unwrap()).unwrap();
             assert_ne!(low_view.layout().start_offset(), 0);
             let mixed = hc_gate_up_mix(
-                &low_view, &w.up, stream, &w.norm_w, &scales, HC, HIDDEN, LOW_RANK,
+                &low_view,
+                HcGateWeight::Q8(&w.up),
+                stream,
+                &w.norm_w,
+                &scales,
+                HC,
+                HIDDEN,
+                LOW_RANK,
             )
             .unwrap();
             (mixed, inject.unwrap(), scales)
@@ -1328,9 +1382,23 @@ mod tests {
         assert!(!hc_gate_fused_supported(3, 2560, 320, GgmlDType::Q8_0));
         // A bottleneck wider than the staged threadgroup array.
         assert!(!hc_gate_fused_supported(4, 2560, 2048, GgmlDType::Q8_0));
-        // Any dtype but q8_0: the kernels read that block layout directly.
+        // A dtype the kernels are not instantiated for.
         assert!(!hc_gate_fused_supported(4, 2560, 320, GgmlDType::Q4K));
+        assert!(!hc_gate_fused_supported(4, 2560, 320, GgmlDType::F16));
         assert!(hc_gate_fused_supported(4, 2560, 320, GgmlDType::Q8_0));
+        assert!(hc_gate_fused_supported(4, 2560, 320, GgmlDType::BF16));
+        // 256 runs tile the 256-thread partition, one or two per thread, and
+        // nothing between the two partitions' widths tiles either.
+        assert!(hc_gate_fused_supported(4, 2048, 256, GgmlDType::Q8_0));
+        assert!(hc_gate_fused_supported(4, 4096, 256, GgmlDType::BF16));
+        assert!(!hc_gate_fused_supported(4, 6144, 256, GgmlDType::Q8_0));
+        assert!(!hc_gate_fused_supported(4, 2048 + 32, 256, GgmlDType::Q8_0));
+        assert_eq!(dispatch::hc_gate_down_threads(320), Some(160));
+        assert_eq!(dispatch::hc_gate_down_threads(160), Some(160));
+        assert_eq!(dispatch::hc_gate_down_threads(256), Some(256));
+        assert_eq!(dispatch::hc_gate_down_threads(512), Some(256));
+        assert_eq!(dispatch::hc_gate_down_threads(128), None);
+        assert_eq!(dispatch::hc_gate_down_threads(0), None);
 
         // The launchers refuse what the predicate refuses. The plane here is a
         // real q8_0 weight of a covered shape; the GEOMETRY passed alongside it
@@ -1342,12 +1410,40 @@ mod tests {
             HC * HIDDEN,
             &dev,
         );
-        assert!(hc_gate_down(&stream, &w.norm_w, None, &w.down, 3, HIDDEN, LOW_RANK, EPS).is_err());
-        let (low, _, scales) =
-            hc_gate_down(&stream, &w.norm_w, None, &w.down, HC, HIDDEN, LOW_RANK, EPS).unwrap();
+        assert!(
+            hc_gate_down(
+                &stream,
+                &w.norm_w,
+                None,
+                HcGateWeight::Q8(&w.down),
+                3,
+                HIDDEN,
+                LOW_RANK,
+                EPS
+            )
+            .is_err()
+        );
+        let (low, _, scales) = hc_gate_down(
+            &stream,
+            &w.norm_w,
+            None,
+            HcGateWeight::Q8(&w.down),
+            HC,
+            HIDDEN,
+            LOW_RANK,
+            EPS,
+        )
+        .unwrap();
         assert!(
             hc_gate_up_mix(
-                &low, &w.up, &stream, &w.norm_w, &scales, 3, HIDDEN, LOW_RANK
+                &low,
+                HcGateWeight::Q8(&w.up),
+                &stream,
+                &w.norm_w,
+                &scales,
+                3,
+                HIDDEN,
+                LOW_RANK
             )
             .is_err()
         );
@@ -1355,7 +1451,14 @@ mod tests {
         // otherwise index off the end of the weight.
         assert!(
             hc_gate_up_mix(
-                &low, &w.down, &stream, &w.norm_w, &scales, HC, HIDDEN, LOW_RANK
+                &low,
+                HcGateWeight::Q8(&w.down),
+                &stream,
+                &w.norm_w,
+                &scales,
+                HC,
+                HIDDEN,
+                LOW_RANK
             )
             .is_err()
         );
@@ -1380,7 +1483,7 @@ mod tests {
                 &stream,
                 &w.norm_w,
                 None,
-                &lying_down,
+                HcGateWeight::Q8(&lying_down),
                 HC,
                 HIDDEN,
                 LOW_RANK,
@@ -1395,7 +1498,14 @@ mod tests {
         };
         assert!(
             hc_gate_up_mix(
-                &low, &lying_up, &stream, &w.norm_w, &scales, HC, HIDDEN, LOW_RANK
+                &low,
+                HcGateWeight::Q8(&lying_up),
+                &stream,
+                &w.norm_w,
+                &scales,
+                HC,
+                HIDDEN,
+                LOW_RANK
             )
             .is_err()
         );
@@ -1426,7 +1536,9 @@ mod tests {
             found.unwrap_or_else(|| panic!("hc.metal must #define {name}"))
         };
         for (name, host) in [
-            ("HC_GATE_THREADS", dispatch::HC_GATE_THREADS),
+            ("HC_GATE_MAX_THREADS", dispatch::HC_GATE_MAX_THREADS),
+            ("HC_GATE_BLK", dispatch::HC_GATE_BLK),
+            ("QK8_0", dispatch::HC_GATE_BLK),
             (
                 "HC_GATE_MAX_BLK_PER_THREAD",
                 dispatch::HC_GATE_MAX_BLK_PER_THREAD,
@@ -1442,6 +1554,432 @@ mod tests {
                 parse(name),
             );
         }
+    }
+
+    /// Every kernel name the host can build is an instantiation in hc.metal,
+    /// with the thread count and weight type the host launches and binds it
+    /// with. A name with no instantiation fails at the first decode step, and
+    /// one with the wrong thread count would run a partition that does not
+    /// tile the carrier.
+    #[test]
+    fn hc_gate_kernel_names_match_metal() {
+        const SRC: &str = include_str!("hc.metal");
+        let ty = |d: GgmlDType| match d {
+            GgmlDType::Q8_0 => "hc_block_q8_0",
+            GgmlDType::BF16 => "bfloat",
+            other => panic!("no gate kernel for {other:?}"),
+        };
+        for dtype in [GgmlDType::Q8_0, GgmlDType::BF16] {
+            for threads in dispatch::HC_GATE_DOWN_THREADS {
+                let name = dispatch::hc_gate_down_kernel(threads, dtype).unwrap();
+                let line = format!("HC_GATE_DOWN_KERNEL({name}, {threads}, {})", ty(dtype));
+                assert!(SRC.contains(&line), "hc.metal must instantiate `{line}`");
+            }
+            let name = dispatch::hc_gate_up_mix_kernel(dtype).unwrap();
+            let line = format!("HC_GATE_UP_MIX_KERNEL({name}, {})", ty(dtype));
+            assert!(SRC.contains(&line), "hc.metal must instantiate `{line}`");
+        }
+        assert!(dispatch::hc_gate_down_kernel(128, GgmlDType::Q8_0).is_err());
+        assert!(dispatch::hc_gate_down_kernel(160, GgmlDType::Q4K).is_err());
+        assert!(dispatch::hc_gate_up_mix_kernel(GgmlDType::F16).is_err());
+    }
+
+    /// A gate whose bottleneck is stored BF16, the way Qwen4-35B-A3B stores
+    /// its FFN-side and tail gates: dense bf16 planes for the kernels, and the
+    /// same values widened to f32 for the frozen oracle and for the f32 chain.
+    struct Bf16Gate {
+        norm_w: Tensor,
+        inject_w: Tensor,
+        down: Tensor,
+        up: Tensor,
+        down_f32: Tensor,
+        up_f32: Tensor,
+        reference: GatedResidualRef,
+    }
+
+    fn bf16_gate(dev: &Device, hc_count: usize, hidden: usize, low_rank: usize) -> Bf16Gate {
+        let width = hc_count * hidden;
+        let norm_w_v: Vec<f32> = pseudo_random(width, 0xB1, -0.5, 0.5)
+            .iter()
+            .map(|v| 1.0 + 0.1 * v)
+            .collect();
+        let inject_w_v = pseudo_random(hc_count * width, 0xB2, -0.02, 0.02);
+        // Round to bf16 on the host and read the rounded values back, so the
+        // oracle sees exactly what the kernels widen.
+        let plane = |rows: usize, cols: usize, seed: u64, amp: f32| {
+            let bf = Tensor::from_vec(
+                pseudo_random(rows * cols, seed, -amp, amp),
+                (rows, cols),
+                &Device::Cpu,
+            )
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap();
+            let f = bf.to_dtype(DType::F32).unwrap();
+            let v = f.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            (bf.to_device(dev).unwrap(), f.to_device(dev).unwrap(), v)
+        };
+        let (down, down_f32, down_v) = plane(low_rank, width, 0xB3, 0.03);
+        let (up, up_f32, up_v) = plane(width, low_rank, 0xB4, 0.05);
+        Bf16Gate {
+            norm_w: Tensor::from_vec(norm_w_v.clone(), width, &Device::Cpu)
+                .unwrap()
+                .to_device(dev)
+                .unwrap(),
+            inject_w: t2(inject_w_v.clone(), hc_count, width, dev),
+            down,
+            up,
+            down_f32,
+            up_f32,
+            reference: GatedResidualRef {
+                hc_count,
+                hidden,
+                low_rank,
+                norm_w: norm_w_v,
+                down_w: down_v,
+                up_w: up_v,
+                inject_w: inject_w_v,
+            },
+        }
+    }
+
+    /// Qwen4-35B-A3B's geometry: four streams of 2048, a 256-wide bottleneck.
+    const Q4_HIDDEN: usize = 2048;
+    const Q4_LOW_RANK: usize = 256;
+
+    /// The fused decode gate on a 256-run carrier, which takes the 256-thread
+    /// partition, for both weight forms: against the frozen oracle at the
+    /// tolerance the 160-thread partition is held to, and against the split
+    /// chain over the same weights, from which it must differ (it is another
+    /// summation order, so equal bits would mean the split chain ran) by no
+    /// more than association noise at one token.
+    #[test]
+    fn gate_fused_matches_reference_on_the_256_run_carrier() {
+        let dev = metal_device().unwrap();
+        let (hc, hidden, low_rank) = (HC, Q4_HIDDEN, Q4_LOW_RANK);
+        let width = hc * hidden;
+        assert_eq!(dispatch::hc_gate_down_threads(width / 32), Some(256));
+
+        let q8 = gate_weights(&dev, hc, hidden, low_rank);
+        let bf = bf16_gate(&dev, hc, hidden, low_rank);
+        for &n in &[1usize, 3] {
+            let stream_v = pseudo_random(n * width, 0xC5 + n as u64, -2.0, 2.0);
+            let stream = t2(stream_v.clone(), n, width, &dev);
+            let want_scales = host_scales(&stream_v, hc, hidden);
+
+            // q8_0 blocks.
+            let (low, inject, scales) = hc_gate_down(
+                &stream,
+                &q8.norm_w,
+                Some(&q8.inject_w),
+                HcGateWeight::Q8(&q8.down),
+                hc,
+                hidden,
+                low_rank,
+                EPS,
+            )
+            .unwrap();
+            let mixed = hc_gate_up_mix(
+                &low,
+                HcGateWeight::Q8(&q8.up),
+                &stream,
+                &q8.norm_w,
+                &scales,
+                hc,
+                hidden,
+                low_rank,
+            )
+            .unwrap();
+            assert_eq!(mixed.dims(), &[n, hidden]);
+            assert_rel_l2(&scales, &want_scales, 1e-6, &format!("q8 scales n={n}"));
+            let (r_mixed, r_inject) = q8.reference.read_batch(&stream_v, EPS);
+            assert_rel_l2(&mixed, &r_mixed, 1e-5, &format!("q8 mixed vs ref_hc n={n}"));
+            assert_rel_l2(
+                &inject.unwrap(),
+                &r_inject,
+                1e-5,
+                &format!("q8 inject vs ref_hc n={n}"),
+            );
+            if n == 1 {
+                let (c_mixed, _) = split_chain(&q8, &stream, true, hc, hidden);
+                let d = rel_l2(&flat(&mixed), &flat(&c_mixed));
+                assert!(
+                    d > 0.0 && d <= 1e-6,
+                    "q8 mixed vs the split path: rel_l2 {d}"
+                );
+            }
+
+            // Dense bf16 rows.
+            let (low, inject, scales) = hc_gate_down(
+                &stream,
+                &bf.norm_w,
+                Some(&bf.inject_w),
+                HcGateWeight::Bf16(&bf.down),
+                hc,
+                hidden,
+                low_rank,
+                EPS,
+            )
+            .unwrap();
+            let mixed = hc_gate_up_mix(
+                &low,
+                HcGateWeight::Bf16(&bf.up),
+                &stream,
+                &bf.norm_w,
+                &scales,
+                hc,
+                hidden,
+                low_rank,
+            )
+            .unwrap();
+            assert_eq!(mixed.dims(), &[n, hidden]);
+            assert_rel_l2(&scales, &want_scales, 1e-6, &format!("bf16 scales n={n}"));
+            let (r_mixed, r_inject) = bf.reference.read_batch(&stream_v, EPS);
+            assert_rel_l2(
+                &mixed,
+                &r_mixed,
+                1e-5,
+                &format!("bf16 mixed vs ref_hc n={n}"),
+            );
+            assert_rel_l2(
+                &inject.unwrap(),
+                &r_inject,
+                1e-5,
+                &format!("bf16 inject vs ref_hc n={n}"),
+            );
+            if n == 1 {
+                // The split chain over the same values: the vendored glue around
+                // the bf16 gemv, and around candle's f32 matmul.
+                let (normed, _) =
+                    hc_norm_arm(true, &stream, &bf.norm_w, Some(&bf.inject_w), hc, hidden);
+                let low = hc_silu_quarter(&crate::ops::matmul_bf16(&bf.down, &normed).unwrap(), hc)
+                    .unwrap();
+                let c_mixed = hc_mix(
+                    &crate::ops::matmul_bf16(&bf.up, &low).unwrap(),
+                    &normed,
+                    hc,
+                    hidden,
+                )
+                .unwrap();
+                let d = rel_l2(&flat(&mixed), &flat(&c_mixed));
+                assert!(
+                    d > 0.0 && d <= 1e-6,
+                    "bf16 mixed vs the bf16 split path: rel_l2 {d}"
+                );
+                let low = hc_silu_quarter(&normed.matmul(&bf.down_f32.t().unwrap()).unwrap(), hc)
+                    .unwrap();
+                let f_mixed = hc_mix(
+                    &low.matmul(&bf.up_f32.t().unwrap()).unwrap(),
+                    &normed,
+                    hc,
+                    hidden,
+                )
+                .unwrap();
+                let d = rel_l2(&flat(&c_mixed), &flat(&f_mixed));
+                assert!(d <= 1e-6, "bf16 split path vs the f32 chain: rel_l2 {d}");
+            }
+            // The two weight sets are different numbers, so the two gates must
+            // not agree: a bf16 launch that bound the wrong plane would.
+            assert!(rel_l2(&flat(&mixed), &r_mixed) < 1e-5);
+            let (q_mixed, _) = q8.reference.read_batch(&stream_v, EPS);
+            assert!(
+                rel_l2(&flat(&mixed), &q_mixed) > 1e-3,
+                "the bf16 gate must read its own weights"
+            );
+        }
+    }
+
+    /// The 256-thread partition's corners and the bf16 instantiation of the
+    /// 160-thread one, against the frozen oracle: one run per thread and two,
+    /// one stream through eight, both ends of the token window, two bottleneck
+    /// widths and both weight forms.
+    #[test]
+    fn gate_fused_covers_the_256_thread_partition() {
+        let dev = metal_device().unwrap();
+        for &(hc_count, hidden, low_rank, n, threads) in &[
+            // Width 8192, one run per thread.
+            (1usize, 8192usize, 256usize, 1usize, 256usize),
+            (2, 4096, 256, 1, 256),
+            (8, 1024, 96, 1, 256),
+            (4, 2048, 256, 2, 256),
+            (4, 2048, 256, crate::ops::HC_GATE_FUSED_MAX_N, 256),
+            // Width 16384, two runs per thread.
+            (8, 2048, 256, 1, 256),
+            (4, 4096, 96, 3, 256),
+            // The 160-thread partition, for its bf16 instantiation.
+            (4, 2560, 320, 1, 160),
+            (2, 2560, 96, 3, 160),
+        ] {
+            let width = hc_count * hidden;
+            assert_eq!(dispatch::hc_gate_down_threads(width / 32), Some(threads));
+            let stream_v = pseudo_random(n * width, 0x6B + (hc_count * 37 + n) as u64, -2.0, 2.0);
+            let stream = t2(stream_v.clone(), n, width, &dev);
+            let want_scales = host_scales(&stream_v, hc_count, hidden);
+            for bf16 in [false, true] {
+                let case =
+                    format!("hc={hc_count} hidden={hidden} low={low_rank} n={n} bf16={bf16}");
+                // The 160-thread q8_0 kernel has its own test above.
+                if threads == 160 && !bf16 {
+                    continue;
+                }
+                let (mixed, inject, scales, reference) = if bf16 {
+                    let w = bf16_gate(&dev, hc_count, hidden, low_rank);
+                    let (low, inject, scales) = hc_gate_down(
+                        &stream,
+                        &w.norm_w,
+                        Some(&w.inject_w),
+                        HcGateWeight::Bf16(&w.down),
+                        hc_count,
+                        hidden,
+                        low_rank,
+                        EPS,
+                    )
+                    .unwrap();
+                    let mixed = hc_gate_up_mix(
+                        &low,
+                        HcGateWeight::Bf16(&w.up),
+                        &stream,
+                        &w.norm_w,
+                        &scales,
+                        hc_count,
+                        hidden,
+                        low_rank,
+                    )
+                    .unwrap();
+                    (mixed, inject.unwrap(), scales, w.reference)
+                } else {
+                    let w = gate_weights(&dev, hc_count, hidden, low_rank);
+                    let (low, inject, scales) = hc_gate_down(
+                        &stream,
+                        &w.norm_w,
+                        Some(&w.inject_w),
+                        HcGateWeight::Q8(&w.down),
+                        hc_count,
+                        hidden,
+                        low_rank,
+                        EPS,
+                    )
+                    .unwrap();
+                    let mixed = hc_gate_up_mix(
+                        &low,
+                        HcGateWeight::Q8(&w.up),
+                        &stream,
+                        &w.norm_w,
+                        &scales,
+                        hc_count,
+                        hidden,
+                        low_rank,
+                    )
+                    .unwrap();
+                    (mixed, inject.unwrap(), scales, w.reference)
+                };
+                assert_eq!(mixed.dims(), &[n, hidden], "{case}");
+                // 2e-6, not the 1e-6 of the narrower shapes: `host_scales` is a
+                // sequential f32 sum, and over a single 8192-wide stream it is
+                // the looser side of the comparison.
+                assert_rel_l2(&scales, &want_scales, 2e-6, &format!("{case}: scales"));
+                let (r_mixed, r_inject) = reference.read_batch(&stream_v, EPS);
+                assert_rel_l2(&mixed, &r_mixed, 1e-5, &format!("{case}: mixed"));
+                assert_rel_l2(&inject, &r_inject, 1e-5, &format!("{case}: inject"));
+            }
+        }
+    }
+
+    /// A bf16 projection bound at a nonzero storage offset reads its own rows,
+    /// the tail arm runs without a head, and a tensor the kernels cannot bind
+    /// is refused: wrong dtype, wrong shape, or a strided view.
+    #[test]
+    fn gate_fused_bf16_binds_views_and_refuses_what_it_cannot_read() {
+        let dev = metal_device().unwrap();
+        let (hc, hidden, low_rank) = (HC, Q4_HIDDEN, Q4_LOW_RANK);
+        let width = hc * hidden;
+        let w = bf16_gate(&dev, hc, hidden, low_rank);
+        let stream_v = pseudo_random(width, 0xD1, -2.0, 2.0);
+        let stream = t2(stream_v.clone(), 1, width, &dev);
+
+        // The same planes as rows 5.. and 3.. of larger tensors.
+        let pad = |t: &Tensor, rows: usize| {
+            let cols = t.dim(1).unwrap();
+            let junk = Tensor::from_vec(
+                pseudo_random(rows * cols, 0xD2, -1.0, 1.0),
+                (rows, cols),
+                &Device::Cpu,
+            )
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap()
+            .to_device(&dev)
+            .unwrap();
+            let view = Tensor::cat(&[&junk, t], 0)
+                .unwrap()
+                .narrow(0, rows, t.dim(0).unwrap())
+                .unwrap();
+            assert_ne!(view.layout().start_offset(), 0);
+            view
+        };
+        let (down_view, up_view) = (pad(&w.down, 5), pad(&w.up, 3));
+
+        let run = |down: &Tensor, up: &Tensor, head: bool| {
+            let (low, inject, scales) = hc_gate_down(
+                &stream,
+                &w.norm_w,
+                head.then_some(&w.inject_w),
+                HcGateWeight::Bf16(down),
+                hc,
+                hidden,
+                low_rank,
+                EPS,
+            )
+            .unwrap();
+            let mixed = hc_gate_up_mix(
+                &low,
+                HcGateWeight::Bf16(up),
+                &stream,
+                &w.norm_w,
+                &scales,
+                hc,
+                hidden,
+                low_rank,
+            )
+            .unwrap();
+            (mixed, inject)
+        };
+        let (mixed, inject) = run(&w.down, &w.up, true);
+        let (v_mixed, v_inject) = run(&down_view, &up_view, true);
+        assert_f32_bits_eq(&v_mixed, &mixed, "bf16 gate over offset weight views");
+        assert_f32_bits_eq(
+            &v_inject.unwrap(),
+            &inject.unwrap(),
+            "bf16 inject over offset weight views",
+        );
+        let (t_mixed, t_inject) = run(&w.down, &w.up, false);
+        assert!(t_inject.is_none(), "the tail mixer has no injection head");
+        assert_f32_bits_eq(&t_mixed, &mixed, "the head must not feed the mix");
+
+        let down = |t: &Tensor| {
+            hc_gate_down(
+                &stream,
+                &w.norm_w,
+                None,
+                HcGateWeight::Bf16(t),
+                hc,
+                hidden,
+                low_rank,
+                EPS,
+            )
+        };
+        assert!(
+            down(&w.down_f32).is_err(),
+            "an f32 tensor is not a bf16 plane"
+        );
+        assert!(
+            down(&w.up).is_err(),
+            "the up plane has the wrong shape for the down slot"
+        );
+        assert!(
+            down(&w.up.t().unwrap()).is_err(),
+            "a transposed view is the right shape and not contiguous"
+        );
     }
 
     /// The widest carrier the host admits. The shipped geometry is 4 streams,

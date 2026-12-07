@@ -1733,6 +1733,17 @@ impl QLinear {
         self.inner.forward(&x)
     }
 
+    /// Whether [`forward_gemm`](Self::forward_gemm) runs the dense gemm on
+    /// `rows` rows of contiguous f32, by the conditions it branches on. For
+    /// provenance that names the route taken.
+    pub fn gemm_at(&self, rows: usize) -> bool {
+        self.plane.as_ref().is_some_and(|plane| {
+            !crate::ops::dense_mm_classic()
+                && rows > crate::ops::dense_mm_min_seq()
+                && crate::ops::dense_mm_supported(plane.dtype, plane.in_dim)
+        })
+    }
+
     /// [`forward`](Self::forward), plus the vendored dense cooperative-tensor
     /// gemm (`ops::matmul_dense_q`) for a rank-2 f32 activation of more than
     /// `ops::dense_mm_min_seq()` rows — the route the 27B's dense FFN takes at
@@ -2233,6 +2244,50 @@ impl Weights {
         }
         let qt = self.qtensor(name)?;
         Ok(qt.dequantize(&self.src.device)?.to_dtype(DType::BF16)?)
+    }
+
+    /// [`dense_bf16`](Self::dense_bf16) for a caller that has another route
+    /// for the same weight: `None`, not an error, when a value is outside
+    /// f16's range. The answer is the same on a mapped and on a copying load;
+    /// `dense_bf16`'s copying branch does not scan.
+    pub fn dense_bf16_in_f16_range(&self, name: &str) -> Result<Option<Tensor>> {
+        let full = self.name(name);
+        let info = self
+            .src
+            .content
+            .tensor_infos
+            .get(&full)
+            .with_context(|| format!("tensor {full} not found"))?;
+        let dims = info.shape.dims().to_vec();
+        let [out_dim, in_dim] = dims[..] else {
+            bail!("{full} is not a rank-2 weight: {dims:?}");
+        };
+        if info.ggml_dtype == GgmlDType::BF16
+            && let Some(src) = self.src.shard_for(&full).mmap.as_ref()
+        {
+            let abs_off = (self.src.content.tensor_data_offset + info.offset) as usize;
+            let len = out_dim * in_dim * DType::BF16.size_in_bytes();
+            if crate::dflash::ensure_bf16_fits_f16(src.bytes(abs_off, len)?, &full).is_err() {
+                return Ok(None);
+            }
+            return dense_alias_tensor(
+                src,
+                &self.src.device,
+                abs_off,
+                out_dim,
+                in_dim,
+                DType::BF16,
+            )
+            .map(Some)
+            .with_context(|| format!("mmap-aliasing {full}"));
+        }
+        let dense = self.qtensor(name)?.dequantize(&self.src.device)?;
+        let peak = dense.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+        // The scan's bound: the first bf16 value at or past 65536, NaN included.
+        if peak.is_nan() || peak >= 65536.0 {
+            return Ok(None);
+        }
+        Ok(Some(dense.to_dtype(DType::BF16)?))
     }
 
     /// One attention projection weight `[out_dim, in_dim]`: the dense f16 plane

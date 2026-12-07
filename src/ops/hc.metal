@@ -507,39 +507,53 @@ kernel void kernel_hc_inject(
 // than a bandwidth cost.
 //
 // The two partition k differently, because their rows are different lengths.
-// kernel_hc_gate_down SPLITS each 320-block row across `HC_GATE_THREADS`
-// threads, interleaved (thread t takes blocks t, t + HC_GATE_THREADS, ...), so
-// adjacent lanes read adjacent 34-byte blocks and adjacent 128-byte runs of the
-// carrier, and the row finishes in a simd reduction. kernel_hc_gate_up_mix gives
-// each thread a WHOLE row — ten blocks at the production low_rank — and walks
-// them serially, so its only reduction is the hc_count-term fold across lanes at
-// the end; adjacency there is between the rows of neighbouring (column, stream)
-// pairs, not within one row. The host refuses any geometry that does not divide
-// the first partition (dispatch.rs `hc_gate_fused_supported`) and keeps the
-// seven-dispatch path for it.
+// kernel_hc_gate_down SPLITS each carrier-wide row across the threadgroup's
+// threads, interleaved (thread t takes runs t, t + THREADS, ...), so adjacent
+// lanes read adjacent 32-element runs of the weight row and of the carrier, and
+// the row finishes in a simd reduction. kernel_hc_gate_up_mix gives each thread
+// a WHOLE row — low_rank elements — and walks it serially, so its only
+// reduction is the hc_count-term fold across lanes at the end; adjacency there
+// is between the rows of neighbouring (column, stream) pairs, not within one
+// row. The host refuses any geometry no instantiated partition divides
+// (dispatch.rs `hc_gate_fused_supported`) and keeps the seven-dispatch path
+// for it.
+//
+// Each kernel is one templated body instantiated per weight form: q8_0 blocks
+// read in place, or dense bf16 rows (a file that keeps a bottleneck projection
+// at BF16; QMatMul would hold it as f32 and read twice the bytes).
 // ---------------------------------------------------------------------------
 
-// block_q8_0 (ggml-common.h): one f16 delta then 32 int8 quants, 34 bytes. Both
-// bottleneck projections ship q8_0, and this library reads them directly rather
-// than through QMatMul. Declared here rather than shared with q8.metal: each
-// vendored .metal is its own runtime-compiled library.
+// block_q8_0 (ggml-common.h): one f16 delta then 32 int8 quants, 34 bytes. A
+// q8_0 bottleneck projection is read directly rather than through QMatMul.
+// Declared here rather than shared with q8.metal: each vendored .metal is its
+// own runtime-compiled library.
 #define QK8_0 32
 typedef struct {
     half   d;
     int8_t qs[QK8_0];
 } hc_block_q8_0;
 
-// Threads per threadgroup in kernel_hc_gate_down: five simdgroups, and a
-// divisor of the 320 q8_0 blocks a production carrier row holds. Mirrored by
-// dispatch.rs HC_GATE_THREADS.
-#define HC_GATE_THREADS 160
-#define HC_GATE_SIMDGROUPS (HC_GATE_THREADS / 32)
+// The carrier is walked in runs of HC_GATE_BLK elements whatever the weight's
+// dtype. For q8_0 a run is one block; for bf16 it is 32 consecutive values, so
+// both weight forms share one thread partition.
+#define HC_GATE_BLK 32
 
-// q8_0 blocks of the carrier one thread of kernel_hc_gate_down owns, at most.
-// It stages them in registers (32 floats each) and every step below reads them
-// from there, so this bounds the kernel's register footprint; the host refuses a
-// carrier wider than HC_GATE_THREADS * HC_GATE_MAX_BLK_PER_THREAD blocks. The
-// production carrier is 320 blocks = 2 per thread. Mirrored by dispatch.rs
+// Threads per threadgroup in kernel_hc_gate_down. The partition is a template
+// parameter, and the host picks the instantiation whose thread count divides
+// the carrier's run count (dispatch.rs `hc_gate_down_threads`): 160, five
+// simdgroups and two runs per thread, for a 320-run carrier (4 x 2560), and
+// 256, eight simdgroups and one run per thread, for a 256-run one (4 x 2048).
+// On the 256-run carrier 128 threads at two runs each measured 20% slower per
+// launch, and 4 to 16 rows per threadgroup all sit within 10% of 8.
+// HC_GATE_MAX_THREADS sizes the kernel's threadgroup memory and is mirrored by
+// dispatch.rs.
+#define HC_GATE_MAX_THREADS 256
+
+// Runs of the carrier one thread of kernel_hc_gate_down owns, at most. It
+// stages them in registers (32 floats each) and every step below reads them
+// from there, so this bounds the kernel's register footprint; the host refuses
+// a carrier wider than threads * HC_GATE_MAX_BLK_PER_THREAD runs. Mirrored by
+// dispatch.rs
 // HC_GATE_MAX_BLK_PER_THREAD.
 #define HC_GATE_MAX_BLK_PER_THREAD 2
 
@@ -561,13 +575,57 @@ typedef struct {
 // dispatch.rs HC_GATE_MAX_LOW_RANK.
 #define HC_GATE_MAX_LOW_RANK 1024
 
+// ---------------------------------------------------------------------------
+// The two weight forms the gate kernels read, as overloads on the pointer type.
+// `k` is the row length in ELEMENTS in every signature.
+// ---------------------------------------------------------------------------
+
+// Row `r` of a `[rows, k]` weight.
+static inline device const hc_block_q8_0 * hc_gate_row(
+        device const hc_block_q8_0 * w, size_t r, int k) {
+    return w + r * (size_t) (k / QK8_0);
+}
+static inline device const bfloat * hc_gate_row(device const bfloat * w, size_t r, int k) {
+    return w + r * (size_t) k;
+}
+
+// Dot of run `blk` of a weight row against 32 staged activations. q8_0: an f32
+// dot of the 32 quants, then one multiply by the block's delta, the same form
+// as kernel_mul_mv_q8_0_f32_attn (q8.metal). bf16: each weight widens to f32
+// exactly, as in kernel_mul_mv_bf16_f32_v (bf16.metal).
+template <typename X>
+static inline float hc_gate_dot(device const hc_block_q8_0 * row, int blk, X xv) {
+    device const hc_block_q8_0 * b = row + blk;
+    // packed_char4, not char4: the quants start two bytes into a 34-byte
+    // block, so a naturally aligned vector load would fault.
+    device const packed_char4 * q4 = (device const packed_char4 *) b->qs;
+    float sumq = 0.0f;
+    for (short i = 0; i < QK8_0 / 4; ++i) {
+        const packed_char4 v = q4[i];
+        sumq += (float) v.x * xv[4 * i + 0];
+        sumq += (float) v.y * xv[4 * i + 1];
+        sumq += (float) v.z * xv[4 * i + 2];
+        sumq += (float) v.w * xv[4 * i + 3];
+    }
+    return sumq * (float) b->d;
+}
+template <typename X>
+static inline float hc_gate_dot(device const bfloat * row, int blk, X xv) {
+    device const bfloat * b = row + (size_t) blk * HC_GATE_BLK;
+    float sum = 0.0f;
+    for (short i = 0; i < HC_GATE_BLK; ++i) {
+        sum += (float) b[i] * xv[i];
+    }
+    return sum;
+}
+
 // Matches dispatch.rs HcGateDownArgs (#[repr(C)]).
 typedef struct {
     int32_t hc_count;
     int32_t hidden;
     int32_t width;     // hc_count * hidden
     int32_t low_rank;
-    int32_t nblk;      // width / 32, the q8_0 blocks in one carrier row
+    int32_t nblk;      // width / 32, the runs in one carrier row
     int32_t n_down_tg; // ceil(low_rank / HC_GATE_ROWS_PER_TG)
     float eps;
     float inv_hc;      // 1 / hc_count
@@ -588,44 +646,48 @@ typedef struct {
 // hc_count]` = 2*sigmoid(head . normed / hc_count) (untouched without a head),
 // and `scales[t, hc_count]`, the per-stream 1/sqrt(mean+eps) that
 // kernel_hc_gate_up_mix needs to rebuild `normed` one element at a time.
-kernel void kernel_hc_gate_down(
-        constant hc_gate_down_args & args    [[buffer(0)]],
-        device const float * x               [[buffer(1)]],
-        device const float * w               [[buffer(2)]],
-        device const float * inj             [[buffer(3)]],
-        device const hc_block_q8_0 * down    [[buffer(4)]],
-        device       float * low             [[buffer(5)]],
-        device       float * inject          [[buffer(6)]],
-        device       float * scales_out      [[buffer(7)]],
-        uint2 tgid   [[threadgroup_position_in_grid]],
-        uint2 tpos   [[thread_position_in_threadgroup]],
-        uint  sgid   [[simdgroup_index_in_threadgroup]],
-        uint  lane   [[thread_index_in_simdgroup]],
-        uint  sgcount [[simdgroups_per_threadgroup]]) {
-    // The launch is `HC_GATE_THREADS x 1`, so the row component is the whole
-    // partition (the vector arity has to match tgid's).
+//
+// THREADS is the launch's threads per threadgroup and W the weight's element
+// type. `partial` holds HC_GATE_ROWS_PER_TG * (THREADS / 32) floats and `scales`
+// HC_MAX_STREAMS; both are the calling kernel's threadgroup memory.
+template <int THREADS, typename W>
+static inline void hc_gate_down_body(
+        constant hc_gate_down_args & args,
+        device const float * x,
+        device const float * w,
+        device const float * inj,
+        device const W * down,
+        device       float * low,
+        device       float * inject,
+        device       float * scales_out,
+        threadgroup  float * partial,
+        threadgroup  float * scales,
+        uint2 tgid,
+        uint2 tpos,
+        uint  sgid,
+        uint  lane,
+        uint  sgcount) {
+    // The launch is `THREADS x 1`, so the row component is the whole partition
+    // (the vector arity has to match tgid's).
     const uint tid = tpos.x;
-    // One slot per (row of this tile, simdgroup); the norm and the head reduce
-    // one value at a time and use the first HC_GATE_SIMDGROUPS of it.
-    threadgroup float partial[HC_GATE_ROWS_PER_TG * HC_GATE_SIMDGROUPS];
-    threadgroup float scales[HC_MAX_STREAMS];
+    const uint nsg = THREADS / 32;
 
-    const int nbpt = args.nblk / HC_GATE_THREADS;
+    const int nbpt = args.nblk / THREADS;
     const size_t row = (size_t) tgid.y * (size_t) args.width;
-    // `hidden` is a whole number of q8_0 blocks (the host refuses otherwise), so
-    // every block belongs to exactly one stream and the hc_count sum-of-squares
+    // `hidden` is a whole number of runs (the host refuses otherwise), so every
+    // run belongs to exactly one stream and the hc_count sum-of-squares
     // reductions stay disjoint.
-    const int blk_per_stream = args.hidden / QK8_0;
+    const int blk_per_stream = args.hidden / HC_GATE_BLK;
 
     // This thread's slice of the carrier, staged once. The loop bound is the
     // compile-time maximum with a runtime guard inside, so every index into the
     // array is a constant after unrolling and the array stays in registers.
-    float xv[HC_GATE_MAX_BLK_PER_THREAD * QK8_0];
+    float xv[HC_GATE_MAX_BLK_PER_THREAD * HC_GATE_BLK];
     for (int p = 0; p < HC_GATE_MAX_BLK_PER_THREAD; ++p) {
         if (p < nbpt) {
-            const size_t base = row + (size_t) ((int) tid + p * HC_GATE_THREADS) * QK8_0;
-            for (int i = 0; i < QK8_0; ++i) {
-                xv[p * QK8_0 + i] = x[base + (size_t) i];
+            const size_t base = row + (size_t) ((int) tid + p * THREADS) * HC_GATE_BLK;
+            for (int i = 0; i < HC_GATE_BLK; ++i) {
+                xv[p * HC_GATE_BLK + i] = x[base + (size_t) i];
             }
         }
     }
@@ -636,9 +698,9 @@ kernel void kernel_hc_gate_down(
     for (int s = 0; s < args.hc_count; ++s) {
         float acc = 0.0f;
         for (int p = 0; p < HC_GATE_MAX_BLK_PER_THREAD; ++p) {
-            if (p < nbpt && ((int) tid + p * HC_GATE_THREADS) / blk_per_stream == s) {
-                for (int i = 0; i < QK8_0; ++i) {
-                    const float v = xv[p * QK8_0 + i];
+            if (p < nbpt && ((int) tid + p * THREADS) / blk_per_stream == s) {
+                for (int i = 0; i < HC_GATE_BLK; ++i) {
+                    const float v = xv[p * HC_GATE_BLK + i];
                     acc += v * v;
                 }
             }
@@ -670,20 +732,18 @@ kernel void kernel_hc_gate_down(
     // carrier element, not per stream element.
     for (int p = 0; p < HC_GATE_MAX_BLK_PER_THREAD; ++p) {
         if (p < nbpt) {
-            const int blk = (int) tid + p * HC_GATE_THREADS;
+            const int blk = (int) tid + p * THREADS;
             const float scale = scales[blk / blk_per_stream];
-            const size_t off = (size_t) blk * QK8_0;
-            for (int i = 0; i < QK8_0; ++i) {
-                xv[p * QK8_0 + i] = xv[p * QK8_0 + i] * scale * w[off + (size_t) i];
+            const size_t off = (size_t) blk * HC_GATE_BLK;
+            for (int i = 0; i < HC_GATE_BLK; ++i) {
+                xv[p * HC_GATE_BLK + i] = xv[p * HC_GATE_BLK + i] * scale * w[off + (size_t) i];
             }
         }
     }
 
     if ((int) tgid.x < args.n_down_tg) {
         // HC_GATE_ROWS_PER_TG rows of the down projection against the staged
-        // normed slice. Per q8_0 block: an f32 dot of the 32 quants, then one
-        // multiply by the block's delta — the same form as
-        // kernel_mul_mv_q8_0_f32_attn (q8.metal).
+        // normed slice.
         const int row0 = (int) tgid.x * HC_GATE_ROWS_PER_TG;
         float acc[HC_GATE_ROWS_PER_TG];
         for (short r = 0; r < HC_GATE_ROWS_PER_TG; ++r) {
@@ -695,24 +755,10 @@ kernel void kernel_hc_gate_down(
             if (row0 + (int) r >= args.low_rank) {
                 continue;
             }
-            device const hc_block_q8_0 * arow =
-                down + (size_t) (row0 + (int) r) * (size_t) args.nblk;
+            device const W * arow = hc_gate_row(down, (size_t) (row0 + (int) r), args.width);
             for (int p = 0; p < HC_GATE_MAX_BLK_PER_THREAD; ++p) {
                 if (p < nbpt) {
-                    device const hc_block_q8_0 * b = arow + ((int) tid + p * HC_GATE_THREADS);
-                    // packed_char4, not char4: the quants start two bytes into
-                    // a 34-byte block, so a naturally aligned vector load would
-                    // fault.
-                    device const packed_char4 * q4 = (device const packed_char4 *) b->qs;
-                    float sumq = 0.0f;
-                    for (short i = 0; i < QK8_0 / 4; ++i) {
-                        const packed_char4 v = q4[i];
-                        sumq += (float) v.x * xv[p * QK8_0 + 4 * i + 0];
-                        sumq += (float) v.y * xv[p * QK8_0 + 4 * i + 1];
-                        sumq += (float) v.z * xv[p * QK8_0 + 4 * i + 2];
-                        sumq += (float) v.w * xv[p * QK8_0 + 4 * i + 3];
-                    }
-                    acc[r] += sumq * (float) b->d;
+                    acc[r] += hc_gate_dot(arow, (int) tid + p * THREADS, xv + p * HC_GATE_BLK);
                 }
             }
         }
@@ -722,14 +768,14 @@ kernel void kernel_hc_gate_down(
         for (short r = 0; r < HC_GATE_ROWS_PER_TG; ++r) {
             const float lane_sum = simd_sum(acc[r]);
             if (lane == 0) {
-                partial[(uint) r * HC_GATE_SIMDGROUPS + sgid] = lane_sum;
+                partial[(uint) r * nsg + sgid] = lane_sum;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < HC_GATE_ROWS_PER_TG && row0 + (int) tid < args.low_rank) {
             float total = 0.0f;
             for (uint u = 0; u < sgcount; ++u) {
-                total += partial[tid * HC_GATE_SIMDGROUPS + u];
+                total += partial[tid * nsg + u];
             }
             // The 1/hc_count scale is on the ACTIVATION, before the silu: the
             // carrier is a sum over hc_count streams, so the projection's output
@@ -756,9 +802,9 @@ kernel void kernel_hc_gate_down(
                     // multiply: `o * width` scales with the geometry and would
                     // already have wrapped by the time a cast saw it.
                     const size_t base = (size_t) o * (size_t) args.width +
-                                        (size_t) ((int) tid + p * HC_GATE_THREADS) * QK8_0;
-                    for (int i = 0; i < QK8_0; ++i) {
-                        acc_inj[o] += inj[base + (size_t) i] * xv[p * QK8_0 + i];
+                                        (size_t) ((int) tid + p * THREADS) * HC_GATE_BLK;
+                    for (int i = 0; i < HC_GATE_BLK; ++i) {
+                        acc_inj[o] += inj[base + (size_t) i] * xv[p * HC_GATE_BLK + i];
                     }
                 }
             }
@@ -791,13 +837,41 @@ kernel void kernel_hc_gate_down(
     }
 }
 
+// One kernel per (thread partition, weight form). The names are what
+// dispatch.rs `hc_gate_down_kernel` builds.
+#define HC_GATE_DOWN_KERNEL(NAME, THREADS, W)                                       \
+    kernel void NAME(constant hc_gate_down_args & args [[buffer(0)]],               \
+                     device const float * x            [[buffer(1)]],               \
+                     device const float * w            [[buffer(2)]],               \
+                     device const float * inj          [[buffer(3)]],               \
+                     device const W * down             [[buffer(4)]],               \
+                     device       float * low          [[buffer(5)]],               \
+                     device       float * inject       [[buffer(6)]],               \
+                     device       float * scales_out   [[buffer(7)]],               \
+                     uint2 tgid    [[threadgroup_position_in_grid]],                \
+                     uint2 tpos    [[thread_position_in_threadgroup]],              \
+                     uint  sgid    [[simdgroup_index_in_threadgroup]],              \
+                     uint  lane    [[thread_index_in_simdgroup]],                   \
+                     uint  sgcount [[simdgroups_per_threadgroup]]) {                \
+        threadgroup float partial[HC_GATE_ROWS_PER_TG * (HC_GATE_MAX_THREADS / 32)]; \
+        threadgroup float scales[HC_MAX_STREAMS];                                   \
+        hc_gate_down_body<THREADS, W>(args, x, w, inj, down, low, inject,           \
+                                      scales_out, partial, scales, tgid, tpos,      \
+                                      sgid, lane, sgcount);                         \
+    }
+
+HC_GATE_DOWN_KERNEL(kernel_hc_gate_down, 160, hc_block_q8_0)
+HC_GATE_DOWN_KERNEL(kernel_hc_gate_down_t256, 256, hc_block_q8_0)
+HC_GATE_DOWN_KERNEL(kernel_hc_gate_down_bf16, 160, bfloat)
+HC_GATE_DOWN_KERNEL(kernel_hc_gate_down_bf16_t256, 256, bfloat)
+
 // Matches dispatch.rs HcGateUpArgs (#[repr(C)]).
 typedef struct {
     int32_t hc_count;
     int32_t hidden;
     int32_t width;    // hc_count * hidden
     int32_t low_rank;
-    int32_t nblk_low; // low_rank / 32, the q8_0 blocks in one up row
+    int32_t nblk_low; // low_rank / 32, the runs in one up row
     float inv_hc;     // 1 / hc_count
 } hc_gate_up_args;
 
@@ -814,17 +888,22 @@ typedef struct {
 // `normed[s*hidden+j]` is rebuilt from the raw carrier and the scales
 // kernel_hc_gate_down published, in that kernel's expression order — one f32
 // each rather than a materialized full-width intermediate.
-kernel void kernel_hc_gate_up_mix(
-        constant hc_gate_up_args & args   [[buffer(0)]],
-        device const float * low          [[buffer(1)]],
-        device const hc_block_q8_0 * up   [[buffer(2)]],
-        device const float * x            [[buffer(3)]],
-        device const float * w            [[buffer(4)]],
-        device const float * scales       [[buffer(5)]],
-        device       float * mixed        [[buffer(6)]],
-        uint2 tgid [[threadgroup_position_in_grid]],
-        uint  sgid [[simdgroup_index_in_threadgroup]],
-        uint  lane [[thread_index_in_simdgroup]]) {
+//
+// W is the weight's element type; `lo` is the calling kernel's
+// HC_GATE_MAX_LOW_RANK floats of threadgroup memory.
+template <typename W>
+static inline void hc_gate_up_mix_body(
+        constant hc_gate_up_args & args,
+        device const float * low,
+        device const W * up,
+        device const float * x,
+        device const float * w,
+        device const float * scales,
+        device       float * mixed,
+        threadgroup  float * lo,
+        uint2 tgid,
+        uint  sgid,
+        uint  lane) {
     // Built from (simdgroup, lane) rather than from thread_position_in_threadgroup
     // because the fold below is over LANES: a column's hc_count streams have to
     // sit in the low bits of `lane` for simd_shuffle_xor to reach them, which
@@ -833,7 +912,6 @@ kernel void kernel_hc_gate_up_mix(
     // column straddles two simdgroups.
     const uint tid = sgid * 32u + lane;
 
-    threadgroup float lo[HC_GATE_MAX_LOW_RANK];
     for (uint i = tid; i < (uint) args.low_rank; i += HC_GATE_MIX_THREADS) {
         lo[i] = low[(size_t) tgid.y * (size_t) args.low_rank + (size_t) i];
     }
@@ -849,21 +927,9 @@ kernel void kernel_hc_gate_up_mix(
     float acc = 0.0f;
     if (j < args.hidden) {
         const size_t urow = (size_t) s * (size_t) args.hidden + (size_t) j;
-        device const hc_block_q8_0 * blk = up + urow * (size_t) args.nblk_low;
+        device const W * arow = hc_gate_row(up, urow, args.low_rank);
         for (int b = 0; b < args.nblk_low; ++b) {
-            // packed_char4, not char4: the quants start two bytes into a
-            // 34-byte block, so a naturally aligned vector load would fault.
-            device const packed_char4 * q4 = (device const packed_char4 *) blk[b].qs;
-            threadgroup const float * lb = lo + b * QK8_0;
-            float sumq = 0.0f;
-            for (short i = 0; i < QK8_0 / 4; ++i) {
-                const packed_char4 v = q4[i];
-                sumq += (float) v.x * lb[4 * i + 0];
-                sumq += (float) v.y * lb[4 * i + 1];
-                sumq += (float) v.z * lb[4 * i + 2];
-                sumq += (float) v.w * lb[4 * i + 3];
-            }
-            acc += sumq * (float) blk[b].d;
+            acc += hc_gate_dot(arow, b, lo + b * HC_GATE_BLK);
         }
         const size_t i = (size_t) tgid.y * (size_t) args.width + urow;
         const float n = x[i] * scales[(size_t) tgid.y * (size_t) args.hc_count + (size_t) s] *
@@ -878,3 +944,22 @@ kernel void kernel_hc_gate_up_mix(
         mixed[(size_t) tgid.y * (size_t) args.hidden + (size_t) j] = acc * args.inv_hc;
     }
 }
+
+#define HC_GATE_UP_MIX_KERNEL(NAME, W)                                        \
+    kernel void NAME(constant hc_gate_up_args & args [[buffer(0)]],           \
+                     device const float * low        [[buffer(1)]],           \
+                     device const W * up             [[buffer(2)]],           \
+                     device const float * x          [[buffer(3)]],           \
+                     device const float * w          [[buffer(4)]],           \
+                     device const float * scales     [[buffer(5)]],           \
+                     device       float * mixed      [[buffer(6)]],           \
+                     uint2 tgid [[threadgroup_position_in_grid]],             \
+                     uint  sgid [[simdgroup_index_in_threadgroup]],           \
+                     uint  lane [[thread_index_in_simdgroup]]) {              \
+        threadgroup float lo[HC_GATE_MAX_LOW_RANK];                           \
+        hc_gate_up_mix_body<W>(args, low, up, x, w, scales, mixed, lo, tgid,  \
+                               sgid, lane);                                   \
+    }
+
+HC_GATE_UP_MIX_KERNEL(kernel_hc_gate_up_mix, hc_block_q8_0)
+HC_GATE_UP_MIX_KERNEL(kernel_hc_gate_up_mix_bf16, bfloat)

@@ -117,6 +117,12 @@ struct Cli {
     #[arg(long, value_name = "GREEDY_DUMP")]
     replay: Option<PathBuf>,
 
+    /// How many (token id, logit) pairs each greedy/replay step records under
+    /// `top5`. The key keeps its name at every width; a grader that needs the
+    /// gap to a pick outside the top 5 asks for more.
+    #[arg(long, value_name = "N", default_value_t = 5)]
+    top_n: usize,
+
     /// Perplexity-parity gate: tokenize the given raw-text corpus (via the
     /// crate tokenizer, add_special_tokens=false and nothing prepended — the
     /// vocabulary has no BOS), score the
@@ -254,8 +260,8 @@ fn tap_value(name: &str, t: &Tensor) -> Result<Value> {
 /// are recorded alongside from `t[0]`/`t[1]` so pre-top5 readers still parse.
 /// Fewer than 5 entries only when the vocab is smaller; `logits.len() >= 2` is
 /// guaranteed (checked once against `vocab` in `main`), so `t[0]`/`t[1]` exist.
-fn step_top5(logits: &[f32]) -> Vec<(u32, f32)> {
-    topk(logits, 5)
+fn step_top5(logits: &[f32], n: usize) -> Vec<(u32, f32)> {
+    topk(logits, n.max(2))
 }
 
 /// (L2 norm in f64, count of non-finite entries) over a full logit vector. The
@@ -348,6 +354,7 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
         DType::BF16 => "bf16",
         other => unreachable!("attention computes in bf16, f16 or f32, not {other:?}"),
     };
+    let hc = hc_provenance(model);
     Ok(json!({
         "schema_version": xwen::parity_schema::PROVENANCE_SCHEMA_VERSION,
         "moe_impl": moe_impl,
@@ -465,19 +472,28 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
         } else {
             "fused"
         },
-        // The hyper-connection gate's DECODE route: "fused" for the two
-        // kernels that fold the norm, the head, both bottleneck projections,
-        // the activation and the mix into two dispatches, "classic" for the
-        // seven-dispatch split path. Env-derived; a configured-path label on
-        // checkpoints without hyper-connections, which is every checkpoint the
-        // parity gate can run. `hc_gate_fused_enabled` is the SAME predicate the
-        // read path gates on, so a ceiling of zero reads "classic" here rather
-        // than labelling a run that never dispatched the kernels.
-        "hc_gate": if xwen::ops::hc_gate_fused_enabled() {
-            "fused"
-        } else {
-            "classic"
-        },
+        // The hyper-connection gate's DECODE route, one-token reads: "fused"
+        // for the two kernels that fold the norm, the head, both bottleneck
+        // projections, the activation and the mix into two dispatches,
+        // "classic" for the seven-dispatch split path, "mixed f/t" when only
+        // some gates fuse, "none" when this dump ran no one-token read. On a
+        // checkpoint with hyper-connections it is OBSERVED, from the read
+        // path's own counters, so a carrier, a weight dtype or a pipeline the
+        // kernels do not cover cannot read "fused". Without hyper-connections
+        // it is the configured-path label, from `hc_gate_fused_enabled`.
+        "hc_gate": hc.gate_decode,
+        // The same for multi-token reads. A chunk inside the fused gate's row
+        // window takes it, so a short prompt reads "fused" here too.
+        "hc_gate_prefill": hc.gate_prefill,
+        // Which bf16 routes a BF16-stored bottleneck projection has: "none"
+        // (no plane held: a Q8_0 file, XWEN_HC_BF16_CLASSIC, or a plane the
+        // kernels cannot read), "decode" (the fused gate's bf16 kernels and the
+        // bf16 gemv; prefill on exact f32) or "prefill" (XWEN_HC_BF16_PREFILL
+        // also puts prefill on the bf16 tensor gemm, and nothing revokes it).
+        "hc_bf16": hc.bf16,
+        // Raw read and bottleneck-matmul counts per route and phase, which the
+        // three labels above and `hc_gemm` are derived from.
+        "hc_routes": hc.routes,
         // The MoE shared expert's DECODE route: "fused" for the pair that folds
         // the gate gemv, the up gemv, the SwiGLU activation, the
         // ffn_gate_inp_shexp logit and the down gemv into one dispatch plus a
@@ -512,20 +528,79 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
         },
         // The hyper-connection bottleneck's two projections at prefill:
         // "classic" when both stay on QMatMul (XWEN_HC_GEMM_QMATMUL=both, or
-        // XWEN_DENSE_MM_CLASSIC), "fused" when both take the dense gemm, and
-        // "down-only" / "up-only" for the split A/B arms. Env-derived; a
-        // configured-path label on checkpoints without hyper-connections.
-        "hc_gemm": if xwen::ops::dense_mm_classic() {
-            "classic"
-        } else {
-            match xwen::ops::hc_gemm_qmatmul() {
-                xwen::ops::HcGemmQmatmul::Both => "classic",
-                xwen::ops::HcGemmQmatmul::Neither => "fused",
-                xwen::ops::HcGemmQmatmul::Down => "up-only",
-                xwen::ops::HcGemmQmatmul::Up => "down-only",
-            }
-        },
+        // XWEN_DENSE_MM_CLASSIC), "fused" when both take the dense gemm,
+        // "down-only" / "up-only" for the split A/B arms, and "mixed" when the
+        // gates differ or a bf16 route ran (`hc_routes` has the counts).
+        // Observed from the read path's counters when this dump ran a
+        // multi-token split read; otherwise the configured-path label, as on
+        // checkpoints without hyper-connections.
+        "hc_gemm": hc.gemm,
     }))
+}
+
+/// The hyper-connection provenance fields, from what the reads of this process
+/// ran (`hc_route_counts`) wherever something ran, and from the switches
+/// where nothing did.
+struct HcProvenance {
+    gate_decode: String,
+    gate_prefill: String,
+    bf16: &'static str,
+    gemm: &'static str,
+    routes: Value,
+}
+
+fn hc_provenance(model: &XwenModel) -> HcProvenance {
+    let configured_gate = if xwen::ops::hc_gate_fused_enabled() {
+        "fused"
+    } else {
+        "classic"
+    };
+    let configured_gemm = if xwen::ops::dense_mm_classic() {
+        "classic"
+    } else {
+        match xwen::ops::hc_gemm_qmatmul() {
+            xwen::ops::HcGemmQmatmul::Both => "classic",
+            xwen::ops::HcGemmQmatmul::Neither => "fused",
+            xwen::ops::HcGemmQmatmul::Down => "up-only",
+            xwen::ops::HcGemmQmatmul::Up => "down-only",
+        }
+    };
+    let Some(planes) = model.hc_bf16_planes() else {
+        return HcProvenance {
+            gate_decode: configured_gate.to_string(),
+            gate_prefill: configured_gate.to_string(),
+            bf16: "none",
+            gemm: configured_gemm,
+            routes: Value::Null,
+        };
+    };
+    let (decode, prefill) = xwen::qwen4exp::hc::hc_route_counts();
+    let phase = |c: &xwen::qwen4exp::hc::HcRouteCounts| {
+        let arm = |r: &[u64; 4]| json!({"qmatmul": r[0], "gemm": r[1], "bf16_gemv": r[2], "bf16_gemm": r[3]});
+        json!({
+            "gate_fused": c.gate_fused,
+            "gate_split": c.gate_split,
+            "gate_candle": c.gate_candle,
+            "down": arm(&c.down),
+            "up": arm(&c.up),
+        })
+    };
+    HcProvenance {
+        gate_decode: decode.gate_label(),
+        gate_prefill: prefill.gate_label(),
+        bf16: if planes == 0 {
+            "none"
+        } else if xwen::ops::hc_bf16_prefill()
+            && !xwen::ops::dense_mm_classic()
+            && xwen::ops::hc_gemm_qmatmul() != xwen::ops::HcGemmQmatmul::Both
+        {
+            "prefill"
+        } else {
+            "decode"
+        },
+        gemm: prefill.gemm_label().unwrap_or(configured_gemm),
+        routes: json!({"decode": phase(&decode), "prefill": phase(&prefill)}),
+    }
 }
 
 /// The gated-DeltaNet path this process actually ran, from the per-layer
@@ -889,7 +964,7 @@ fn run_greedy(
 
     let mut steps: Vec<Value> = Vec::with_capacity(n);
     for i in 0..n {
-        let top5 = step_top5(&logits);
+        let top5 = step_top5(&logits, cli.top_n);
         let token = top5[0].0;
         let (l2, nonfinite) = logit_scale(&logits);
         let top5_json: Vec<Value> = top5.iter().map(|&(id, v)| json!([id, v])).collect();
@@ -975,7 +1050,7 @@ fn run_replay(
             .with_context(|| format!("step {i} missing `token`"))?;
         let forced = u32::try_from(forced_raw)
             .with_context(|| format!("step {i} token {forced_raw} exceeds u32"))?;
-        let top5 = step_top5(&logits);
+        let top5 = step_top5(&logits, cli.top_n);
         let (l2, nonfinite) = logit_scale(&logits);
         let top5_json: Vec<Value> = top5.iter().map(|&(id, v)| json!([id, v])).collect();
         steps.push(json!({
