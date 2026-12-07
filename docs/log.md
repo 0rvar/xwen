@@ -4,6 +4,24 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-07 — The MoE router by counting and a Q8_0 row-group gather: Qwen4-35B-A3B decode +2.5%, Flint +2.9%
+
+[2d8529a](https://github.com/0rvar/xwen/commit/2d8529a). The router kernel picks its
+top_k by counting over a shortlist and falls to the bitonic network on a tie inside the
+top_k, a non-finite row or a short count, so its output is bit-identical. A Q8_0 expert
+gather with rows of at most 512 inputs takes a kernel with one row per simdgroup, not
+bitwise. Relative figures only, the machine being shared: paired ABBA quads on pinned
+binaries, `pmset -g` reading ` lowpowermode         2`, against 4597170. Qwen4-35B-A3B
+decode +2.5% at 596 tokens and +2.3% at 3851 (router +1.3%, rows +1.5%), Flint +2.9%
+and Flash-Next +1.0% from the router alone. Prefill logits are bit-identical, and so are
+128 greedy steps on Flash-Next and Flint. The replay gate passes with no hard step, 27
+against 23. Three candidates were built and removed with no measurable gain. Two older
+problems were fixed: a one-row read past the plane in the classic Q8_0 gather, and a
+load that accepted a router wider than its expert stacks. Two review rounds. The
+absolute figures are due a quiet re-measure.
+[Record](records/qwen4-35b-decode-kernels.md), [figures](perf-state.md),
+[decisions](decisions/kernel-policy.md).
+
 ## 2026-12-07 — Qwen4-35B-A3B's fused hyper-connection gate: decode 77.3 to 85.6 tok/s at 596 tokens
 
 [4597170](https://github.com/0rvar/xwen/commit/4597170). The fused decode gate never ran

@@ -44,6 +44,7 @@ reasoning behind the choice that produced it lives in [decisions](decisions.md).
 | Flint | plain decode, short / @3654 / @38,024 | 122.7-134.1 / 121.0-127.0 / 77.6-94.4 tok/s; detail below, "Flint, a design target with no figure yet" | 2026-10-26, 91ef40a, shared machine | `lowpowermode         2` |
 | Flint | prefill @3654 / @38,024 | 2817-2891 / 1067-1415 tok/s (chunk 2048) | 2026-10-26, 91ef40a, shared machine | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode @596 / @3851 | 85.6 / 81.1 tok/s, against 77.3 / 73.6 for 0cd7a8b in the same rounds (+10.7% / +10.2%); detail below, "Qwen4-35B-A3B, a design target with no figure yet" | 2026-12-07, 4597170 | `lowpowermode         2` |
+| Qwen4-35B-A3B | plain decode since 2d8529a, RELATIVE only | +2.5% @596 and +2.3% @3851 against 4597170 by paired A/B on a shared machine; no absolute figure, the row above is the last one measured and a quiet re-measure is due | 2026-12-07, 2d8529a | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode @131,411, before the fused hc gate | 69.8 tok/s, not re-measured on 4597170 | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
 | Qwen4-35B-A3B | prefill @880 / @3851 / @131,411 | 2681-2695 / 2776-2792 / 1018 tok/s (chunk 2048) | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
 | Qwen3.8-Flash-Next | plain decode @596 | 52.9 tok/s | 2026-09-06, 24c4069; its `XWEN_ROUTER_MV_CLASSIC` arm read 50.5 in the same rounds, so +4.8%, ahead in all three | not recorded |
@@ -573,6 +574,26 @@ arithmetic, a delta the footprint counter cannot see and nobody measured. The lo
 context rows below were not re-measured.
 [Record](records/qwen4-35b-hc-gate.md).
 
+**Since the router by counting and the Q8_0 row-group gather
+([2d8529a](https://github.com/0rvar/xwen/commit/2d8529a), 2026-12-07): relative
+figures only.** Other sessions were using the machine, so this lever was measured as
+paired differences and no absolute tok/s was recorded. The table above is still the last
+absolute measurement and is one lever behind. Pinned binaries, five valid ABBA quads a
+row, 512 decode tokens, `pmset -g` reading ` lowpowermode         2`:
+
+| Comparison against 4597170 | Mean of the per-quad deltas | sd |
+| --- | --- | --- |
+| Qwen4-35B-A3B plain decode at 596 tokens | **+2.47%** | 0.18 |
+| Qwen4-35B-A3B plain decode at 3851 tokens | **+2.32%** | 0.21 |
+| Flint plain decode (the router alone) | +2.86% | 0.18 |
+| Flash-Next plain decode (the router alone) | +0.98% | 0.32 |
+
+On Qwen4 the router is +1.3% and the row-group gather +1.5%, each against its own
+switch. Prefill is bit-identical at 3851 tokens. The Flint and Flash-Next rows in
+"Current figures" were not re-measured and do not include their gain. Due in a quiet
+window: decode at 596 and 3851 on 2d8529a, and the long context rows, which predate the
+fused gate as well. [Record](records/qwen4-35b-decode-kernels.md).
+
 The baseline, 0cd7a8b:
 
 | Figure | Value, range over rounds | Rounds |
@@ -634,6 +655,23 @@ the GDN and attention gemvs at 467 (upper bounds 0.7 and 0.5 ms), three low-occu
 kernels (1.15 ms of GPU time for under 110 MB) and the launch gaps of about 730 other
 dispatches.
 
+**What decode fruit remains after 2d8529a.** The bytes did not change, so the ceiling is
+still the 141-148 tok/s estimate. Of the three low-occupancy kernels above, the router
+is taken (4.4 us a launch against 9.0, +1.3%), the shared expert's launch geometry was
+tried twice with no measurable gain, and `delta_ba` is unpriced. Ranked by estimate,
+none of them measured:
+
+1. Fold the router gemv into the shared-expert kernel: about 1.5%, not bitwise, 40
+   launches fewer a token.
+2. One gemv per merged plane: at most 0.9%.
+3. A Q8_0-only row-group layout for the gate's up-mix kernel: about 0.3%.
+4. `delta_ba` occupancy, the hyper-connection norm computed once per gate, and the GDN
+   and attention gemv rate: no estimate that survived a measurement.
+
+Plain decode on this model is therefore near what small kernel work will give, and the
+large lever left is MTP drafting ([TODO.md](../TODO.md)).
+[Record](records/qwen4-35b-decode-kernels.md), "Priced, not built".
+
 **Decode ceiling, as the baseline measured it on 0cd7a8b.** A token reads **4.13 GB of weights** by the tensor table plus about
 0.1 GB of state and KV. The streaming rate that session was 548-578 GB/s, so bytes are
 7.3-7.7 ms of the 13.07 ms token and the bytes-only ceiling is **130-137 tok/s**. Decode
@@ -666,6 +704,9 @@ The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
 Narrative, protocol and the tables that produced these figures live in the log and its
 records, not here:
 
+- [records/qwen4-35b-decode-kernels.md](records/qwen4-35b-decode-kernels.md), the
+  2026-12-07 router by counting and the Q8_0 row-group gather: the paired A/B under
+  load, three candidates removed, and what is left on plain decode.
 - [records/qwen4-35b-hc-gate.md](records/qwen4-35b-hc-gate.md), the 2026-12-07 fused
   hyper-connection decode gate on Qwen4-35B-A3B: the A/B, why it gave +11% and not the
   estimate, and the prefill precision change that did not ship.

@@ -3334,6 +3334,26 @@ blocks use of the feature; item (a) is the one with a known trigger.
 
 [Opened 2026-12-07 by the first pinned figures and the decode and prefill profile of Qwen4-35B-A3B at 0cd7a8b (log.md "Qwen4-35B-A3B's first figures"; records/qwen4-35b-perf-baseline.md). Nothing has closed under it yet; its open items are the three low-occupancy decode kernels in TODO.md "Decode performance" and the candle f32 gemms and the strided copies in "Prefill performance". The levers it priced on items older than itself are dated lines there: the hyper-connection gate, MTP drafting and the prefill flash kernel.]
 
+[Shipped in part 2026-12-07 (2d8529a), moved verbatim: of the three kernels, the router selects by counting and is +1.3% of decode on Qwen4-35B-A3B, +2.9% on Flint and +1.0% on Flash-Next by paired A/B; the shared expert's gate/up launch geometry was tried twice with no measurable gain and is refuted as a geometry change (decisions.md "Refuted on Qwen4-35B-A3B: three decode launch-geometry changes"); the beta|alpha fold was not tried and is a record line, unpriced (log.md "The MoE router by counting and a Q8_0 row-group gather"; record docs/records/qwen4-35b-decode-kernels.md). The open remainder is the item "Fold the MoE router projection into the fused shared-expert kernel at decode" in TODO.md "Decode performance".]
+
+- [x] [measured] **Three Qwen4-35B-A3B decode kernels leave the GPU mostly idle: the router, the shared-expert gate/up and the beta|alpha fold.**
+  By GPU time per kernel at decode on 0cd7a8b: `kernel_moe_router` runs on ONE
+  threadgroup and takes 0.40 ms a token over 40 launches; `kernel_moe_shexp_gate_up`
+  takes 0.50 ms for 89 MB on 129 threadgroups, 177 GB/s where the streaming rate is
+  548-578; `kernel_delta_ba_fused_t1` takes 0.25 ms for 15 MB on 8 threadgroups. Together
+  1.15 ms of a 13.07 ms token for under 110 MB. Estimated -0.4 to -0.6 ms, +3-5%, small
+  work each: a wider launch geometry per kernel, graded against the existing
+  kernel-vs-reference tests. The router class is the one the router gemv found on the
+  35B (+10.3%), and all three kernels are shared with Flash-Next, so re-read its decode
+  after. The times are a ranking from a per-dispatch command-buffer profile that sums to
+  1.07x the wall, and the gain is an estimate from them (2026-12-07).
+  [Record](records/qwen4-35b-perf-baseline.md), "GPU time per kernel at decode".
+  From: Qwen4-35B-A3B perf baseline (2026-12-07).
+
+## Qwen4-35B-A3B decode kernels (2026-12-07)
+
+[Opened 2026-12-07 by the second lever of the Qwen4-35B-A3B perf arc, the router by counting and the Q8_0 row-group gather at 2d8529a (log.md "The MoE router by counting and a Q8_0 row-group gather"; records/qwen4-35b-decode-kernels.md). Nothing has closed under this title yet; its one open item is in TODO.md "Decode performance".]
+
 ## Retired: Image generation
 
 [Retired 2026-09-08: its basis was the profiler's buffer-pool eviction and not the f32 store. The bf16 store was built on the branch `zimage-ffn` (5e7a6ea), is bit-exact, and measured parity within 5% with an unstable sign; the f32-store gemm runs 37-45 TFLOP/s isolated, w2's own class, and bandwidth caps the lever at ~0.2 s per image (decisions.md "The bf16 SwiGLU store is REFUTED"). A half intermediate for w2 is disqualified by a measured activation max of 284,507 against f16's 65,504. Reopen if a future MPP release adds a converting cooperative-tensor store or documents the tile lane layout so a vectorized epilogue can skip the index math, or with a per-row scaled activation folded into w2's gemm, which is a different arc.]

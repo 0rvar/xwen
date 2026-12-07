@@ -295,3 +295,20 @@ scoring path), explicit synchronizes, blits, and the ~77-dispatch decode step's 
 rollovers. What remains is not the scheme but its granularity — see "Dispatch-floor
 levers ranked" under Kernel policy, and do not re-propose the scheme itself
 (2026-08-30).
+
+**Refuted on Qwen4-35B-A3B: three decode launch-geometry changes, each built and
+measured with no measurable gain.** One launch for the gate and up expert gathers read
+-0.3 to -0.5 tok/s over three rounds. A narrower launch for the shared expert's gate/up,
+only the simdgroups that own a block, read -0.4 tok/s over three rounds. A row-group
+layout for the hyper-connection gate's up-mix kernel, one simdgroup per carrier column,
+was priced at a ceiling near 5% by a profile of the launch with its dot products
+skipped (3.5 us against 11-12), built for Q8_0 and BF16, and read -0.92% (sd 0.64, 5
+valid ABBA quads of 7) against its own switch. All three were removed. The first two
+had a fixed arm order and three rounds, so they say "nothing to see", not "a loss". The
+third is a paired measurement. Two things carry over. A per-launch profile ranks and
+does not price: a 37.2 against 41.6 us reading and the 3.5 us floor both failed to turn
+into decode time. And the shared expert's low occupancy, 177 GB/s on 129 threadgroups,
+is not recovered by launch geometry. New evidence would be a different mechanism, such
+as folding the router gemv into that kernel, which is ledgered, or a Q8_0-only up-mix
+layout, worth about 0.3% by its per-launch profile
+(2026-12-07, [record](../records/qwen4-35b-decode-kernels.md)).

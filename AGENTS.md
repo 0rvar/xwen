@@ -772,7 +772,12 @@ The seams, so a change lands in one place:
   bitwise against `route_sigmoid_from_logits`, and ungated variants of the epilogue and
   the fused shared-expert pair (the pair to the gated pair's tolerance, not bitwise).
   `XWEN_MOE_GLUE_CLASSIC` closes it. Whether a shared expert is gated is read from the
-  file (`ffn_gate_inp_shexp` present), never from the gating kind.
+  file (`ffn_gate_inp_shexp` present), never from the gating kind. Since 2d8529a the
+  router kernel selects by counting on both gatings and falls to the bitonic network
+  for a tie inside the top_k, a non-finite row or a short count, still bitwise. A
+  saturated sigmoid ties, so the sigmoid router is the one that can fall back in
+  practice: 1 of 34,733 tokens measured, at 1.37 times the network's cost per launch
+  (decisions.md "The MoE router selects by counting").
 - **The vocabulary is `VocabFamily::Flint`**, its `tokenizer.json` embedded
   (`LagunaTokenizer::embedded_flint()`); `Specials` reads the layout off the vocabulary, so
   `im_start`/`im_end` are `Option` and `eog()` is a slice. A test holds the embedded
@@ -832,7 +837,8 @@ template. [decisions/qwen4.md](docs/decisions/qwen4.md) is the decisions,
 [records/qwen4-35b-perf-baseline.md](docs/records/qwen4-35b-perf-baseline.md) the first
 figures and [records/qwen4-35b-hc-gate.md](docs/records/qwen4-35b-hc-gate.md) the first
 perf lever, which did add a 256-run partition and BF16 kernels to the hyper-connection
-gate for it.
+gate for it. [records/qwen4-35b-decode-kernels.md](docs/records/qwen4-35b-decode-kernels.md)
+is the second, the router by counting and a row-group kernel for its Q8_0 down gather.
 Ground truth is llama.cpp `src/models/qwen4exp.cpp` at aace1f5 and the GGUF's own
 metadata and tensor table, in that order; transformers' `modular_qwen4_moe.py` is a thin
 subclass of `qwen4_exp` and is for intent.
@@ -985,6 +991,12 @@ Traps that are silent:
   code at DECODE since, and still the default's own code at PREFILL, so a prefill A/B
   with it proves nothing. The same holds for `XWEN_HC_BF16_CLASSIC=1`. The path as it
   was before the fused gate needs both switches together (next trap).
+  `XWEN_MOE_ROUTER_SORT_CLASSIC=1` (2d8529a) is bit-identical on EVERY checkpoint by
+  the router kernel's contract, so it is a timing arm and never a control, and it runs
+  inside the new kernel, so a "before" timing wants a pinned binary.
+  `XWEN_MV_ID_Q8_ROWS_CLASSIC=1` is different code at decode here: this file's Q8_0
+  down gather is the only cached plane on the row-group kernel, which is bounded and
+  not bitwise ([record](docs/records/qwen4-35b-decode-kernels.md)).
 - **The fused hyper-connection decode gate runs on all 81 gates since 4597170, and it
   is a second table row, not a general partition.** Until then it never ran here while
   the dump said `"hc_gate":"fused"`: the down kernel was fitted to Flash-Next's carrier
@@ -1120,7 +1132,10 @@ and **Flash-Next 52.9 at 596 tokens** (it ships no drafter, so it decodes plain)
 **Qwen4-35B-A3B 85.6 at 596 tokens** and 81.1 at 3851 (2026-12-07, 4597170, plain, no
 drafter wired; 77.3 and 73.6 for 0cd7a8b in the same rounds, the fused hyper-connection
 gate being +10.7% and +10.2%), against a bytes-only ceiling of 141-148 with the
-hyper-connection planes read as 16-bit. The
+hyper-connection planes read as 16-bit. Those absolutes are one lever old: 2d8529a (the
+router by counting, a Q8_0 row-group gather) is +2.5% and +2.3% on top by paired A/B on
+a shared machine, Flint +2.9% and Flash-Next +1.0%, recorded as relative figures only
+until a quiet re-measure. The
 dense pair as last fitted: **27B 24.8-25.3 plain, 37.5-38.2 drafted on code**
 (2026-08-08), **3.8-27B 23.7-24.8 plain, 34.4-35.7 drafted on code** (2026-08-15).
 Prefill: **35B 3081-3090 at 3803 tokens** and **Flash-Next 1140 at 3851** (2026-08-30 and

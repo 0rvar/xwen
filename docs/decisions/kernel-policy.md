@@ -539,3 +539,32 @@ Flash-Next does not move, at 59 GB either way, because its QSA indexer builds it
 above the 2048 budget that is every chunk. Moving THAT one is the follow-up, and it is
 ledgered with a memory number rather than a time one — the time criterion it was given
 (10% of the 131072 prefill wall) fails on the causal mask's own 0%.
+
+**The MoE router selects by counting, and the bitonic network is its fallback, not a
+second arm.** `kernel_moe_router` bounds a shortlist by the smallest simdgroup maximum,
+lets each shortlisted expert count the entries strictly larger than itself, and writes
+it to that place. The contract is that the output is bit-identical to the network on
+every input, and three cases go to the network to keep it: a probability shared inside
+the top_k, a non-finite logit or probability, and a count that did not place exactly
+top_k experts. Non-finite values are classified by their bits before any arithmetic,
+because the library compiles with fast math and a float comparison promises nothing for
+them, and a flagged row is never ranked. A shape with fewer simdgroups holding an expert
+than top_k is launched on the network alone, decided on the host. The kernel timing
+reads 0.45-0.51 of the network at the three shipped shapes and 1.37 when every token is
+saturated; Flint, the sigmoid router, fell back on 1 of 34,733 tokens, so there is no
+per-shape gate. `XWEN_MOE_ROUTER_SORT_CLASSIC=1` runs the network with no counting,
+inside the new kernel. It is the same output by construction, so it is a timing arm and
+never a parity control. Paired A/B under load: +1.3% of decode on Qwen4-35B-A3B, and
++2.9% on Flint and +1.0% on Flash-Next against the 4597170 binary
+(2d8529a, 2026-12-07, [record](../records/qwen4-35b-decode-kernels.md)).
+
+**A Q8_0 expert gather with rows of at most 512 inputs takes one simdgroup per row.**
+`kernel_mul_mv_id_q8_0_f32_r1` reduces each row with a bare `simd_sum` and no
+threadgroup memory. It is taken for Q8_0 expert planes whose rows are at most 512 wide,
+which among the cached files is Qwen4-35B-A3B's down projection alone, and is worth
++1.5% of its decode by paired A/B. The bound is the measured shape: 544, 640 and 2048
+are refused, so Flash-Next's 640-wide planes stay on the classic kernel, and the
+exclusion of wider rows rests on profiler readings, not an A/B. It sums in a different
+order, so it is bounded and not bitwise, and `XWEN_MV_ID_Q8_ROWS_CLASSIC=1` is a real
+control arm (2d8529a, 2026-12-07,
+[record](../records/qwen4-35b-decode-kernels.md)).

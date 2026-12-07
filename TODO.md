@@ -223,32 +223,39 @@ MTP drafting moves up to 2, its sidecar now ggml-org's alone by the owner's deci
 low-occupancy decode kernels are promoted to 3, the next measured decode row on the
 model. The Front is ten.]
 
+[Amended 2026-12-07, late, after the router by counting and the Q8_0 row-group gather
+(log.md "The MoE router by counting and a Q8_0 row-group gather"): the low-occupancy
+kernels item at 3 shipped in part, +2.5% of decode on Qwen4-35B-A3B by paired A/B, and
+moved to the archive. Its remainder is a new area item, folding the router projection
+into the shared-expert kernel, estimated at 1.5% and not promoted: plain decode on the
+model is near what small kernel work gives and MTP drafting at 2 is the lever. Nothing
+is promoted into the freed place. The Front is nine.]
+
 1. **Drafting reads below plain on the 35B-A3B after the router gemv** (Drafting, measured): the default path of the 35B loses 8% at 1k tokens deepening to 37% at 16k, and 4% on a 256-token code prompt, in two independent measurements; the retune sweep either refits `p_min`/depth or flips the default off, and either way is worth more than any entry below
 2. **MTP drafting for Qwen4-35B-A3B on the qwen4exp trunk** (Drafting, unpriced): the largest estimate on the model, +20% on the head ggml-org ships today (llama.cpp's M5 figure) and +35-50% on Qwen's 12-07 head by unsloth's own table, under a plain decode of 85.6 tok/s; the sidecar is ggml-org's alone by the owner's decision and its re-conversion is pending, the head graph and the qwen4exp tap contract do not exist, and 35B-A3B drafting reading below plain is the counter-evidence
-3. **Three Qwen4-35B-A3B decode kernels leave the GPU mostly idle: the router, the shared-expert gate/up and the beta|alpha fold** (Decode performance, measured): 1.15 ms of GPU time a token for under 110 MB, estimated -0.4 to -0.6 ms, +3-5% on 85.6 tok/s against a bytes-only ceiling of 141-148; small work each and shared with Flash-Next
-4. **Threadgroup-count-against-bytes audit of every decode dispatch** (Decode performance, unpriced): the instrument that would have found the router gemv (+10.3% on the 35B, +4.8% on Flash-Next); occupancy is the third decode cost class and nothing else names the next lever
-5. **Hyper-connection carrier: 672 dispatches/token (35% of all launches), the largest population** (Decode performance, measured): (e) the 8-token decode tail after a ragged prefill read 47.9-52.1 tok/s fused against 55.4-57.6 split, all nine pairs, no valid recheck: a possible ~10% regression on the default path; (a) is a further -96 dispatches, +2%
-6. **Expert gemm efficiency: 14-43% of wall, bracketed by two in-situ A/Bs** (Prefill performance, measured): prefill runs at ~45% of its ~2500 tok/s gemm-only ceiling and 38% of its wall is unpriced; pricing it is an hour and decides the second prefill lever
-7. **Hyper-connection activation traffic: ~8% of wall estimated** (Prefill performance, measured): 0.39 s of 3.4 s prefill wall (11.3%) by the probe, and the whole-gate fusion is the kernel work the decode gate already shipped
-8. **Reduce candle's CPU-side locking per dispatch** (Research candidates, measured): 1740 dispatches x 2.4 us is ~4.2 ms of a 19-21 ms token and it attacks the floor every fusion here buys against; the first step is a cheap CPU-vs-wall read
-9. **Prefill runs candle sdpa with a materialized mask, not the vendored flash kernel** (Prefill performance, measured): attention is 77-81% of the 35B's 128k prefill (156-161 s of 200) and roughly a third of Flash-Next's after the sparse tiles, the largest measured prefill bounty on the ledger; a flash kernel at head dim 256 is the lever on both
-10. **A time-per-image figure for Qwen-Image 2.1** (Image generation, small): perf-state.md has the section and no figure, every timing so far being low power mode on an unpinned build; the owner is rendering with the model, the direct-conv arm it waited on landed in 1e028be, and an hour with a pinned binary settles how much of the 5.3-6.1 s a step at 1024x1024 is the power mode
+3. **Threadgroup-count-against-bytes audit of every decode dispatch** (Decode performance, unpriced): the instrument that would have found the router gemv (+10.3% on the 35B, +4.8% on Flash-Next); occupancy is the third decode cost class and nothing else names the next lever
+4. **Hyper-connection carrier: 672 dispatches/token (35% of all launches), the largest population** (Decode performance, measured): (e) the 8-token decode tail after a ragged prefill read 47.9-52.1 tok/s fused against 55.4-57.6 split, all nine pairs, no valid recheck: a possible ~10% regression on the default path; (a) is a further -96 dispatches, +2%
+5. **Expert gemm efficiency: 14-43% of wall, bracketed by two in-situ A/Bs** (Prefill performance, measured): prefill runs at ~45% of its ~2500 tok/s gemm-only ceiling and 38% of its wall is unpriced; pricing it is an hour and decides the second prefill lever
+6. **Hyper-connection activation traffic: ~8% of wall estimated** (Prefill performance, measured): 0.39 s of 3.4 s prefill wall (11.3%) by the probe, and the whole-gate fusion is the kernel work the decode gate already shipped
+7. **Reduce candle's CPU-side locking per dispatch** (Research candidates, measured): 1740 dispatches x 2.4 us is ~4.2 ms of a 19-21 ms token and it attacks the floor every fusion here buys against; the first step is a cheap CPU-vs-wall read
+8. **Prefill runs candle sdpa with a materialized mask, not the vendored flash kernel** (Prefill performance, measured): attention is 77-81% of the 35B's 128k prefill (156-161 s of 200) and roughly a third of Flash-Next's after the sparse tiles, the largest measured prefill bounty on the ledger; a flash kernel at head dim 256 is the lever on both
+9. **A time-per-image figure for Qwen-Image 2.1** (Image generation, small): perf-state.md has the section and no figure, every timing so far being low power mode on an unpinned build; the owner is rendering with the model, the direct-conv arm it waited on landed in 1e028be, and an hour with a pinned binary settles how much of the 5.3-6.1 s a step at 1024x1024 is the power mode
 
 ## Decode performance
 
-- [ ] [measured] **Three Qwen4-35B-A3B decode kernels leave the GPU mostly idle: the router, the shared-expert gate/up and the beta|alpha fold.**
-  By GPU time per kernel at decode on 0cd7a8b: `kernel_moe_router` runs on ONE
-  threadgroup and takes 0.40 ms a token over 40 launches; `kernel_moe_shexp_gate_up`
-  takes 0.50 ms for 89 MB on 129 threadgroups, 177 GB/s where the streaming rate is
-  548-578; `kernel_delta_ba_fused_t1` takes 0.25 ms for 15 MB on 8 threadgroups. Together
-  1.15 ms of a 13.07 ms token for under 110 MB. Estimated -0.4 to -0.6 ms, +3-5%, small
-  work each: a wider launch geometry per kernel, graded against the existing
-  kernel-vs-reference tests. The router class is the one the router gemv found on the
-  35B (+10.3%), and all three kernels are shared with Flash-Next, so re-read its decode
-  after. The times are a ranking from a per-dispatch command-buffer profile that sums to
-  1.07x the wall, and the gain is an estimate from them (2026-12-07).
-  [Record](docs/records/qwen4-35b-perf-baseline.md), "GPU time per kernel at decode".
-  From: Qwen4-35B-A3B perf baseline (2026-12-07).
+- [ ] [unpriced] **Fold the MoE router projection into the fused shared-expert kernel at decode.**
+  The router gemv is one launch a layer over the 2 MB `ffn_gate_inp` plane, and
+  `kernel_moe_shexp_gate_up` already reads the same input row in the next launch.
+  Folding the first into the second removes 40 launches a token on Qwen4-35B-A3B.
+  Estimated at about 1.5% of decode there, from the 1.85 us launch price and the gemv's
+  own time, not measured; against a bytes-only ceiling of 141-148 tok/s. Not bitwise:
+  the router logits would be summed in the shared-expert kernel's order, on a checkpoint
+  where a near-tie router flip moves logits by 2, so it is graded by the replay gate and
+  wants its own switch. Shared with Flash-Next, the 35B-A3B and Flint (ungated variant).
+  The two launch-geometry attempts on the shared-expert kernel showed no measurable gain
+  (decisions.md "Refuted on Qwen4-35B-A3B: three decode launch-geometry changes").
+  [Record](docs/records/qwen4-35b-decode-kernels.md), "Priced, not built".
+  From: Qwen4-35B-A3B decode kernels (2026-12-07).
 
 - [ ] [measured] **One Flint decode kernel for the q/k norms, rope, the casts and the K/V cache write.**
   Today each attention layer runs 7 small dispatches between the projections and the
