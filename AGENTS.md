@@ -826,9 +826,13 @@ Qwen's 35B-A3B MoE of 2026-12-03, Apache-2.0, `ggml-org/Qwen4-35B-A3B-GGUF` Q8_0
 shards, 49.0 GB), alias `qwen4-35b`, full name `Qwen4-35B-A3B`. It is Flash-Next scaled
 down, so the graph, the caches and the kernels are the ones
 [docs/qwen4exp-port.md](docs/qwen4exp-port.md) describes and nothing in `src/qwen4exp/`
-was written for it. What is new is the file layout, the vocabulary and the chat
+was written for it to run. What is new is the file layout, the vocabulary and the chat
 template. [decisions/qwen4.md](docs/decisions/qwen4.md) is the decisions,
-[records/qwen4-35b-correctness.md](docs/records/qwen4-35b-correctness.md) the arc.
+[records/qwen4-35b-correctness.md](docs/records/qwen4-35b-correctness.md) the arc,
+[records/qwen4-35b-perf-baseline.md](docs/records/qwen4-35b-perf-baseline.md) the first
+figures and [records/qwen4-35b-hc-gate.md](docs/records/qwen4-35b-hc-gate.md) the first
+perf lever, which did add a 256-run partition and BF16 kernels to the hyper-connection
+gate for it.
 Ground truth is llama.cpp `src/models/qwen4exp.cpp` at aace1f5 and the GGUF's own
 metadata and tensor table, in that order; transformers' `modular_qwen4_moe.py` is a thin
 subclass of `qwen4_exp` and is for intent.
@@ -971,20 +975,40 @@ Traps that are silent:
   A/B with them proves nothing.** At 3851 tokens `XWEN_QSA_CLASSIC=1` and
   `XWEN_QSA_HOST_MASK=1` match the default to the bit at every position, above the
   indexer's 2048 budget included, and so does `XWEN_PREFILL_CHUNK=512` (still a valid
-  grade against the ORACLE, just not against the default). `XWEN_HC_GATE_CLASSIC=1` is
-  bit-identical because the fused gate never runs here (next trap), and
+  grade against the ORACLE, just not against the default), and
   `XWEN_MV_EXT_CLASSIC=1` because one-token decode never reaches it. The arms that ARE
   different code: `XWEN_QSA_SPARSE_MIN_KV=2048`, which forces the sparse-tile route and
   differs above 2048, and at decode `XWEN_ATTN_F32`, `XWEN_ATTN_DEQUANT`,
   `XWEN_DELTA_CLASSIC`, `XWEN_MV_CLASSIC` and `XWEN_HC_CLASSIC`. No switch changes
   WHICH blocks the indexer keeps, so there is no wrong-selection bracket.
-- **The fused hyper-connection decode gate never runs on this checkpoint, and the dump
-  says it does.** `hc_gate_fused_supported` needs the carrier to be a whole number of
-  160-block passes (`HC_GATE_THREADS`), fitted to Flash-Next's 320 blocks; this model's
-  carrier is 4 x 2048 / 32 = 256. All 81 hc reads per token take the seven-dispatch
-  split path, the Q8_0 attention-side pair included, while `logits-dump`'s provenance
-  reads `"hc_gate":"fused"`. The FFN-side planes are also BF16, which the fused gate
-  and the dense gemm do not take. Both are perf, not correctness, and the first lever.
+  `XWEN_HC_GATE_CLASSIC=1` was on the bit-identical list until 4597170 and is different
+  code at DECODE since, and still the default's own code at PREFILL, so a prefill A/B
+  with it proves nothing. The same holds for `XWEN_HC_BF16_CLASSIC=1`. The path as it
+  was before the fused gate needs both switches together (next trap).
+- **The fused hyper-connection decode gate runs on all 81 gates since 4597170, and it
+  is a second table row, not a general partition.** Until then it never ran here while
+  the dump said `"hc_gate":"fused"`: the down kernel was fitted to Flash-Next's carrier
+  of 320 runs (160 threads, two runs each) and this model's is 4 x 2048 / 32 = 256, and
+  the FFN-side and tail planes are BF16, which the kernels did not read. Now a 256-run
+  carrier takes 256 threads at one run each and both kernels have a BF16 instantiation.
+  A third carrier size (640, 384, 192 or 128 runs) still falls to the seven-dispatch
+  split path, and a plane or a pipeline the gate cannot use leaves that gate on the
+  path it ran before; the load prints one line with the counts when not every gate
+  fuses, and prints it on neither shipped file. The dump's hc keys are counted in the
+  read path now (`hc_gate`, `hc_gate_prefill`, `hc_bf16`, `hc_gemm`, `hc_routes`), so
+  `hc_gate` reads `mixed f/t` when only some gates fused and `none` on a prefill-only
+  dump, and `hc_gemm` reads `mixed` on this model's default prefill.
+- **The BF16 hyper-connection planes are read as 16-bit at DECODE only, and prefill
+  stays exact f32 on purpose.** `XWEN_HC_BF16_PREFILL=1` puts them on the bf16 tensor
+  gemm at prefill, which stages the weight to half: +4.3% of prefill, +7% mean KL at
+  3851 tokens, and replay step 114 of `long-mixed` goes hard (the oracle, the control
+  arm and llama.cpp CPU prefer its token by 1.89, 2.21 and 3.25 logits). It is off by
+  default and it is the measured candidate for the candle-gemm lever, not something to
+  flip for speed. The decode gate itself moves that step by 0.000. Two consequences:
+  the f32 copies stay resident for prefill, so the lever SAVED no memory and the 16-bit
+  planes add 0.34 GB of mapped pages by arithmetic; and `XWEN_HC_BF16_CLASSIC=1` alone
+  leaves the 40 Q8_0 gates fused (decisions.md "The hyper-connection prefill matmuls
+  stay exact f32 on Qwen4-35B-A3B", [record](docs/records/qwen4-35b-hc-gate.md)).
 - **This checkpoint amplifies rounding, so a short replay count is noise.** Two xwen arms
   differ from each other by up to 2.3 logits on a top-5 token (a near-tie top-8 router
   flip, as on Flint), and a 64-step mismatch count swings by about 3 on rounding alone.
@@ -998,9 +1022,12 @@ Traps that are silent:
   512 and 256 and on the forced sparse-tile route. Nothing longer is compared.
 - **MTP sidecars exist and none is wired.** ggml-org ships `mtp-Qwen4-35B-A3B-*.gguf`,
   each a full QSA and MoE layer with its own embedding and head. Qwen updated the MTP
-  weights on 2026-12-07 and ggml-org's sidecars predate that; unsloth re-converted the
-  same day (`unsloth/Qwen4-35B-A3B-GGUF`, `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB), so
-  that is the file a drafting arc registers.
+  weights on 2026-12-07 and ggml-org's sidecars predate that. **The sidecar comes from
+  ggml-org and from nowhere else, by the owner** ("ggml throughout", 2026-12-07): its
+  re-conversion is pending, and unsloth's re-converted file exists and is not used, not
+  even to measure. A drafting arc checks ggml-org for the new head before it fits
+  defaults, and refits when it lands (decisions.md "The MTP sidecar comes from ggml-org
+  and from nowhere else").
 
 ## The candle situation
 
@@ -1030,7 +1057,10 @@ tokenizer, 256 steps each, and llama.cpp's CPU backend teacher-forced along the 
 trajectory as a witness. A mismatch is also excused when the witness held the decision by
 less than the band, there is no fixed cap, and the run fails when xwen is off the
 trajectory on more steps than the witness by over `2 * sqrt(xwen + cpu)`, summed over the
-fixtures (26 against 23 with an allowance of 14 on 2026-12-07; docs/parity.md "The Qwen4
+fixtures (26 against 23 with an allowance of 14 on 0cd7a8b, 25 against 23 with 13.9 on
+4597170, both 2026-12-07). Every arm records its top 20 candidates on this checkpoint
+since 4597170, so a pick below fifth place has a gap; no rule changed, `--bin` grades a
+pinned build and `--candidate KEY=VAL` an opt-in (docs/parity.md "The Qwen4
 track", decisions.md "The Qwen4 replay gate grades xwen against llama.cpp's CPU backend").
 
 **A green `cargo test` does not mean the cache-backed tests ran.** A great many read the
@@ -1087,8 +1117,10 @@ bar, which is the shape a reference arm's test should have.
 [docs/perf-state.md](docs/perf-state.md) is the single source for current figures; these
 are the headlines. Plain decode as of 2026-09-06, both at 24c4069: **35B-A3B 127.0 tok/s**
 and **Flash-Next 52.9 at 596 tokens** (it ships no drafter, so it decodes plain).
-**Qwen4-35B-A3B 76.3-76.6 at 596 tokens** and 72.5-72.6 at 3851 (2026-12-07, 0cd7a8b,
-plain, no drafter wired), against a bytes-only ceiling of 130-137. The
+**Qwen4-35B-A3B 85.6 at 596 tokens** and 81.1 at 3851 (2026-12-07, 4597170, plain, no
+drafter wired; 77.3 and 73.6 for 0cd7a8b in the same rounds, the fused hyper-connection
+gate being +10.7% and +10.2%), against a bytes-only ceiling of 141-148 with the
+hyper-connection planes read as 16-bit. The
 dense pair as last fitted: **27B 24.8-25.3 plain, 37.5-38.2 drafted on code**
 (2026-08-08), **3.8-27B 23.7-24.8 plain, 34.4-35.7 drafted on code** (2026-08-15).
 Prefill: **35B 3081-3090 at 3803 tokens** and **Flash-Next 1140 at 3851** (2026-08-30 and

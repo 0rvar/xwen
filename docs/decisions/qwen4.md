@@ -216,7 +216,53 @@ ggml-org.** `unsloth/Qwen4-35B-A3B-GGUF` re-converted on 2026-12-07 between 13:3
 14:07 UTC: `MTP/mtp-Qwen4-35B-A3B-{Q8_0,Q6_K,Q5_K,Q4_K,BF16}.gguf`, the Q8_0 at 2.0 GB.
 ggml-org's last commit is 2026-12-05, so its sidecars are still the old head. unsloth's
 own table, on a B200 at Q4, gives a mean accepted length of 2.51 and 1.31-1.34x for the
-old head and 3.07 and 1.51-1.63x for the updated one. So when the drafting arc opens it
-registers unsloth's Q8_0 sidecar beside ggml-org's trunk, and "the published MTP
-sidecars are stale" above holds for ggml-org's files only. Nothing is wired yet (2026-12-07,
+old head and 3.07 and 1.51-1.63x for the updated one. That table is the evidence for
+what the update is worth and nothing more: the owner decided the same day that the
+sidecar comes from ggml-org (next paragraph), so unsloth's file is not registered and
+not measured. Nothing is wired yet (2026-12-07,
 [record](../records/qwen4-35b-perf-baseline.md)).
+
+**The MTP sidecar comes from ggml-org and from nowhere else, by the owner.** Asked why
+the drafting arc would not use the official file, the owner said "ggml throughout, will
+probably be updated tomorrow" (2026-12-07). So a drafter for this checkpoint is one of
+`ggml-org/Qwen4-35B-A3B-GGUF`'s `mtp-Qwen4-35B-A3B-*.gguf`, the repo the trunk comes
+from, and unsloth's re-conversion is not used, not even to measure what the update is
+worth. ggml-org's sidecars still hold the head from before Qwen's 12-07 weights, its
+last commit being 2026-12-05, so its re-conversion is pending. Drafting goes last among
+the levers for that reason. Before the defaults are fitted, check whether ggml-org has
+re-converted; if it has not, build and test against the current sidecar and refit when
+the new one lands (2026-12-07).
+
+**The hyper-connection prefill matmuls stay exact f32 on Qwen4-35B-A3B.** The fused
+decode gate's first tree also moved the 41 BF16 gates' bottleneck matmuls at prefill
+from the exact f32 `QMatMul` to the bf16 tensor gemm, which stages each weight tile to
+half. That is a precision-for-speed trade and it was refused as a default. It buys +4.3%
+of prefill at 3851 tokens (2884 against 2767 tok/s, pinned, ` lowpowermode         2`)
+and costs 7% of mean KL against the oracle there (0.00695 against 0.00649) and a hard
+replay step: `long-mixed` step 114, where the oracle, the control arm and llama.cpp's
+CPU backend prefer token 31138 over the build's 8791 by 1.89, 2.21 and 3.25 logits
+against a band of 1.0. The semantic reviewer showed from the dumps that the move comes
+out of the prefill and that the decode gate moves that step by 0.000, and on the shipped
+binary the hard step follows the switch and nothing else. So decode ships, prefill is
+bit-identical to 0cd7a8b, and the tensor gemm at prefill is behind
+`XWEN_HC_BF16_PREFILL=1`, off by default. The other weight planes of this model already
+prefill on a tensor gemm and pass; this one does not, and nothing here says why these
+planes are the sensitive ones. Reopen with the lever that moves the candle f32 gemms onto
+the tensor gemm, which needs a precision study of its own and for which this switch is
+the measured candidate: the evidence that would change the default is the gate passing
+with it on, or an exact kernel that reads the BF16 rows at prefill
+(4597170, 2026-12-07, [record](../records/qwen4-35b-hc-gate.md)).
+
+**The Qwen4 replay records the top 20 candidates on every arm, and no grading rule
+changed.** At top-5 a pick below fifth place has no gap in the oracle's, the witness's or
+the control arm's list, so the gate could only call it hard without saying by how much.
+`scripts/flashnext-replay.ts` now records 20 on this checkpoint (`logits-dump --top-n`)
+and 5 on Flash-Next as before, with the oracle and witness caches keyed on the width, so
+a dump without the field counts as 5 and Flash-Next's caches stay valid. A pick is hard
+when its gap is above the band on every list or it is outside all of them, which is the
+rule it was. The baseline's verdict and counts are the same at both widths (26 against
+23, pass). Two options came with it: `--bin` grades a pinned binary against the same
+caches and `--candidate KEY=VAL` sets switches on the candidate arm, which is how an
+opt-in is graded. The step that prompted it stayed hard at top-20, so the widening
+excused nothing; it made the refusal above a measured one
+(4597170, 2026-12-07, [record](../records/qwen4-35b-hc-gate.md)).

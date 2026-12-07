@@ -311,6 +311,12 @@ From the public Hugging Face API, 2026-12-07 15:17 CET.
   Re-converted: `MTP/mtp-Qwen4-35B-A3B-{Q8_0,Q6_K,Q5_K,Q4_K,BF16}.gguf`, the Q8_0 at
   2.0 GB.
 
+Added 2026-12-07, later: the owner decided the sidecar comes from ggml-org only, so
+unsloth's file is a status line here and not the one a drafting arc uses
+([decisions/qwen4.md](../decisions/qwen4.md), "The MTP sidecar comes from ggml-org and
+from nowhere else"). Row 1 shipped the same day at +10.7% and not the estimate
+([qwen4-35b-hc-gate.md](qwen4-35b-hc-gate.md)).
+
 ## Refuted, and not taken now
 
 Rows 10 and 11 are refuted by the measurement and recorded in

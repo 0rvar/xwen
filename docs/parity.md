@@ -437,7 +437,7 @@ More switches exist and appear in NO row of that table, because they affect
 **qwen4exp (Qwen3.8-Flash-Next) only** — a checkpoint the harness cannot yet run at all
 (see "Limitations"). They are listed here so a future gate extension does not rediscover
 them, and because `parity-gate.ts` explicitly strips `XWEN_HC_CLASSIC`,
-`XWEN_HC_GATE_CLASSIC`, `XWEN_HC_GATE_FUSED_MAX_N`,
+`XWEN_HC_GATE_CLASSIC`, `XWEN_HC_GATE_FUSED_MAX_N`, `XWEN_HC_BF16_CLASSIC`, `XWEN_HC_BF16_PREFILL`,
 `XWEN_QSA_CLASSIC`, `XWEN_QSA_HOST_TOPK`, `XWEN_QSA_HOST_MASK`, `XWEN_QSA_TIMER`, `XWEN_QSA_ATTN_CLASSIC`, `XWEN_QSA_TILE`, `XWEN_QSA_SPARSE_MIN_KV`, `XWEN_QSA_UNION_STATS`, `XWEN_HOST_MASK` and `XWEN_PLE_PROFILE` from the run env (6eaf980 for the first;
 the others followed): inheriting one from the caller's shell would grade a path the
 report does not name.
@@ -456,6 +456,8 @@ report does not name.
 | `XWEN_HC_SPLIT_MAX_N=<n>` | token-count ceiling below which the hc norm takes the split launch (default 32; `0` pins the single kernel, a large value pins the split pair) | an A/B knob, not a kill switch — both launch shapes compute the SAME BITS (`split_matches_single_bitwise`), so it can never move a parity number |
 | `XWEN_HC_GATE_CLASSIC=1` | reverts the FUSED DECODE GATE — `kernel_hc_gate_down` and `kernel_hc_gate_up_mix`, which fold the grouped norm, the injection head, BOTH q8_0 bottleneck projections, the activation and the mix into two dispatches (three per gate with the write-back, two on the tail mixer) — to the seven-dispatch split path: the split norm pair, the two `QLinear` matmuls, `hc_silu_quarter` and `hc_mix`. Taken at `n <= XWEN_HC_GATE_FUSED_MAX_N` only, so prefill is untouched either way | a real kill switch, bounded class like `XWEN_HC_CLASSIC`, and the `--control` arm for `scripts/flashnext-replay.ts`. Both fused dots reassociate: the down rows fold per-thread `simd_sum` partials where the gemv folds its own partition, the stream mean is a `simd_shuffle_xor` butterfly where `hc_mix` runs a serial loop, and the per-stream statistics are partitioned per q8_0 block. The REFERENCE bound is what holds it: rel_l2 <= 1e-5 against `ref_hc` (`gate_fused_matches_reference`, `gate_fused_covers_every_admitted_shape`). Against the split path the same tests grade 1e-6 at one token and 5e-5 above it, looser only because the split path's `QMatMul` stages half activation tiles past one row and sits ~1.7e-5 from the oracle where the gate sits ~1.6e-7. Flash-Next only and not gradeable until qwen4exp has a tier. Provenance `hc_gate` (schema v10, grandfather "classic"); no tier pins it — pin it with `XWEN_HC_CLASSIC` when the checkpoint becomes gradeable. Stripped by name |
 | `XWEN_HC_GATE_FUSED_MAX_N=<n>` | token count at or below which a hyper-connection read takes the fused decode gate (default 8; `0` keeps every batch on the split path, a large value pushes the fused gate into prefill counts it was not shaped for). INCLUSIVE, unlike `XWEN_HC_SPLIT_MAX_N` — the gate covers `n == 1`. `0` is a second kill switch by another name, and provenance `hc_gate` reads "classic" for it: the label and the read path ask one predicate (`ops::hc_gate_fused_enabled`) | an A/B knob for the threshold, but NOT a neutral one the way `XWEN_HC_SPLIT_MAX_N` is: the two arms it chooses between are bounded-close, not bit-identical, so moving it moves the same numbers `XWEN_HC_GATE_CLASSIC` does. Stripped by name |
+| `XWEN_HC_BF16_CLASSIC=1` | loads no 16-bit plane for a BF16-stored hyper-connection projection (Qwen4-35B-A3B's `hc_ffn_down/up` and `output_hc_down/up`, 41 gates; Flash-Next has none). Those gates then run on the f32 `QMatMul` everywhere and decode on the seven-dispatch split path, as before 4597170 | a real kill switch at DECODE on Qwen4-35B-A3B and a no-op at prefill, the default prefill being the same exact f32 path. Together with `XWEN_HC_GATE_CLASSIC=1` it is the pre-4597170 path; alone it leaves the 40 Q8_0 gates fused, which the dump reports as `mixed 40/81`. Read once per process. Stripped by name |
+| `XWEN_HC_BF16_PREFILL=1` | OPT-IN, off by default: BF16-stored hyper-connection projections take the bf16 tensor gemm at prefill (above the dense gemm's row threshold), which stages the weight tile to half, where the default is the exact f32 `QMatMul`. `XWEN_DENSE_MM_CLASSIC` revokes it and `XWEN_HC_GEMM_QMATMUL` revokes it per arm | not a kill switch but a refused default: +4.3% of prefill on Qwen4-35B-A3B, +7% mean KL at 3851 tokens and a hard replay step (decisions.md "The hyper-connection prefill matmuls stay exact f32 on Qwen4-35B-A3B"). Grade it as the candidate, `--candidate XWEN_HC_BF16_PREFILL=1`. Stripped by name |
 | `XWEN_PLE_PROFILE=1` | one stderr line per forward with the PLE layer's sub-step timings | instrumentation; zero cost unset, and it adds syncs that inflate decode |
 | `XWEN_PLE_TAIL_CLASSIC=1` | restores the host f32 PLE gate, signed sqrt, gated norm, dilated conv and silu for Metal forwards with `n > 1`, in place of the device kernels (`ops/ple.metal`, the default since 2026-09-05); decode always runs the host tail | a real kill switch and the `--control` arm for `scripts/flashnext-replay.ts`. Bounded, not bitwise: the simdgroup-partitioned f32 reductions differ from the host's sequential/f64 sums at ulp scale (6e-7 abs on real inputs). Stripped by `parity-gate.ts`. On long-mixed step 4 the device tail flips a decision the host tail held by 0.31 logit, which the engine near-tie rule excuses (log.md 2026-09-05, gate and conv) |
 | `XWEN_PLE_READBACK_CLASSIC=1` | restores PLE decode's three separate staging transfers and waits instead of one batched blit and wait; multi-token prefill always stays classic | non-numeric: identical f32 bytes, tested at decode and full 2048-token chunk sizes, with unequal plane lengths, strided/offset views, dtype conversion and empty inputs (`batched_readback_matches_independent_copies_bitwise`). Flash-Next only; stripped by name |
@@ -1245,13 +1247,41 @@ audio specials 248070-248076. These comparisons are a hand run. The comparison s
 in the tree, and nothing asserts on the script's output, so the committed gate is the
 replay below.
 
-**Which control arms are real.** On this checkpoint `XWEN_QSA_CLASSIC=1`,
-`XWEN_QSA_HOST_MASK=1` and `XWEN_HC_GATE_CLASSIC=1` are bit-identical to the default, and
-so is `XWEN_PREFILL_CHUNK=512` at 3851 tokens and `XWEN_MV_EXT_CLASSIC=1` at one-token
+**Which control arms are real.** On this checkpoint `XWEN_QSA_CLASSIC=1` and
+`XWEN_QSA_HOST_MASK=1` are bit-identical to the default, and so is
+`XWEN_PREFILL_CHUNK=512` at 3851 tokens and `XWEN_MV_EXT_CLASSIC=1` at one-token
 decode. An A/B against any of them compares a path with itself. The arms that are
 different code are `XWEN_QSA_SPARSE_MIN_KV=2048` at prefill and `XWEN_ATTN_F32`,
 `XWEN_ATTN_DEQUANT`, `XWEN_DELTA_CLASSIC`, `XWEN_MV_CLASSIC` and `XWEN_HC_CLASSIC` at
 decode.
+
+The hyper-connection switches changed with 4597170, when the fused decode gate started
+running here. `XWEN_HC_GATE_CLASSIC=1` was bit-identical to the default before it and
+is different code at DECODE now: the gates leave the fused kernels, the Q8_0 ones for
+the split path's `QMatMul` and the BF16 ones for the bf16 gemv. At PREFILL it is still
+the default's own code, so a prefill A/B with it proves nothing.
+`XWEN_HC_BF16_CLASSIC=1` is different code at decode too and the same code at prefill.
+The path as it was before the lever needs BOTH, and both together are bit-identical to
+the 0cd7a8b binary on 256 of 256 replay steps. `XWEN_HC_BF16_PREFILL=1` is the one
+switch of the three that changes prefill, and it is an opt-in that fails the gate
+(below), not a control arm.
+
+**What the dump says about the hyper-connections.** On a checkpoint that has them,
+`logits-dump` reports the routes that ran, from counters in the read path and not from
+the environment:
+
+- `hc_gate`, the one-token reads: `fused`, `classic`, `mixed f/t`, or `none` when the
+  dump ran no decode step. A prefill-only dump reads `none`.
+- `hc_gate_prefill`, the same for multi-token reads.
+- `hc_bf16`: `none`, `decode` or `prefill`, where the 16-bit planes were read.
+- `hc_gemm`: `classic`, `fused`, `down-only`, `up-only` or `mixed`. Qwen4-35B-A3B's
+  default prefill reads `mixed`, 40 gates on the dense gemm and 41 on `QMatMul`.
+- `hc_routes`: the raw counts per phase and route.
+
+The default reads `hc_gate fused`, `hc_gate_prefill classic`, `hc_bf16 decode`.
+Flash-Next still reads `fused`. The schema version was not bumped, the keys being
+additive. `logits-dump --top-n N` (default 5) sets how many candidates a replay step
+records.
 
 **Forced replay, the gate.**
 
@@ -1262,7 +1292,20 @@ bun scripts/flashnext-replay.ts --model qwen4-35b --control XWEN_ATTN_F32=1
 It needs the oracle built and the GPU to itself. The script takes this checkpoint's own
 oracle checkout and caches under `/tmp/xwen-qwen4-replay`; `--oracle` and `--dir`
 override both, and the caches are keyed on the model path as well as the pin, the fixture
-ids and the step count. The rules are this checkpoint's own and Flash-Next's are
+ids, the step count and the list width. Every arm records its top 20 candidates on this
+checkpoint, where Flash-Next records 5, so a pick below fifth place has a gap on every
+list (decisions.md "The Qwen4 replay records the top 20 candidates on every arm").
+`--bin <path to a logits-dump>` grades another build, a pinned one for instance, against the same caches, and
+`--candidate KEY=VAL` sets switches on the candidate arm, which is how an opt-in is
+graded:
+
+```
+bun scripts/flashnext-replay.ts --model qwen4-35b --control XWEN_ATTN_F32=1 \
+  --candidate XWEN_HC_BF16_PREFILL=1
+```
+
+That run FAILS on `long-mixed` step 114, by design of the record: it is the evidence
+the opt-in stays off. The rules are this checkpoint's own and Flash-Next's are
 unchanged (decisions.md "The Qwen4 replay gate grades xwen against llama.cpp's CPU
 backend"):
 
@@ -1288,7 +1331,20 @@ Measured on 0cd7a8b, 2026-12-07, PASS:
 | long-mixed | 237/256 | 19 | 0 | 17 |
 | total | 742/768 | 26 | 0 | 23 |
 
-The spread line reads xwen 26, CPU 23, allowance 14. A 64-step count on this checkpoint
+The spread line reads xwen 26, CPU 23, allowance 14.
+
+Measured on 4597170, 2026-12-07, top-20 lists, PASS (run twice, the second from the main
+tree before the commit):
+
+| fixture | agree | excused | hard | witness off trajectory |
+| --- | --- | --- | --- | --- |
+| code-short | 255/256 | 1 | 0 | 0 |
+| text-mixed | 251/256 | 5 | 0 | 6 |
+| long-mixed | 237/256 | 19 | 0 | 17 |
+| total | 743/768 | 25 | 0 | 23 |
+
+The spread line reads xwen 25, CPU 23, allowance 13.9. The 0cd7a8b binary graded at
+top-20 gives the table above it unchanged. A 64-step count on this checkpoint
 is noise: it swings by about 3 on rounding alone, which is what the first arc's
 11-against-6 decode-against-prefill gap was. Over 1500 teacher-forced steps xwen's decode
 is off the oracle's argmax on 52, its prefill on 51 and the CPU backend on 66, with no

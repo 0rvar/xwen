@@ -214,9 +214,18 @@ Three more rows enter the area sections: the candle f32 gemms and the strided co
 under "Prefill performance" and three low-occupancy kernels under "Decode performance".
 Three rows carry only an upper bound and are record lines, not items. The Front is ten.]
 
+[Amended 2026-12-07, night, after the fused hyper-connection gate on Qwen4-35B-A3B
+(log.md "Qwen4-35B-A3B's fused hyper-connection gate"): the gate item at 2 shipped at
++10.7% of decode, under its +24-30% estimate, and moved to the archive. Its prefill half
+did not ship and is a dated line on the candle-gemm item under "Prefill performance".
+MTP drafting moves up to 2, its sidecar now ggml-org's alone by the owner's decision
+(decisions.md "The MTP sidecar comes from ggml-org and from nowhere else"). The three
+low-occupancy decode kernels are promoted to 3, the next measured decode row on the
+model. The Front is ten.]
+
 1. **Drafting reads below plain on the 35B-A3B after the router gemv** (Drafting, measured): the default path of the 35B loses 8% at 1k tokens deepening to 37% at 16k, and 4% on a 256-token code prompt, in two independent measurements; the retune sweep either refits `p_min`/depth or flips the default off, and either way is worth more than any entry below
-2. **Qwen4-35B-A3B's FFN-side hyper-connection planes are BF16 and miss the fused gate** (Decode performance, measured): the split path is 567 of the token's 1294 dispatches and ~4.6 ms of GPU time for 1.5 ms of bytes; the fused gate at this model's 256-block carrier with a 16-bit arm is estimated at 95-99 tok/s against 76.5, +24-30%, under a bytes-only ceiling of 130-137 (141-148 with the planes 16-bit); in flight
-3. **MTP drafting for Qwen4-35B-A3B on the qwen4exp trunk** (Drafting, unpriced): the largest estimate on the model, +35-50% of decode on the updated head by unsloth's own table (1.51-1.63x at Q4 on a B200, 3.07 mean accepted) against +24-30% for the gate above; unsloth's re-converted Q8_0 sidecar exists, the head graph and the qwen4exp tap contract do not, and 35B-A3B drafting reading below plain is the counter-evidence
+2. **MTP drafting for Qwen4-35B-A3B on the qwen4exp trunk** (Drafting, unpriced): the largest estimate on the model, +20% on the head ggml-org ships today (llama.cpp's M5 figure) and +35-50% on Qwen's 12-07 head by unsloth's own table, under a plain decode of 85.6 tok/s; the sidecar is ggml-org's alone by the owner's decision and its re-conversion is pending, the head graph and the qwen4exp tap contract do not exist, and 35B-A3B drafting reading below plain is the counter-evidence
+3. **Three Qwen4-35B-A3B decode kernels leave the GPU mostly idle: the router, the shared-expert gate/up and the beta|alpha fold** (Decode performance, measured): 1.15 ms of GPU time a token for under 110 MB, estimated -0.4 to -0.6 ms, +3-5% on 85.6 tok/s against a bytes-only ceiling of 141-148; small work each and shared with Flash-Next
 4. **Threadgroup-count-against-bytes audit of every decode dispatch** (Decode performance, unpriced): the instrument that would have found the router gemv (+10.3% on the 35B, +4.8% on Flash-Next); occupancy is the third decode cost class and nothing else names the next lever
 5. **Hyper-connection carrier: 672 dispatches/token (35% of all launches), the largest population** (Decode performance, measured): (e) the 8-token decode tail after a ragged prefill read 47.9-52.1 tok/s fused against 55.4-57.6 split, all nine pairs, no valid recheck: a possible ~10% regression on the default path; (a) is a further -96 dispatches, +2%
 6. **Expert gemm efficiency: 14-43% of wall, bracketed by two in-situ A/Bs** (Prefill performance, measured): prefill runs at ~45% of its ~2500 tok/s gemm-only ceiling and 38% of its wall is unpriced; pricing it is an hour and decides the second prefill lever
@@ -226,24 +235,6 @@ Three rows carry only an upper bound and are record lines, not items. The Front 
 10. **A time-per-image figure for Qwen-Image 2.1** (Image generation, small): perf-state.md has the section and no figure, every timing so far being low power mode on an unpinned build; the owner is rendering with the model, the direct-conv arm it waited on landed in 1e028be, and an hour with a pinned binary settles how much of the 5.3-6.1 s a step at 1024x1024 is the power mode
 
 ## Decode performance
-
-- [ ] [measured] **Qwen4-35B-A3B's FFN-side hyper-connection planes are BF16 and miss the fused gate.**
-  `hc_ffn_down` and `hc_ffn_up` on all 40 layers and the tail's `output_hc_down/up` are
-  BF16 in this file, 4 MiB each, where the attention-side pair is Q8_0. The fused decode
-  gate (`hc_gate_fused_supported`) and the prefill dense gemm take Q8_0 and the K quants,
-  so by reading the predicates 41 of 81 hc reads per token run the split path on candle's
-  `QMatMul`. On Flash-Next the fused gate was worth +9% decode over 96 gates. Not
-  profiled here. The choices are a BF16 arm of the fused gate and gemm, or converting the
-  planes at load to a dtype the kernels take (f16 loses nothing a bf16 plane holds only
-  if the values fit; check the range first). The profile in the item above prices it.
-  2026-12-07, later: it is the WHOLE gate. `hc_gate_fused_supported` wants a carrier of
-  160-block passes and this model's is 256, so all 81 reads a token run split, Q8_0 pair
-  included, under a dump that says `"hc_gate":"fused"`; tile 256 first, then the BF16 arm.
-  Priced 2026-12-07: hc is 567 of 1294 dispatches and ~4.6 ms of GPU time for 1.5 ms of
-  bytes, the BF16 planes read as f32 (671 MB a token). Est. -2.5 to -3.0 ms, 95-99 tok/s;
-  the 16-bit planes alone -0.6 ms. In flight. [Baseline](docs/records/qwen4-35b-perf-baseline.md).
-  [Record](docs/records/qwen4-35b-correctness.md), "The slow-path planes".
-  From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
 
 - [ ] [measured] **Three Qwen4-35B-A3B decode kernels leave the GPU mostly idle: the router, the shared-expert gate/up and the beta|alpha fold.**
   By GPU time per kernel at decode on 0cd7a8b: `kernel_moe_router` runs on ONE
@@ -539,6 +530,10 @@ Three rows carry only an upper bound and are record lines, not items. The Front 
   duplicate-dispatch probe (`router_proj` read 0.004-0.02 s there, which disagrees with
   70 ms and has to be settled before the router is touched). The fused hc gate's 16-bit
   arm may take the `hc_ffn_down` share on its own (2026-12-07).
+  2026-12-07, night: it did not. The BF16 hc planes on the bf16 tensor gemm at prefill
+  measured +4.3% (2884 against 2767 tok/s) and turned replay step 114 hard, so they sit
+  behind `XWEN_HC_BF16_PREFILL=1`, off. This item needs a precision study before any plane moves
+  ([record](docs/records/qwen4-35b-hc-gate.md), "The first version, and step 114").
   [Record](docs/records/qwen4-35b-perf-baseline.md), "Prefill budget at 3851 tokens".
   From: Qwen4-35B-A3B perf baseline (2026-12-07).
 
@@ -751,6 +746,9 @@ Three rows carry only an upper bound and are record lines, not items. The Front 
   2026-12-07, evening: unsloth re-converted (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB);
   its table reads 1.51-1.63x on the new head against 1.31-1.34x on the old (B200, Q4), so
   est. +35-50% here. Promoted to the Front. [Baseline](docs/records/qwen4-35b-perf-baseline.md).
+  2026-12-07, night: the owner decided the sidecar is ggml-org's ONLY ("ggml throughout"),
+  so unsloth's file is not registered and not measured. First step: check ggml-org for the
+  12-07 head; build against its current sidecar meanwhile and refit when it lands.
   [Decisions](docs/decisions/qwen4.md), "There is no drafting on Qwen4-35B-A3B yet".
   From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
 

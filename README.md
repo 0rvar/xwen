@@ -253,9 +253,10 @@ disagree does not load. Every prompt carries a reasoning-effort line, and
 `--reasoning-effort` takes `low`, `high` (the default) or `xhigh` on it. Naming a level
 turns thinking on; `--no-think` turns it off and cannot be combined with a level.
 Upstream ships MTP drafter sidecars for it and none is wired, so it decodes plain:
-76.3-76.6 tok/s at a 596-token context and 72.5-72.6 at 3851, with prefill at 2776-2792
-tok/s at 3851 tokens and 848 at 258,057 (2026-12-07, `pmset -g` reading
-`lowpowermode 2`; `docs/perf-state.md` has the rest).
+85.6 tok/s at a 596-token context and 81.1 at 3851 since the fused hyper-connection gate
+(77.3 and 73.6 before it, in the same rounds), with prefill at 2776-2792 tok/s at 3851
+tokens and 848 at 258,057 (2026-12-07, `pmset -g` reading `lowpowermode 2`;
+`docs/perf-state.md` has the rest).
 
 **One entry is not a language model at all** (2026-09-07): the Z-Image-Turbo diffusion
 pipeline, which is what `xwen image` runs. Qwen-Image 2.1 joined it on 2026-09-21, on the

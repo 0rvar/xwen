@@ -43,7 +43,8 @@ reasoning behind the choice that produced it lives in [decisions](decisions.md).
 | Qwen3.8-27B | prefill | no figure of its own; it runs the dense 27B graph | | |
 | Flint | plain decode, short / @3654 / @38,024 | 122.7-134.1 / 121.0-127.0 / 77.6-94.4 tok/s; detail below, "Flint, a design target with no figure yet" | 2026-10-26, 91ef40a, shared machine | `lowpowermode         2` |
 | Flint | prefill @3654 / @38,024 | 2817-2891 / 1067-1415 tok/s (chunk 2048) | 2026-10-26, 91ef40a, shared machine | `lowpowermode         2` |
-| Qwen4-35B-A3B | plain decode @596 / @3851 / @131,411 | 76.3-76.6 / 72.5-72.6 / 69.8 tok/s; detail below, "Qwen4-35B-A3B, a design target with no figure yet" | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
+| Qwen4-35B-A3B | plain decode @596 / @3851 | 85.6 / 81.1 tok/s, against 77.3 / 73.6 for 0cd7a8b in the same rounds (+10.7% / +10.2%); detail below, "Qwen4-35B-A3B, a design target with no figure yet" | 2026-12-07, 4597170 | `lowpowermode         2` |
+| Qwen4-35B-A3B | plain decode @131,411, before the fused hc gate | 69.8 tok/s, not re-measured on 4597170 | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
 | Qwen4-35B-A3B | prefill @880 / @3851 / @131,411 | 2681-2695 / 2776-2792 / 1018 tok/s (chunk 2048) | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
 | Qwen3.8-Flash-Next | plain decode @596 | 52.9 tok/s | 2026-09-06, 24c4069; its `XWEN_ROUTER_MV_CLASSIC` arm read 50.5 in the same rounds, so +4.8%, ahead in all three | not recorded |
 | Qwen3.8-Flash-Next | plain decode by context | 46 tok/s below the 2048 indexer budget, 44-45 at 3.8k-32k | 2026-08-30, after the QSA block-key cache, fused gather and device-side selection | `powermode 0` |
@@ -552,6 +553,28 @@ renamed. Qwen4-35B-A3B at Q8_0 is a tok/s target as of 2026-12-07 (decisions.md
 There is no drafter wired, so every row is plain decode. Method, raw rounds and the
 profile are in [records/qwen4-35b-perf-baseline.md](records/qwen4-35b-perf-baseline.md).
 
+**Current decode, since the fused hyper-connection gate
+([4597170](https://github.com/0rvar/xwen/commit/4597170), 2026-12-07).** Pinned
+binaries, three interleaved rounds, `pmset -g` reading ` lowpowermode         2` on all
+30 rows. Read each figure against the baseline arm of its own session, which is the
+second column and not the baseline table below.
+
+| Figure | 4597170, median and every run | 0cd7a8b in the same rounds |
+| --- | --- | --- |
+| plain decode at 596 tokens, 256 tokens | **85.6 tok/s** (85.7, 85.5, 85.5, 85.6) | 77.3 (76.2, 77.3, 77.2, 77.3, 77.3) |
+| plain decode at 3851 tokens, 256 tokens | **81.1 tok/s** (81.1, 81.1, 81.2, 80.5) | 73.6 (73.6, 73.6, 73.7, 73.6, 73.5) |
+| prefill @3851 | 2767 tok/s, unchanged and bit-identical | 2765 |
+| dispatches per token at 596 | 977 | 1294 |
+
+All 81 hyper-connection gates of a token take the fused decode gate now, and the BF16
+planes are read as 16-bit at decode. Prefill is the exact path it was. Memory did not go
+down: the f32 copies stay for prefill and the BF16 planes add 0.34 GB of mapped pages by
+arithmetic, a delta the footprint counter cannot see and nobody measured. The long
+context rows below were not re-measured.
+[Record](records/qwen4-35b-hc-gate.md).
+
+The baseline, 0cd7a8b:
+
 | Figure | Value, range over rounds | Rounds |
 | --- | --- | --- |
 | plain decode at 596 tokens, 256 tokens | 76.3-76.6 tok/s | 4 |
@@ -599,7 +622,19 @@ How to read the rows:
   2230-2391, 4096 2439-2617), and the taper past 49,152 costs nothing measurable at 64k
   (decisions.md "The Q8_0 head and a per-checkpoint prefill chunk are REFUTED as levers").
 
-**Decode ceiling.** A token reads **4.13 GB of weights** by the tensor table plus about
+**Where decode stands after the fused gate.** The token reads 3.90 GB of weights now,
+the hyper-connection planes being 16-bit at decode, so the ceiling that applies is the
+**141-148 tok/s** estimate below and decode runs at 58-61% of it. Of the 11.68 ms token
+at 596 tokens, bytes are 6.7-7.1 ms. The hyper-connection path is down from 567
+launches and about 4.6 ms of profiled GPU time to 243 launches and 2.25 ms, against
+0.95 ms for its bytes: its planes are 2.2-4.2 MB and latency-bound at 165-380 GB/s in
+the fused kernels, which is why the gate gave +11% and not the +24-30% estimated. The
+rest of the gap is as the baseline paragraph below has it: the experts at 407 GB/s and
+the GDN and attention gemvs at 467 (upper bounds 0.7 and 0.5 ms), three low-occupancy
+kernels (1.15 ms of GPU time for under 110 MB) and the launch gaps of about 730 other
+dispatches.
+
+**Decode ceiling, as the baseline measured it on 0cd7a8b.** A token reads **4.13 GB of weights** by the tensor table plus about
 0.1 GB of state and KV. The streaming rate that session was 548-578 GB/s, so bytes are
 7.3-7.7 ms of the 13.07 ms token and the bytes-only ceiling is **130-137 tok/s**. Decode
 runs at 56-59% of it. The largest byte class is the FFN-side hyper-connection planes,
@@ -631,6 +666,9 @@ The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
 Narrative, protocol and the tables that produced these figures live in the log and its
 records, not here:
 
+- [records/qwen4-35b-hc-gate.md](records/qwen4-35b-hc-gate.md), the 2026-12-07 fused
+  hyper-connection decode gate on Qwen4-35B-A3B: the A/B, why it gave +11% and not the
+  estimate, and the prefill precision change that did not ship.
 - [records/qwen4-35b-perf-baseline.md](records/qwen4-35b-perf-baseline.md), the
   2026-12-07 first figures, both budgets and the ranked levers for Qwen4-35B-A3B.
 - [records/zimage-perf.md](records/zimage-perf.md), the 2026-09-07 tensor-gemm arc and the

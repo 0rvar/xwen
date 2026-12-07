@@ -3310,6 +3310,26 @@ blocks use of the feature; item (a) is the one with a known trigger.
   [Record](records/qwen4-35b-correctness.md), "The slow-path planes".
   From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
 
+[Shipped 2026-12-07 (4597170), moved verbatim: the fused decode gate runs on all 81 gates of a token, with a 256-run thread partition and BF16 kernels, and decode went from 77.3 to 85.6 tok/s at 596 tokens and from 73.6 to 81.1 at 3851, +10.7% and +10.2% where the item estimated +24-30% (log.md "Qwen4-35B-A3B's fused hyper-connection gate"; record docs/records/qwen4-35b-hc-gate.md). The open remainder is the PREFILL half: the BF16 planes on the tensor gemm were measured at +4.3% and refused as a default, and live as a dated line on TODO.md "Qwen4-35B-A3B prefill runs three gemm classes on candle's f32 steel gemm, not the tensor gemm".]
+
+- [x] [measured] **Qwen4-35B-A3B's FFN-side hyper-connection planes are BF16 and miss the fused gate.**
+  `hc_ffn_down` and `hc_ffn_up` on all 40 layers and the tail's `output_hc_down/up` are
+  BF16 in this file, 4 MiB each, where the attention-side pair is Q8_0. The fused decode
+  gate (`hc_gate_fused_supported`) and the prefill dense gemm take Q8_0 and the K quants,
+  so by reading the predicates 41 of 81 hc reads per token run the split path on candle's
+  `QMatMul`. On Flash-Next the fused gate was worth +9% decode over 96 gates. Not
+  profiled here. The choices are a BF16 arm of the fused gate and gemm, or converting the
+  planes at load to a dtype the kernels take (f16 loses nothing a bf16 plane holds only
+  if the values fit; check the range first). The profile in the item above prices it.
+  2026-12-07, later: it is the WHOLE gate. `hc_gate_fused_supported` wants a carrier of
+  160-block passes and this model's is 256, so all 81 reads a token run split, Q8_0 pair
+  included, under a dump that says `"hc_gate":"fused"`; tile 256 first, then the BF16 arm.
+  Priced 2026-12-07: hc is 567 of 1294 dispatches and ~4.6 ms of GPU time for 1.5 ms of
+  bytes, the BF16 planes read as f32 (671 MB a token). Est. -2.5 to -3.0 ms, 95-99 tok/s;
+  the 16-bit planes alone -0.6 ms. In flight. [Baseline](records/qwen4-35b-perf-baseline.md).
+  [Record](records/qwen4-35b-correctness.md), "The slow-path planes".
+  From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
+
 ## Qwen4-35B-A3B perf baseline (2026-12-07)
 
 [Opened 2026-12-07 by the first pinned figures and the decode and prefill profile of Qwen4-35B-A3B at 0cd7a8b (log.md "Qwen4-35B-A3B's first figures"; records/qwen4-35b-perf-baseline.md). Nothing has closed under it yet; its open items are the three low-occupancy decode kernels in TODO.md "Decode performance" and the candle f32 gemms and the strided copies in "Prefill performance". The levers it priced on items older than itself are dated lines there: the hyper-connection gate, MTP drafting and the prefill flash kernel.]

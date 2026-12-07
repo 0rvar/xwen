@@ -4,6 +4,23 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-07 — Qwen4-35B-A3B's fused hyper-connection gate: decode 77.3 to 85.6 tok/s at 596 tokens
+
+[4597170](https://github.com/0rvar/xwen/commit/4597170). The fused decode gate never ran
+on this checkpoint: its thread partition was fitted to Flash-Next's 320-run carrier and
+this one is 256, and the FFN-side planes are BF16. All 81 gates of a token fuse now.
+Pinned binaries, three interleaved rounds, `pmset -g` reading
+` lowpowermode         2`: decode 77.3 to 85.6 tok/s at 596 tokens (+10.7%) and 73.6 to
+81.1 at 3851 (+10.2%), dispatches per token 1294 to 977. That is under the +24-30%
+estimated, the planes being small enough to be latency-bound in the fused kernels.
+Prefill is bit-identical to 0cd7a8b: the first tree also put the BF16 planes on the
+tensor gemm at prefill, which bought +4.3% and turned replay step 114 of `long-mixed`
+hard, so that half stays behind `XWEN_HC_BF16_PREFILL=1`. The replay gate passes with no
+hard step, 25 against 23, and records the top 20 on this model now. No memory was saved.
+Five reviewers read it. The owner also decided the MTP sidecar comes from ggml-org only.
+[Record](records/qwen4-35b-hc-gate.md), [figures](perf-state.md),
+[decisions](decisions/qwen4.md).
+
 ## 2026-12-07 — Qwen4-35B-A3B's first figures: 76.3-76.6 tok/s decode, 2776-2792 prefill at 3851
 
 Measurement only, on a pinned build of
