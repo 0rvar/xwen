@@ -231,6 +231,14 @@ into the shared-expert kernel, estimated at 1.5% and not promoted: plain decode 
 model is near what small kernel work gives and MTP drafting at 2 is the lever. Nothing
 is promoted into the freed place. The Front is nine.]
 
+[Amended 2026-12-08, after prefill attention moved to a tensor kernel on the qwen4exp
+checkpoints (log.md "Qwen4 prefill attention on a Metal-4 tensor kernel"): the flash
+kernel item at 8 shipped in part, +10.0% of prefill at 3851 tokens on Qwen4-35B-A3B
+rising to +33.1% at 65k by paired A/B, and moved to the archive. Its remainder keeps
+place 8 under a new title: the 3.6 and 3.8 graphs share the block and stay on steel
+until their parity gate runs. The candle-gemm item under "Prefill performance" carries
+a dated line on how its precision study has to be graded. The Front is nine.]
+
 1. **Drafting reads below plain on the 35B-A3B after the router gemv** (Drafting, measured): the default path of the 35B loses 8% at 1k tokens deepening to 37% at 16k, and 4% on a 256-token code prompt, in two independent measurements; the retune sweep either refits `p_min`/depth or flips the default off, and either way is worth more than any entry below
 2. **MTP drafting for Qwen4-35B-A3B on the qwen4exp trunk** (Drafting, unpriced): the largest estimate on the model, +20% on the head ggml-org ships today (llama.cpp's M5 figure) and +35-50% on Qwen's 12-07 head by unsloth's own table, under a plain decode of 85.6 tok/s; the sidecar is ggml-org's alone by the owner's decision and its re-conversion is pending, the head graph and the qwen4exp tap contract do not exist, and 35B-A3B drafting reading below plain is the counter-evidence
 3. **Threadgroup-count-against-bytes audit of every decode dispatch** (Decode performance, unpriced): the instrument that would have found the router gemv (+10.3% on the 35B, +4.8% on Flash-Next); occupancy is the third decode cost class and nothing else names the next lever
@@ -238,7 +246,7 @@ is promoted into the freed place. The Front is nine.]
 5. **Expert gemm efficiency: 14-43% of wall, bracketed by two in-situ A/Bs** (Prefill performance, measured): prefill runs at ~45% of its ~2500 tok/s gemm-only ceiling and 38% of its wall is unpriced; pricing it is an hour and decides the second prefill lever
 6. **Hyper-connection activation traffic: ~8% of wall estimated** (Prefill performance, measured): 0.39 s of 3.4 s prefill wall (11.3%) by the probe, and the whole-gate fusion is the kernel work the decode gate already shipped
 7. **Reduce candle's CPU-side locking per dispatch** (Research candidates, measured): 1740 dispatches x 2.4 us is ~4.2 ms of a 19-21 ms token and it attacks the floor every fusion here buys against; the first step is a cheap CPU-vs-wall read
-8. **Prefill runs candle sdpa with a materialized mask, not the vendored flash kernel** (Prefill performance, measured): attention is 77-81% of the 35B's 128k prefill (156-161 s of 200) and roughly a third of Flash-Next's after the sparse tiles, the largest measured prefill bounty on the ledger; a flash kernel at head dim 256 is the lever on both
+8. **The 3.6 and 3.8 graphs still prefill attention on candle's steel kernel with a materialized mask** (Prefill performance, measured): attention is 77-81% of the 35B's 128k prefill (156-161 s of 200) on steel, and the head-256 tensor kernel that replaces it shipped for the qwen4exp checkpoints at +10% to +33% of prefill; opening it is one predicate plus the parity gate with the 3.6 files cached
 9. **A time-per-image figure for Qwen-Image 2.1** (Image generation, small): perf-state.md has the section and no figure, every timing so far being low power mode on an unpinned build; the owner is rendering with the model, the direct-conv arm it waited on landed in 1e028be, and an hour with a pinned binary settles how much of the 5.3-6.1 s a step at 1024x1024 is the power mode
 
 ## Decode performance
@@ -541,6 +549,9 @@ is promoted into the freed place. The Front is nine.]
   measured +4.3% (2884 against 2767 tok/s) and turned replay step 114 hard, so they sit
   behind `XWEN_HC_BF16_PREFILL=1`, off. This item needs a precision study before any plane moves
   ([record](docs/records/qwen4-35b-hc-gate.md), "The first version, and step 114").
+  2026-12-08: mean KL against the oracle cannot rank the planes here, the oracle being
+  0.0074-0.0097 from itself; grade each by the gate's hard rule and a host reference on
+  captured inputs ([record](docs/records/qwen4-35b-prefill-attention.md), "The precision question").
   [Record](docs/records/qwen4-35b-perf-baseline.md), "Prefill budget at 3851 tokens".
   From: Qwen4-35B-A3B perf baseline (2026-12-07).
 
@@ -554,23 +565,19 @@ is promoted into the freed place. The Front is nine.]
   [Record](docs/records/qwen4-35b-perf-baseline.md), "Prefill budget at 3851 tokens".
   From: Qwen4-35B-A3B perf baseline (2026-12-07).
 
-- [ ] [measured] **Prefill runs candle sdpa with a materialized mask, not the vendored
-  flash kernel.** `flash.metal` is compiled at `BD == 128` and Qwen 3.6 is head
-  dim 256, so the in-kernel mask path is unreachable and `model.rs` materializes
-  the `[1, n_head, seq, k_seq]` f16 mask on every prefill again — the allocation
-  laguna's flash path was written to avoid (1.5-2.3 GB at 4k on laguna's head
-  count; ~1/3 of that here with 16 heads). Either instantiate flash at BD 256 or
-  accept the mask. Pairs with P8.
-  Folded in 2026-09-06: a fused sigmoid-gate kernel at the attention gate site (~2-3
-  dispatches) rides along with the BD 256 flash instantiation; neither is sized against a
-  measured bounty ([record](docs/records/27b-prefill-residual.md)).
-  Priced 2026-09-06: the probe's new `sdpa` stage reads 156-161 s of the 35B's 200 s
-  128k prefill (77-81%) and ~90-100 s of Flash-Next's 288-307 s after the sparse tiles
-  ([record](docs/records/qsa-sparse-prefill.md)). Promoted to the Front the same day.
-  2026-12-07: on Qwen4-35B-A3B at 3851 tokens it is candle's steel attention, 193 ms of
-  1.387 s (12.9%, 20 dispatches at 9.6 ms); est. +10% there if a head-256 causal kernel
-  reaches the head-128 tensor kernel's 3.4x ([record](docs/records/qwen4-35b-perf-baseline.md)).
-  From: Deferred from the P2-P4 model-core retarget (2026-07-28).
+- [ ] [measured] **The 3.6 and 3.8 graphs still prefill attention on candle's steel kernel with a materialized mask.**
+  `flash_tc.metal` is the head-256 causal tensor kernel the flash item asked for, and
+  since 03325f1 the `qwen4exp` checkpoints prefill on it: +10.0% at 3851 tokens, +21.2%
+  at 16k and +33.1% at 65k on Qwen4-35B-A3B by paired A/B, with no per-head f16 mask
+  built. The 27B, the 35B-A3B and the 3.8-27B share the attention block and stay on
+  steel, where the probe read attention at 156-161 s of the 35B's 200 s 128k prefill
+  (77-81%, 2026-09-06). Opening the route is one predicate, `wants_tensor_prefill`.
+  What it needs is `bun scripts/parity-gate.ts` on both archs with the files cached,
+  the 3.6 files not being in the cache now, and a paired A/B at 4k and 128k. The fused
+  sigmoid-gate kernel at the attention gate site that rode with the flash item is
+  still unsized (2026-12-08).
+  [Record](docs/records/qwen4-35b-prefill-attention.md), "Not taken now".
+  From: Qwen4-35B-A3B prefill attention (2026-12-08).
 
 - [ ] [measured] **+350 to +560 µs/token of prefill cost lives OUTSIDE every measured stage, and it
   grows with prompt length.** Per-token wall goes 3023 → 3599 µs between the 880- and

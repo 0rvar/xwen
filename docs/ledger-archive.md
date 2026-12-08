@@ -557,6 +557,26 @@ serve batch + multi-checkpoint arc (2026-08-11)" below.
   double-digit on both checkpoints, so the memory is earning its keep; measure
   only if verify walks ever run concurrent per-seq in serve.
 
+[Shipped in part 2026-12-08 (03325f1), moved verbatim: a head-256 causal flash kernel on the Metal-4 tensor ops, `flash_tc.metal`, runs prefill attention on the `qwen4exp` checkpoints (Qwen4-35B-A3B and Flash-Next) with the mask read in the kernel and no per-head f16 mask built, +10.0% of prefill at 3851 tokens, +21.2% at 16k and +33.1% at 65k on Qwen4-35B-A3B by paired A/B (records/qwen4-35b-prefill-attention.md). It is not an instantiation of `flash.metal` at BD 256. The open remainder is the 3.6 and 3.8 graphs, which share the block and stay on steel with the materialized mask, and the unsized sigmoid-gate kernel: TODO.md "Prefill performance", «The 3.6 and 3.8 graphs still prefill attention on candle's steel kernel with a materialized mask».]
+
+- [x] [measured] **Prefill runs candle sdpa with a materialized mask, not the vendored
+  flash kernel.** `flash.metal` is compiled at `BD == 128` and Qwen 3.6 is head
+  dim 256, so the in-kernel mask path is unreachable and `model.rs` materializes
+  the `[1, n_head, seq, k_seq]` f16 mask on every prefill again — the allocation
+  laguna's flash path was written to avoid (1.5-2.3 GB at 4k on laguna's head
+  count; ~1/3 of that here with 16 heads). Either instantiate flash at BD 256 or
+  accept the mask. Pairs with P8.
+  Folded in 2026-09-06: a fused sigmoid-gate kernel at the attention gate site (~2-3
+  dispatches) rides along with the BD 256 flash instantiation; neither is sized against a
+  measured bounty ([record](records/27b-prefill-residual.md)).
+  Priced 2026-09-06: the probe's new `sdpa` stage reads 156-161 s of the 35B's 200 s
+  128k prefill (77-81%) and ~90-100 s of Flash-Next's 288-307 s after the sparse tiles
+  ([record](records/qsa-sparse-prefill.md)). Promoted to the Front the same day.
+  2026-12-07: on Qwen4-35B-A3B at 3851 tokens it is candle's steel attention, 193 ms of
+  1.387 s (12.9%, 20 dispatches at 9.6 ms); est. +10% there if a head-256 causal kernel
+  reaches the head-128 tensor kernel's 3.4x ([record](records/qwen4-35b-perf-baseline.md)).
+  From: Deferred from the P2-P4 model-core retarget (2026-07-28).
+
 ## Deferred from the sampler-tail pass (2026-07-28)
 
 - [x] **xwen's top-p convention follows candle, not llama.cpp.** RESOLVED
@@ -3353,6 +3373,10 @@ blocks use of the feature; item (a) is the one with a known trigger.
 ## Qwen4-35B-A3B decode kernels (2026-12-07)
 
 [Opened 2026-12-07 by the second lever of the Qwen4-35B-A3B perf arc, the router by counting and the Q8_0 row-group gather at 2d8529a (log.md "The MoE router by counting and a Q8_0 row-group gather"; records/qwen4-35b-decode-kernels.md). Nothing has closed under this title yet; its one open item is in TODO.md "Decode performance".]
+
+## Qwen4-35B-A3B prefill attention (2026-12-08)
+
+[Opened 2026-12-08 by the third lever of the Qwen4-35B-A3B perf arc, prefill attention on a Metal-4 tensor kernel at 03325f1 (log.md "Qwen4 prefill attention on a Metal-4 tensor kernel"; records/qwen4-35b-prefill-attention.md). Nothing has closed under this title yet; its one open item is in TODO.md "Prefill performance".]
 
 ## Retired: Image generation
 

@@ -839,6 +839,9 @@ figures and [records/qwen4-35b-hc-gate.md](docs/records/qwen4-35b-hc-gate.md) th
 perf lever, which did add a 256-run partition and BF16 kernels to the hyper-connection
 gate for it. [records/qwen4-35b-decode-kernels.md](docs/records/qwen4-35b-decode-kernels.md)
 is the second, the router by counting and a row-group kernel for its Q8_0 down gather.
+[records/qwen4-35b-prefill-attention.md](docs/records/qwen4-35b-prefill-attention.md)
+is the third and the first on prefill, a head-256 causal tensor kernel for full
+attention.
 Ground truth is llama.cpp `src/models/qwen4exp.cpp` at aace1f5 and the GGUF's own
 metadata and tensor table, in that order; transformers' `modular_qwen4_moe.py` is a thin
 subclass of `qwen4_exp` and is for intent.
@@ -932,6 +935,24 @@ The seams, so a change lands in one place:
   oracle, and the sparse-tile bitmap holds 65,536 blocks of 4 (`QSA_TILES_MAX_BLOCKS`),
   so a multi-token prefill chunk whose cache ends at 262,145 or later fails loudly with
   "blocks exceed the bitmap's 65536". Lifting the cap needs both (decisions/qwen4.md).
+- **Prefill attention is `src/ops/flash_tc.metal` / `flash_tc.rs` since 03325f1**,
+  `ops::flash_attn_causal_tensor` and `ops::flash_attn_tiles_tensor`: the head-256
+  causal and masked sibling of `flash_t.metal`, for a multi-row chunk on
+  `Arch::Qwen4Exp` (this model and Flash-Next) on the plain causal, selection and
+  sparse-tile routes. Decode never reaches it, and the 3.6 and 3.8 graphs stay on
+  candle's steel attention until their parity gate runs with the files cached
+  (`wants_tensor_prefill` is the predicate). Four things a change will break silently.
+  The kernel takes causality from the cache length and ignores the mask's values, so
+  the route opens only under a selection or a mask marked `PrefillMask::causal`; a
+  `from_raw` mask or none stays on steel, and MTP verify rows with non-causal masks
+  must stay there too. A selection plane's contract is "a set sign bit hides, nothing
+  is added", so -0.0 hides and a finite bias is a hard mask. The softmax weights are
+  rounded to half before the sum and before P V, as llama.cpp's tensor kernel does;
+  unrounded is 3 times less accurate on real inputs, and `relaxed_precision` false on
+  P V returns garbage in this kernel's form. And every check runs before
+  `cache.append`, so keep new ones there. `XWEN_ATTN_TENSOR_CLASSIC=1` is the steel
+  path (decisions.md "Prefill attention on the `qwen4exp` checkpoints runs on a
+  Metal-4 tensor kernel", [record](docs/records/qwen4-35b-prefill-attention.md)).
 - **The oracle is `reference/llama.cpp-qwen4` at aace1f5**, a third submodule so the
   other pins' floors never move; `bash scripts/build-llamacpp.sh
   reference/llama.cpp-qwen4` builds it. The check is `bun scripts/flashnext-replay.ts
@@ -997,6 +1018,12 @@ Traps that are silent:
   `XWEN_MV_ID_Q8_ROWS_CLASSIC=1` is different code at decode here: this file's Q8_0
   down gather is the only cached plane on the row-group kernel, which is bounded and
   not bitwise ([record](docs/records/qwen4-35b-decode-kernels.md)).
+  `XWEN_ATTN_TENSOR_CLASSIC=1` (03325f1) is different code at PREFILL here and on
+  Flash-Next, steel against the tensor kernel, bounded and not bitwise, and the same
+  code at decode. `XWEN_ATTN_F32=1` does NOT close the tensor route, so the replay
+  gate's usual control arm runs the same prefill attention kernel as the default; a
+  change to prefill attention also runs the gate with `--control
+  XWEN_ATTN_TENSOR_CLASSIC=1` (docs/parity.md "The Qwen4 track").
 - **The fused hyper-connection decode gate runs on all 81 gates since 4597170, and it
   is a second table row, not a general partition.** Until then it never ran here while
   the dump said `"hc_gate":"fused"`: the down kernel was fitted to Flash-Next's carrier
@@ -1021,6 +1048,15 @@ Traps that are silent:
   planes add 0.34 GB of mapped pages by arithmetic; and `XWEN_HC_BF16_CLASSIC=1` alone
   leaves the 40 Q8_0 gates fused (decisions.md "The hyper-connection prefill matmuls
   stay exact f32 on Qwen4-35B-A3B", [record](docs/records/qwen4-35b-hc-gate.md)).
+- **Mean KL against the Metal oracle does not rank kernels here.** llama.cpp with its
+  tensor kernels off is 0.0074 and 0.0097 from its own default at 3851 tokens, with six
+  hard positions, and every xwen arm sits inside that. Three attention kernels with
+  errors of 8e-5, 2.5e-4 and 2.8e-4 against an exact reference read mean KLs in no
+  such order. A first explanation of one such reading, "shared f16 accumulation", was
+  simply false. Grade a prefill precision change by the gate's hard rule and by a host
+  reference of the plane's own product on inputs captured from a real run
+  (decisions.md "Mean KL against the Metal oracle does not rank kernels on
+  Qwen4-35B-A3B").
 - **This checkpoint amplifies rounding, so a short replay count is noise.** Two xwen arms
   differ from each other by up to 2.3 logits on a top-5 token (a near-tie top-8 router
   flip, as on Flint), and a 64-step mismatch count swings by about 3 on rounding alone.
@@ -1140,7 +1176,9 @@ dense pair as last fitted: **27B 24.8-25.3 plain, 37.5-38.2 drafted on code**
 (2026-08-08), **3.8-27B 23.7-24.8 plain, 34.4-35.7 drafted on code** (2026-08-15).
 Prefill: **35B 3081-3090 at 3803 tokens** and **Flash-Next 1140 at 3851** (2026-08-30 and
 2026-09-05), **Flash-Next 428-456 at 131424** (2026-09-06, sparse-tile attention; 231 that
-morning), **Qwen4-35B-A3B 2776-2792 at 3851** and 1018 at 131,411 (2026-12-07), the dense **27B 702 at 880 tokens** (2026-07-29; recorded as "at 925" until
+morning), **Qwen4-35B-A3B 2776-2792 at 3851** and 1018 at 131,411 (2026-12-07; those are one lever old, 03325f1 putting prefill attention
+on a tensor kernel for +10.0% at 3851, +21.2% at 16k and +33.1% at 65k on top by paired
+A/B on a shared machine, relative only until a quiet re-measure), the dense **27B 702 at 880 tokens** (2026-07-29; recorded as "at 925" until
 2026-09-06, which is the bench fixture's NAME and not its token count). Read a drafted or an A/B figure
 only against the arm measured in its own session.
 

@@ -4,6 +4,25 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-08 — Qwen4 prefill attention on a Metal-4 tensor kernel: +10% at 3851 tokens, +21% at 16k, +33% at 65k
+
+[03325f1](https://github.com/0rvar/xwen/commit/03325f1). Full attention at prefill left
+candle's steel kernel for `flash_tc.metal`, a causal and masked head-256 kernel on the
+tensor ops, on the `qwen4exp` checkpoints only. Relative figures only, the machine
+being shared: paired ABBA quads on pinned binaries, `pmset -g` reading
+` lowpowermode         2`, against 2d8529a. Qwen4-35B-A3B prefill +10.0% at 3851
+tokens, +21.2% at 16,415 and +33.1% at 65,509. On inputs captured from a real prefill
+the kernel is 7e-5 to 9e-5 from an f64 reference where steel is 2.6e-4 to 3.0e-4. The
+first version read a higher mean KL against the oracle and the explanation given for it
+was wrong; review refuted it, the kernel now rounds the softmax weights to half as
+llama.cpp's does, and the oracle run against itself showed that mean KL at this scale
+does not rank kernels. The replay gate passes with no hard step against either control,
+25 against 23. One hard position on the 3851-token dump, 2400, which steel reads hard
+too. `XWEN_ATTN_TENSOR_CLASSIC=1` is the steel path, bit-identical. Two review rounds.
+The 3.6 and 3.8 graphs stay on steel. The absolute figures are due a quiet re-measure.
+[Record](records/qwen4-35b-prefill-attention.md), [figures](perf-state.md),
+[decisions](decisions.md).
+
 ## 2026-12-07 — The MoE router by counting and a Q8_0 row-group gather: Qwen4-35B-A3B decode +2.5%, Flint +2.9%
 
 [2d8529a](https://github.com/0rvar/xwen/commit/2d8529a). The router kernel picks its

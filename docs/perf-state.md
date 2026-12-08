@@ -47,6 +47,7 @@ reasoning behind the choice that produced it lives in [decisions](decisions.md).
 | Qwen4-35B-A3B | plain decode since 2d8529a, RELATIVE only | +2.5% @596 and +2.3% @3851 against 4597170 by paired A/B on a shared machine; no absolute figure, the row above is the last one measured and a quiet re-measure is due | 2026-12-07, 2d8529a | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode @131,411, before the fused hc gate | 69.8 tok/s, not re-measured on 4597170 | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
 | Qwen4-35B-A3B | prefill @880 / @3851 / @131,411 | 2681-2695 / 2776-2792 / 1018 tok/s (chunk 2048) | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
+| Qwen4-35B-A3B | prefill since 03325f1, RELATIVE only | +10.0% @3851, +21.2% @16,415 and +33.1% @65,509 against 2d8529a by paired A/B on a shared machine; no absolute figure, the row above is the last one measured and a quiet re-measure is due | 2026-12-08, 03325f1 | `lowpowermode         2` |
 | Qwen3.8-Flash-Next | plain decode @596 | 52.9 tok/s | 2026-09-06, 24c4069; its `XWEN_ROUTER_MV_CLASSIC` arm read 50.5 in the same rounds, so +4.8%, ahead in all three | not recorded |
 | Qwen3.8-Flash-Next | plain decode by context | 46 tok/s below the 2048 indexer budget, 44-45 at 3.8k-32k | 2026-08-30, after the QSA block-key cache, fused gather and device-side selection | `powermode 0` |
 | Qwen3.8-Flash-Next | plain decode, 2..8-token forwards | 149.7 tok/s at chunk 8, 108.9 at 4, 68.1 at 2; the `XWEN_HC_GATE_CLASSIC` arm read 93.2 / 69.5 / 38.6, so +57-76% | 2026-09-06, every forward forced to n tokens with `XWEN_PREFILL_CHUNK` | not recorded |
@@ -594,6 +595,27 @@ switch. Prefill is bit-identical at 3851 tokens. The Flint and Flash-Next rows i
 window: decode at 596 and 3851 on 2d8529a, and the long context rows, which predate the
 fused gate as well. [Record](records/qwen4-35b-decode-kernels.md).
 
+**Since prefill attention moved to the tensor kernel
+([03325f1](https://github.com/0rvar/xwen/commit/03325f1), 2026-12-08): relative
+figures only.** The machine was still shared, so this lever too was measured as paired
+differences. The prefill rows in the baseline table below are the last absolute
+measurement and are one lever behind. Pinned binaries, ABBA quads, chunk 2048,
+`pmset -g` reading ` lowpowermode         2`:
+
+| Prefill against 2d8529a | Route | Valid quads | Mean of the per-quad deltas | sd |
+| --- | --- | --- | --- | --- |
+| Qwen4-35B-A3B at 3851 tokens | causal and selection | 5 of 6 | **+10.0%** | 0.75 |
+| Qwen4-35B-A3B at 16,415 tokens | selection | 8 of 13 | **+21.2%** | 0.9 |
+| Qwen4-35B-A3B at 65,509 tokens | sparse tiles | 3 of 3 | **+33.1%** | 0.6 |
+
+Decode is unchanged by construction, a one-row call never reaching the kernel.
+Flash-Next takes the same kernel and was not re-measured on its final form; the first
+version read +10.0% at 3851 tokens on two valid quads, which is not a figure. Peak
+footprint beyond the mapped weights fell from 12.00 to 11.08 GB at 16k on the first
+version, the per-head f16 mask no longer being built. Due in a quiet window: prefill at
+3851, 16k, 65k and 131k on 03325f1, and Flash-Next's prefill at 3851 and 131k.
+[Record](records/qwen4-35b-prefill-attention.md).
+
 The baseline, 0cd7a8b:
 
 | Figure | Value, range over rounds | Rounds |
@@ -696,6 +718,22 @@ What is not: full attention on candle's steel kernel 13%, the GDN scan 11%, hc g
 10%, candle f32 gemms 10% and strided copies with broadcast multiplies 6%. Q8_0 costs
 the expert gemm 3% against Q4_K on gate/up and nothing on down, isolated.
 
+**What prefill fruit remains after 03325f1.** The shares above are the baseline's, at
+3851 tokens on 0cd7a8b, and were not re-profiled. Full attention was 193 ms of 1387
+there, 13%; the tensor kernel takes about two thirds of it away (4.2 to 4.3 ms a call
+against steel's 11.3 at 1803 rows over 3851 keys, 1.6 against 6.6 at 2048 over 2048), so
+by arithmetic from the kernel microbench, not from a new profile, attention is now a
+few percent of prefill at this length and the other rows each weigh about a tenth more
+than the list says. The kernel runs 21 to 25 TFLOP/s where its
+head-128 sibling does 45, so some attention time is still on the table: the oracle's
+accumulator layout is the unpriced candidate, about 2% at 3851 by arithmetic and more
+at 65k. What is left, in the baseline's order: the GDN scan 11%, hyper-connection glue
+10%, the candle f32 gemms 10% (est. +7%, behind a precision study), strided copies with
+broadcast multiplies 6% (est. +4.5%). The Mask/Sparse crossover at 49,152 keys was
+fitted on steel and is due a re-fit. The levers are in [TODO.md](../TODO.md)
+"Prefill performance". [Record](records/qwen4-35b-prefill-attention.md), "Not taken
+now".
+
 The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
 "Levers, ranked".
 
@@ -704,6 +742,10 @@ The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
 Narrative, protocol and the tables that produced these figures live in the log and its
 records, not here:
 
+- [records/qwen4-35b-prefill-attention.md](records/qwen4-35b-prefill-attention.md), the
+  2026-12-08 tensor kernel for prefill attention on the `qwen4exp` checkpoints: the
+  paired A/B under load, the precision experiments, and why mean KL does not rank
+  kernels on this checkpoint.
 - [records/qwen4-35b-decode-kernels.md](records/qwen4-35b-decode-kernels.md), the
   2026-12-07 router by counting and the Q8_0 row-group gather: the paired A/B under
   load, three candidates removed, and what is left on plain decode.

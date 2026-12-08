@@ -568,3 +568,24 @@ exclusion of wider rows rests on profiler readings, not an A/B. It sums in a dif
 order, so it is bounded and not bitwise, and `XWEN_MV_ID_Q8_ROWS_CLASSIC=1` is a real
 control arm (2d8529a, 2026-12-07,
 [record](../records/qwen4-35b-decode-kernels.md)).
+
+**Prefill attention on the `qwen4exp` checkpoints runs on a Metal-4 tensor kernel, and
+steel stays for every mask the kernel cannot vouch for.** `flash_tc.metal` is the
+head-256 causal sibling of `flash_t.metal`: Q K^T and P V through `matmul2d`, Q staged
+as half, K and V read from the cache as f16, scores and output f32, the softmax weights
+rounded to half before the sum and the product as llama.cpp's tensor kernel does. It
+takes causality from the cache length and reads the indexer's selection in place by
+sign byte, so the contract of a mask plane is "a set sign bit hides, nothing is added".
+Because the kernel derives causality itself, the route opens only under a selection or
+under a mask its constructor marked plain causal (`PrefillMask::causal`). A mask built
+by hand, or a multi-row call with none, stays on candle's steel attention, and so will
+MTP verify rows when they bring non-causal masks. Every check and the packing of a
+strided selection run before `cache.append`, so a refused call leaves the cache where
+it was. The scope is `Arch::Qwen4Exp` at head_dim 256. The 3.6 and 3.8 graphs share the
+block and stay on steel, not because the kernel is unfit for them but because their
+parity gate could not be run with the 3.6 files uncached; opening it is one predicate
+and that gate. Paired A/B under load on Qwen4-35B-A3B against 2d8529a: +10.0% of prefill
+at 3851 tokens, +21.2% at 16,415 and +33.1% at 65,509 on the sparse tiles.
+`XWEN_ATTN_TENSOR_CLASSIC=1` is the steel path, a real control arm, bounded and not
+bitwise. `XWEN_ATTN_F32` does not close the route
+(03325f1, 2026-12-08, [record](../records/qwen4-35b-prefill-attention.md)).

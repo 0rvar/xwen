@@ -266,3 +266,37 @@ caches and `--candidate KEY=VAL` sets switches on the candidate arm, which is ho
 opt-in is graded. The step that prompted it stayed hard at top-20, so the widening
 excused nothing; it made the refusal above a measured one
 (4597170, 2026-12-07, [record](../records/qwen4-35b-hc-gate.md)).
+
+**The tensor prefill attention ships as the default with one hard dump position.** The
+bar set for it was no hard step on the replay gate, no hard position on the
+per-position dump at 3851 tokens, and at least steel's accuracy against a host
+reference on real inputs. It meets the first and the third and misses the second by one
+position, 2400, read hard at 1.83. It ships anyway, on three measurements. Steel on
+2d8529a reads the same position hard at 1.54, so nothing regressed. The oracle
+disagrees with itself there: llama.cpp with `GGML_METAL_TENSOR_DISABLE=1` against its
+default reads 2400 as one of six hard positions, and against that oracle the shipped
+kernel has no hard position above the 2048 budget. And on q, k and v captured from
+layers 3 and 39 of the real run the kernel is 7e-5 to 9e-5 from an f64 reference where
+steel is 2.6e-4 to 3.0e-4. The alternatives were the first version, whose unrounded
+weights read zero hard positions and are 3 times less accurate, and an opt-in like
+`XWEN_HC_BF16_PREFILL`, which would have left +10 to +33% of prefill off. Choosing a
+less accurate kernel to satisfy a count of one was refused. The decision is the
+coordinator's and the owner may overrule it; the evidence that would change it is a
+hard step on the replay gate that follows `XWEN_ATTN_TENSOR_CLASSIC`, or a position
+that steel reads soft and this kernel hard on a second fixture
+(03325f1, 2026-12-08, [record](../records/qwen4-35b-prefill-attention.md)).
+
+**Mean KL against the Metal oracle does not rank kernels on Qwen4-35B-A3B.** The first
+version of the prefill attention kernel read a mean KL of 0.0090 below the 2048 budget
+where steel read 0.0060, and the explanation offered, that the oracle and steel share
+f16 accumulation, was false: both accumulate in f32, and the oracle ran a tensor kernel
+of the candidate's own kind. What the number measures was settled by running the oracle
+against itself with its tensor kernels off: 0.0074 and 0.0097 below and above the
+budget, with six hard positions. Every xwen arm sits inside that distance, and three
+attention kernels with errors of 8e-5, 2.5e-4 and 2.8e-4 against an exact reference
+read (0.0060, 0.0081), (0.0090, 0.0080) and (0.0060, 0.0070). So a mean KL difference
+of 0.003 here is rounding amplified by the checkpoint and says nothing about which
+kernel is closer to exact. A precision change at prefill is graded by the gate's hard
+rule and by a host reference of the plane's own product on inputs captured from a real
+run. This is the instrument the candle-gemm lever has to use
+(2026-12-08, [record](../records/qwen4-35b-prefill-attention.md)).
