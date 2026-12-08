@@ -589,3 +589,43 @@ at 3851 tokens, +21.2% at 16,415 and +33.1% at 65,509 on the sparse tiles.
 `XWEN_ATTN_TENSOR_CLASSIC=1` is the steel path, a real control arm, bounded and not
 bitwise. `XWEN_ATTN_F32` does not close the route
 (03325f1, 2026-12-08, [record](../records/qwen4-35b-prefill-attention.md)).
+
+**An f32 activation goes through the tensor gemm as two half terms where the plane
+needs f32 accuracy, and only where the load can prove the range.** `matmul2d` consumes
+an f32 operand at less than f16 precision, which is what made the one-term bf16 gemm
+3.5e-4 off an exact product on Qwen4-35B-A3B's hyper-connection planes.
+`bf16_split.metal` stages the activation as `hi = half(x)` and `lo = half(x - hi)`, an
+exact split in f32, and accumulates both products in f32, the high term first. That
+puts it at 1.9e-7 to 1.1e-6 against f64 on captured inputs, inside candle's f32 class
+and closer on every plane measured, for twice the product work on small planes. Half
+has a range and a floor, so the route is admitted per gate at load: a bound on the
+activations from the weights (computed in f64), a bound on the energy lost under
+half's floor, a valid RMS eps, and a refusal on anything non-finite. A gate that fails
+keeps candle's f32 matmul and the load prints a line. The order of the two
+accumulations is not principled; a second destination tensor for the low term would
+make it so and is not built. It runs above 32 rows on the 41 BF16 gates of
+Qwen4-35B-A3B and nowhere else. `XWEN_HC_BF16_SPLIT_CLASSIC=1` is the f32 path, a real
+control arm at prefill. The other tensor planes keep the one-term form and pass; this
+kernel is the instrument for one that does not
+(61c4c81, 2026-12-08, [record](../records/qwen4-35b-prefill-gemm-and-folds.md)).
+
+**Two prefill chains are folded into one kernel each, bitwise, and the reference arm
+keeps the chain.** `ops::qg_split` writes q and the output gate of the double-width
+`attn_q` in one pass, the gate already in the layout it is applied in, where
+`AttnBlock` made two strided copies and a permute. `ops::gated_residual_rows` computes
+`routed + sigmoid(gate) * shared` at the MoE tail in one pass with contraction and
+reassociation pinned off, where candle ran a broadcast multiply and an add. The first
+is a copy and the second rounds once per operation as the chain does, so both are
+bit-identical and their switches, `XWEN_ATTN_QG_SPLIT_CLASSIC=1` and
+`XWEN_MOE_SHEXP_ADD_CLASSIC=1`, are timing arms and not controls. The older
+`XWEN_ATTN_GLUE_CLASSIC` and `XWEN_MOE_GLUE_CLASSIC` close them too, so each still
+means "candle only" for its block. A block holding `ReferenceExperts` never takes the
+tail fold: the reference is the oracle the kernel is graded against. A source past the
+split kernel's 32-bit index keeps the copies, decided in the routing predicate and not
+after it. The blocks are shared, so the attention fold runs on the 3.6 and 3.8 graphs,
+Flash-Next, Qwen4-35B-A3B and the MTP head, and the tail fold wherever the shared
+expert is gated; Flint takes neither. Paired under load on Qwen4-35B-A3B: +4.9 to +6.7%
+of prefill at 3851 tokens and +4.2 to +5.7% at 16k. Held bitwise on Qwen4-35B-A3B at
+3851 tokens and on Qwen3.8-27B at 600; the 35B parity gate was not run, its file not
+being cached
+(96e45e7, 2026-12-08, [record](../records/qwen4-35b-prefill-gemm-and-folds.md)).

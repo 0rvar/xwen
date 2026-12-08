@@ -616,6 +616,28 @@ version, the per-head f16 mask no longer being built. Due in a quiet window: pre
 3851, 16k, 65k and 131k on 03325f1, and Flash-Next's prefill at 3851 and 131k.
 [Record](records/qwen4-35b-prefill-attention.md).
 
+**Since the split-activation gemm and the two folds
+([61c4c81](https://github.com/0rvar/xwen/commit/61c4c81),
+[96e45e7](https://github.com/0rvar/xwen/commit/96e45e7), 2026-12-08): relative figures
+only.** Same shared machine, same protocol: pinned binaries, ABBA quads kept when their
+anchors are within 1.5%, chunk 2048, `pmset -g` reading ` lowpowermode         2`.
+Ranges are over the valid quads:
+
+| Prefill on Qwen4-35B-A3B | Against | 3851 tokens | 16k tokens |
+| --- | --- | --- | --- |
+| B, split-activation gemm on the 41 BF16 gates | 03325f1 | **+1.9 to +2.9%** (5 quads) | +1.0 to +2.9% (6 quads, two rounds) |
+| C, `attn_q` split and shared-expert add folded | B | **+4.9 to +6.7%** (5 quads) | +4.2 to +5.7% (7 quads, two rounds) |
+| B and C together | 03325f1 | **+8.3 to +8.8%** (5 quads) | not run directly |
+
+By arithmetic and not by measurement, the three prefill levers compound to about +19%
+at 3851 tokens against 2d8529a (1.100 times 1.083 to 1.088). No pinned A/B spans all
+three, and the quiet re-measure is what turns that into a figure. Decode is unchanged
+by all three. C's folds run on the 3.6 and 3.8 graphs and on Flash-Next too, bitwise,
+and their prefill was not timed. Due in a quiet window, added to the list above:
+prefill at 3851 and 16k on 96e45e7, and one prefill row each on the 35B-A3B, the
+3.8-27B and Flash-Next, whose shared blocks changed.
+[Record](records/qwen4-35b-prefill-gemm-and-folds.md).
+
 The baseline, 0cd7a8b:
 
 | Figure | Value, range over rounds | Rounds |
@@ -734,6 +756,20 @@ fitted on steel and is due a re-fit. The levers are in [TODO.md](../TODO.md)
 "Prefill performance". [Record](records/qwen4-35b-prefill-attention.md), "Not taken
 now".
 
+**What prefill fruit remains after 96e45e7.** A profile taken on 03325f1 read a
+1205 ms prefill at 3851 tokens, profiled and therefore a ranking and not a figure. Two
+rows of the list above are spent. The strided copies and broadcast multiplies shipped
+as the two folds, and paid more than their estimate. The candle f32 gemms were worth
+about +2%, not +7%: the 70 ms the baseline read as the router projection was the BF16
+down gemm, which now runs the split-activation kernel, and what is left on candle is
+the router projection at 14 ms and the small GDN gemm at 5 ms, about 1.6% together and
+exact on purpose. What remains, largest first: the hyper-connection glue (norm_inject,
+mix, write), 141 ms of the 1205 and bandwidth-bound, which is the one row above 10%
+and is being priced as the next lever; the GDN scan; and the attention kernel's
+accumulator layout. Below the bar and recorded: down-plane geometry (perhaps 0.6%) and
+two remaining broadcast multiplies (6 ms).
+[Record](records/qwen4-35b-prefill-gemm-and-folds.md), "Lever D".
+
 The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
 "Levers, ranked".
 
@@ -742,6 +778,10 @@ The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
 Narrative, protocol and the tables that produced these figures live in the log and its
 records, not here:
 
+- [records/qwen4-35b-prefill-gemm-and-folds.md](records/qwen4-35b-prefill-gemm-and-folds.md),
+  the 2026-12-08 split-activation gemm for the BF16 hyper-connection planes and the two
+  exact folds: the paired A/B under load, the host-reference table, and the
+  nine-fixture noise floor of the replay gate's hard rule.
 - [records/qwen4-35b-prefill-attention.md](records/qwen4-35b-prefill-attention.md), the
   2026-12-08 tensor kernel for prefill attention on the `qwen4exp` checkpoints: the
   paired A/B under load, the precision experiments, and why mean KL does not rank

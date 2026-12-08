@@ -842,6 +842,9 @@ is the second, the router by counting and a row-group kernel for its Q8_0 down g
 [records/qwen4-35b-prefill-attention.md](docs/records/qwen4-35b-prefill-attention.md)
 is the third and the first on prefill, a head-256 causal tensor kernel for full
 attention.
+[records/qwen4-35b-prefill-gemm-and-folds.md](docs/records/qwen4-35b-prefill-gemm-and-folds.md)
+is the fourth and fifth: a split-activation gemm for the BF16 hyper-connection planes
+at prefill, and two exact folds in the shared attention and MoE blocks.
 Ground truth is llama.cpp `src/models/qwen4exp.cpp` at aace1f5 and the GGUF's own
 metadata and tensor table, in that order; transformers' `modular_qwen4_moe.py` is a thin
 subclass of `qwen4_exp` and is for intent.
@@ -953,6 +956,36 @@ The seams, so a change lands in one place:
   `cache.append`, so keep new ones there. `XWEN_ATTN_TENSOR_CLASSIC=1` is the steel
   path (decisions.md "Prefill attention on the `qwen4exp` checkpoints runs on a
   Metal-4 tensor kernel", [record](docs/records/qwen4-35b-prefill-attention.md)).
+- **The BF16 hyper-connection planes prefill on `src/ops/bf16_split.metal` since
+  61c4c81**, `ops::matmul_bf16_split`, above 32 rows on the 41 BF16 gates. It stages
+  the f32 activation as two half terms, `hi = half(x)` and `lo = half(x - hi)`, and
+  accumulates both products in f32, high term first, which keeps it in candle's f32
+  class against an exact product (1.9e-7 to 1.1e-6 on captured inputs). The admission
+  is per gate and at load, `activation_bounds` and `weight_floor_loss` in
+  `src/qwen4exp/hc.rs`: no activation can leave half of f16's range (bounds in f64,
+  503 and 3536 on the shipped file), the plane loses under 1e-7 of its energy to
+  half's floor, the RMS eps is positive and finite, and anything non-finite refuses. A
+  gate that fails keeps the f32 matmul and the load prints a line. Never loosen a
+  bound to make a gate fuse: an activation past it becomes infinity with no error. The
+  accumulation order was picked by the replay gate and is a selection on noise, not a
+  finding. Routing is one pure function with a table test; its own switch and
+  `XWEN_DENSE_MM_CLASSIC` close it, `XWEN_ATTN_MM_CLASSIC` does not (decisions.md "An
+  f32 activation goes through the tensor gemm as two half terms",
+  [record](docs/records/qwen4-35b-prefill-gemm-and-folds.md)).
+- **`ops::qg_split` and `ops::gated_residual_rows` are shared-block folds since
+  96e45e7**, and they are not Qwen4's alone. The first replaces the two strided copies
+  and the gate permute of the double-width `attn_q` on every graph that runs
+  `AttnBlock` at more than one row: the 3.6 and 3.8 files, Flash-Next, this model and
+  the 3.8 MTP head. The second is `routed + sigmoid(gate) * shared` at the MoE tail
+  wherever the shared expert is gated. Both are bitwise against the candle chains, the
+  second only because contraction and reassociation are pinned off in it. Two rules a
+  change will break silently: a block holding `ReferenceExperts` keeps candle's chain
+  at the tail, or the oracle and production share the kernel under test; and the older
+  `XWEN_ATTN_GLUE_CLASSIC` and `XWEN_MOE_GLUE_CLASSIC` must keep closing the folds, so
+  each still means "candle only" for its block. Flint takes neither. The 35B parity
+  gate has not been run on them, its file not being cached; Qwen3.8-27B is held
+  bitwise at 600 tokens (decisions.md "Two prefill chains are folded into one kernel
+  each", [record](docs/records/qwen4-35b-prefill-gemm-and-folds.md)).
 - **The oracle is `reference/llama.cpp-qwen4` at aace1f5**, a third submodule so the
   other pins' floors never move; `bash scripts/build-llamacpp.sh
   reference/llama.cpp-qwen4` builds it. The check is `bun scripts/flashnext-replay.ts
@@ -1024,6 +1057,13 @@ Traps that are silent:
   gate's usual control arm runs the same prefill attention kernel as the default; a
   change to prefill attention also runs the gate with `--control
   XWEN_ATTN_TENSOR_CLASSIC=1` (docs/parity.md "The Qwen4 track").
+  `XWEN_HC_BF16_SPLIT_CLASSIC=1` (61c4c81) is different code at PREFILL here, candle's
+  f32 matmul against the split-activation gemm on the 41 BF16 gates, bounded and not
+  bitwise, and the same code at decode and on every other checkpoint.
+  `XWEN_ATTN_QG_SPLIT_CLASSIC=1` and `XWEN_MOE_SHEXP_ADD_CLASSIC=1` (96e45e7) are
+  bit-identical on every checkpoint by construction, so they are timing arms and an
+  A/B with them proves nothing about output
+  ([record](docs/records/qwen4-35b-prefill-gemm-and-folds.md)).
 - **The fused hyper-connection decode gate runs on all 81 gates since 4597170, and it
   is a second table row, not a general partition.** Until then it never ran here while
   the dump said `"hc_gate":"fused"`: the down kernel was fitted to Flash-Next's carrier
@@ -1048,6 +1088,24 @@ Traps that are silent:
   planes add 0.34 GB of mapped pages by arithmetic; and `XWEN_HC_BF16_CLASSIC=1` alone
   leaves the 40 Q8_0 gates fused (decisions.md "The hyper-connection prefill matmuls
   stay exact f32 on Qwen4-35B-A3B", [record](docs/records/qwen4-35b-hc-gate.md)).
+  **Amended 2026-12-08 (61c4c81):** prefill no longer runs candle's f32 matmul on
+  these planes. It runs the split-activation gemm of `bf16_split.metal`, which is in
+  the f32 class against an exact product, so the heading's intent holds and its
+  letter does not. The damage in the one-term route was the f32 activation consumed
+  at reduced precision, not the weight. `XWEN_HC_BF16_PREFILL=1` is still the
+  one-term route, still off, and still not something to flip for speed: 3.5e-4 to
+  4.1e-4 off an exact product, one hard step over nine fixtures with the largest
+  margins measured. The f32 copies stay resident for the kill switch and for a gate
+  that fails its bound ([record](docs/records/qwen4-35b-prefill-gemm-and-folds.md)).
+- **One hard replay step is inside this checkpoint's noise, and the gate still fails
+  on it.** Over nine fixtures of 256 steps 03325f1 itself has one hard step, and two
+  accumulation orders of one kernel that agree to 1e-7 got opposite verdicts on
+  `code-short` step 87 under the `XWEN_ATTN_F32` control. The rule is unchanged, zero
+  hard steps. What follows a hard step on a precision change is a host reference of
+  the plane's own product on inputs captured from a real run, before anything is
+  refused or shipped on the count. Six extra fixtures exist under the arc's scratch
+  and are not committed; adopting them triples the gate's time (decisions.md "One
+  hard replay step over three fixtures is inside Qwen4-35B-A3B's noise floor").
 - **Mean KL against the Metal oracle does not rank kernels here.** llama.cpp with its
   tensor kernels off is 0.0074 and 0.0097 from its own default at 3851 tokens, with six
   hard positions, and every xwen arm sits inside that. Three attention kernels with
@@ -1178,7 +1236,7 @@ Prefill: **35B 3081-3090 at 3803 tokens** and **Flash-Next 1140 at 3851** (2026-
 2026-09-05), **Flash-Next 428-456 at 131424** (2026-09-06, sparse-tile attention; 231 that
 morning), **Qwen4-35B-A3B 2776-2792 at 3851** and 1018 at 131,411 (2026-12-07; those are one lever old, 03325f1 putting prefill attention
 on a tensor kernel for +10.0% at 3851, +21.2% at 16k and +33.1% at 65k on top by paired
-A/B on a shared machine, relative only until a quiet re-measure), the dense **27B 702 at 880 tokens** (2026-07-29; recorded as "at 925" until
+A/B on a shared machine, and 61c4c81 with 96e45e7 another +8.3 to +8.8% at 3851 on top of that, relative only until a quiet re-measure), the dense **27B 702 at 880 tokens** (2026-07-29; recorded as "at 925" until
 2026-09-06, which is the bench fixture's NAME and not its token count). Read a drafted or an A/B figure
 only against the arm measured in its own session.
 

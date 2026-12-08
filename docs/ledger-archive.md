@@ -3370,6 +3370,43 @@ blocks use of the feature; item (a) is the one with a known trigger.
   [Record](records/qwen4-35b-perf-baseline.md), "GPU time per kernel at decode".
   From: Qwen4-35B-A3B perf baseline (2026-12-07).
 
+[Shipped in part 2026-12-08 (61c4c81), moved verbatim: the BF16 hyper-connection down and up gemms left candle's f32 matmul for a split-activation tensor gemm, +1.9 to +2.9% of prefill at 3851 tokens on Qwen4-35B-A3B by paired A/B. The +7% estimate was a misattributed profile row: the 70 ms read as the router projection was the BF16 down gemm. What is left on candle is the router projection (14 ms of a 1205 ms profiled prefill) and the small GDN gemm (5 ms), about 1.6% together and exact on purpose, a router being where rounding flips an expert. That remainder is a record line with a reopen condition, not a ledger item (log.md "Qwen4 prefill: a split-activation gemm for the BF16 hyper-connection planes and two exact folds"; record docs/records/qwen4-35b-prefill-gemm-and-folds.md, "Not taken now").]
+
+- [x] [measured] **Qwen4-35B-A3B prefill runs three gemm classes on candle's f32 steel gemm, not the tensor gemm.**
+  At 3851 tokens on 0cd7a8b the profile reads 144 ms of 1.387 s (9.7%) in candle f32
+  gemms: `gemm_nt_f32_32_64` 70 ms, `gemm_nt_f32_64_64` 53 ms and `gemm_nn_f32` 21 ms. By
+  launch shape, and inferred rather than counted per plane, they are the router
+  projection, `hc_ffn_down` read as f32 and the beta/alpha projection. `ops::matmul_bf16`
+  is the Metal-4 tensor gemm and measured 2.4x over the same steel gemm on Z-Image, so
+  the estimate is -90 ms, +7% at 3851. Small to medium work. The risk is the router: its
+  weights are F32 and staging them as f16 moves top-8 routing near ties, on a checkpoint
+  that already amplifies rounding, so the router goes last and behind its own switch, and
+  the replay gate re-runs. First step: confirm the three plane attributions with the
+  duplicate-dispatch probe (`router_proj` read 0.004-0.02 s there, which disagrees with
+  70 ms and has to be settled before the router is touched). The fused hc gate's 16-bit
+  arm may take the `hc_ffn_down` share on its own (2026-12-07).
+  2026-12-07, night: it did not. The BF16 hc planes on the bf16 tensor gemm at prefill
+  measured +4.3% (2884 against 2767 tok/s) and turned replay step 114 hard, so they sit
+  behind `XWEN_HC_BF16_PREFILL=1`, off. This item needs a precision study before any plane moves
+  ([record](records/qwen4-35b-hc-gate.md), "The first version, and step 114").
+  2026-12-08: mean KL against the oracle cannot rank the planes here, the oracle being
+  0.0074-0.0097 from itself; grade each by the gate's hard rule and a host reference on
+  captured inputs ([record](records/qwen4-35b-prefill-attention.md), "The precision question").
+  [Record](records/qwen4-35b-perf-baseline.md), "Prefill budget at 3851 tokens".
+  From: Qwen4-35B-A3B perf baseline (2026-12-07).
+
+[Shipped 2026-12-08 (96e45e7), moved verbatim: the two largest sites were named and folded, `ops::qg_split` for the strided copies of the double-width `attn_q` and `ops::gated_residual_rows` for the broadcast multiply at the MoE tail, both bitwise, +4.9 to +6.7% of prefill at 3851 tokens and +4.2 to +5.7% at 16k on Qwen4-35B-A3B by paired A/B. Two broadcast multiplies remain at 6 ms, below the bar and a record line. Flash-Next's prefill was not re-read (log.md "Qwen4 prefill: a split-activation gemm for the BF16 hyper-connection planes and two exact folds"; record docs/records/qwen4-35b-prefill-gemm-and-folds.md).]
+
+- [x] [measured] **Qwen4-35B-A3B prefill spends 6% of its GPU time in strided copies and broadcast multiplies.**
+  At 3851 tokens on 0cd7a8b: `copy_f32_strided` 59 ms and `bmul_f32_rstrided` 34 ms, 93 ms
+  of 1.387 s (6.2%), candle glue between kernels. Which sites launch them is not
+  attributed; the profile keys on kernel and launch shape. Estimated -60 ms, +4.5%, if
+  two thirds fold into the neighbouring kernels, small to medium work and low risk. First
+  step: name the call sites with the dispatch counter, then fold the largest. Flash-Next
+  runs the same graph, so re-read its prefill after (2026-12-07).
+  [Record](records/qwen4-35b-perf-baseline.md), "Prefill budget at 3851 tokens".
+  From: Qwen4-35B-A3B perf baseline (2026-12-07).
+
 ## Qwen4-35B-A3B decode kernels (2026-12-07)
 
 [Opened 2026-12-07 by the second lever of the Qwen4-35B-A3B perf arc, the router by counting and the Q8_0 row-group gather at 2d8529a (log.md "The MoE router by counting and a Q8_0 row-group gather"; records/qwen4-35b-decode-kernels.md). Nothing has closed under this title yet; its one open item is in TODO.md "Decode performance".]

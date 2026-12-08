@@ -253,6 +253,48 @@ the measured candidate: the evidence that would change the default is the gate p
 with it on, or an exact kernel that reads the BF16 rows at prefill
 (4597170, 2026-12-07, [record](../records/qwen4-35b-hc-gate.md)).
 
+Amended 2026-12-08 (61c4c81): the second kind of evidence arrived. These planes now
+prefill on `bf16_split.metal`, a tensor gemm that stages the f32 activation as two half
+terms, and the paragraph's open question has its answer: the damage in the one-term
+route is not the weight, which converts to half exactly, but the f32 activation, which
+`matmul2d` consumes at reduced precision. Against an f64 host product on inputs
+captured from a real 3851-token prefill the one-term route is 3.5e-4 to 4.1e-4 off,
+candle's f32 matmul 2.5e-7 to 1.5e-6, and the split kernel in the order that ships
+1.9e-7 to 1.1e-6, closer than candle on all ten planes. So the planes are no longer on
+candle and are still in the f32 class, which is what "exact" was protecting. A gate
+takes the kernel only where the load proves from its weights that no activation leaves
+half of f16's range, that the plane loses under 1e-7 of its energy to half's floor, and
+that the RMS eps is positive and finite; otherwise it keeps the f32 matmul and the load
+says so. It buys +1.9 to +2.9% of prefill at 3851 tokens, paired under load, against
+the one-term route's +4.3%. `XWEN_HC_BF16_SPLIT_CLASSIC=1` is the f32 path,
+bit-identical to 03325f1. The one-term route stays refused and stays behind
+`XWEN_HC_BF16_PREFILL=1`, on the next paragraph's evidence
+([record](../records/qwen4-35b-prefill-gemm-and-folds.md)).
+
+**One hard replay step over three fixtures is inside Qwen4-35B-A3B's noise floor, and
+the gate's rule does not change.** The split kernel's two accumulation orders agree to
+about 1e-7, and one of them turned `code-short` step 87 hard under the `XWEN_ATTN_F32`
+control while the other passed. To price that, nine fixtures of 256 steps were graded
+under the `XWEN_ATTN_TENSOR_CLASSIC` control: the three committed ones and six new
+ones. 03325f1 itself is hard on one step of a new fixture (`wiki-late` 72, held by
+1.69, 1.05 and 1.60 logits). The split kernel has none in either order. The one-term
+route has one (`long-mixed` 117, held by 3.42, 2.92 and 2.29) and is off the trajectory
+on 70 steps against 62 to 64 for the other arms and 83 for the CPU witness. Three
+decisions follow, the coordinator's, which the owner may overrule. The split kernel
+ships with the order the gate passed, recorded as a selection on noise, and rests on
+the host reference, since the gate cannot tell it from the route it replaces. The
+one-term route stays off: it is 300 times less accurate against the host reference, its
+hard step is the larger miss and it reads +7% mean KL, though the count alone does not
+separate it from noise, and it would be worth about 2 more points of prefill. And the
+gate keeps its rule, zero hard steps, because a rule that fails on noise one time in a
+few is still the cheapest alarm there is; what changes is the reading. A hard step on
+this checkpoint is followed up with a host reference of the plane's own product on
+captured inputs before it refuses anything. The six extra fixtures are not committed;
+adopting them triples the gate's time. The evidence that would change the one-term
+decision is a host reference showing its error does not reach a decision on a wider
+fixture set, or the owner deciding the 2 points are worth it
+(2026-12-08, [record](../records/qwen4-35b-prefill-gemm-and-folds.md)).
+
 **The Qwen4 replay records the top 20 candidates on every arm, and no grading rule
 changed.** At top-5 a pick below fifth place has no gap in the oracle's, the witness's or
 the control arm's list, so the gate could only call it hard without saying by how much.

@@ -239,6 +239,17 @@ place 8 under a new title: the 3.6 and 3.8 graphs share the block and stay on st
 until their parity gate runs. The candle-gemm item under "Prefill performance" carries
 a dated line on how its precision study has to be graded. The Front is nine.]
 
+[Amended 2026-12-08, later, after the split-activation gemm and the two prefill folds
+on Qwen4-35B-A3B (log.md "Qwen4 prefill: a split-activation gemm for the BF16
+hyper-connection planes and two exact folds"): two area items under "Prefill
+performance" closed and moved to the archive. The strided copies and broadcast
+multiplies shipped as two bitwise folds at +4.9 to +6.7% of prefill at 3851 tokens,
+over their +4.5% estimate. The candle f32 gemms shipped in part at +1.9 to +2.9%: the
++7% estimate was a misattributed profile row, and what is left on candle, the router
+projection and the small GDN gemm, is about 1.6% and exact on purpose, so it is a
+record line and not an item. The hyper-connection traffic item at 6 carries a dated
+line with this model's price. Nothing is promoted. The Front is nine.]
+
 1. **Drafting reads below plain on the 35B-A3B after the router gemv** (Drafting, measured): the default path of the 35B loses 8% at 1k tokens deepening to 37% at 16k, and 4% on a 256-token code prompt, in two independent measurements; the retune sweep either refits `p_min`/depth or flips the default off, and either way is worth more than any entry below
 2. **MTP drafting for Qwen4-35B-A3B on the qwen4exp trunk** (Drafting, unpriced): the largest estimate on the model, +20% on the head ggml-org ships today (llama.cpp's M5 figure) and +35-50% on Qwen's 12-07 head by unsloth's own table, under a plain decode of 85.6 tok/s; the sidecar is ggml-org's alone by the owner's decision and its re-conversion is pending, the head graph and the qwen4exp tap contract do not exist, and 35B-A3B drafting reading below plain is the counter-evidence
 3. **Threadgroup-count-against-bytes audit of every decode dispatch** (Decode performance, unpriced): the instrument that would have found the router gemv (+10.3% on the 35B, +4.8% on Flash-Next); occupancy is the third decode cost class and nothing else names the next lever
@@ -522,6 +533,9 @@ a dated line on how its precision study has to be graded. The Front is nine.]
    read/written ~8-10 times per gate). Whole-gate fusion at prefill is the same kernel
    work as «Hyper-connection carrier: 672 dispatches/token (35% of all launches), the
    largest population» in "Decode performance", paid twice.
+    2026-12-08: on Qwen4-35B-A3B the same glue (norm_inject, mix, write) is 141 ms of a
+    1205 ms profiled prefill at 3851 tokens on 03325f1, bandwidth-bound, the largest row
+    left there ([record](docs/records/qwen4-35b-prefill-gemm-and-folds.md), "Lever D").
   From: Flash-Next perf ledger, re-ranked from the measured budgets (2026-09-05, step 4).
 
 - [ ] [measured] **GDN prefill (`mixer_delta`, ranked 2nd at 20% by the profiler, unpriced).** No
@@ -531,39 +545,6 @@ a dated line on how its precision study has to be graded. The Front is nine.]
    of the profiler's 20%. **MoE glue (router, activation, epilogue) is 0.40 s (11.5%)
    by the same probe and ranks above this item; the shared expert is 0.3% and drops off.**
   From: Flash-Next perf ledger, re-ranked from the measured budgets (2026-09-05, step 4).
-
-- [ ] [measured] **Qwen4-35B-A3B prefill runs three gemm classes on candle's f32 steel gemm, not the tensor gemm.**
-  At 3851 tokens on 0cd7a8b the profile reads 144 ms of 1.387 s (9.7%) in candle f32
-  gemms: `gemm_nt_f32_32_64` 70 ms, `gemm_nt_f32_64_64` 53 ms and `gemm_nn_f32` 21 ms. By
-  launch shape, and inferred rather than counted per plane, they are the router
-  projection, `hc_ffn_down` read as f32 and the beta/alpha projection. `ops::matmul_bf16`
-  is the Metal-4 tensor gemm and measured 2.4x over the same steel gemm on Z-Image, so
-  the estimate is -90 ms, +7% at 3851. Small to medium work. The risk is the router: its
-  weights are F32 and staging them as f16 moves top-8 routing near ties, on a checkpoint
-  that already amplifies rounding, so the router goes last and behind its own switch, and
-  the replay gate re-runs. First step: confirm the three plane attributions with the
-  duplicate-dispatch probe (`router_proj` read 0.004-0.02 s there, which disagrees with
-  70 ms and has to be settled before the router is touched). The fused hc gate's 16-bit
-  arm may take the `hc_ffn_down` share on its own (2026-12-07).
-  2026-12-07, night: it did not. The BF16 hc planes on the bf16 tensor gemm at prefill
-  measured +4.3% (2884 against 2767 tok/s) and turned replay step 114 hard, so they sit
-  behind `XWEN_HC_BF16_PREFILL=1`, off. This item needs a precision study before any plane moves
-  ([record](docs/records/qwen4-35b-hc-gate.md), "The first version, and step 114").
-  2026-12-08: mean KL against the oracle cannot rank the planes here, the oracle being
-  0.0074-0.0097 from itself; grade each by the gate's hard rule and a host reference on
-  captured inputs ([record](docs/records/qwen4-35b-prefill-attention.md), "The precision question").
-  [Record](docs/records/qwen4-35b-perf-baseline.md), "Prefill budget at 3851 tokens".
-  From: Qwen4-35B-A3B perf baseline (2026-12-07).
-
-- [ ] [measured] **Qwen4-35B-A3B prefill spends 6% of its GPU time in strided copies and broadcast multiplies.**
-  At 3851 tokens on 0cd7a8b: `copy_f32_strided` 59 ms and `bmul_f32_rstrided` 34 ms, 93 ms
-  of 1.387 s (6.2%), candle glue between kernels. Which sites launch them is not
-  attributed; the profile keys on kernel and launch shape. Estimated -60 ms, +4.5%, if
-  two thirds fold into the neighbouring kernels, small to medium work and low risk. First
-  step: name the call sites with the dispatch counter, then fold the largest. Flash-Next
-  runs the same graph, so re-read its prefill after (2026-12-07).
-  [Record](docs/records/qwen4-35b-perf-baseline.md), "Prefill budget at 3851 tokens".
-  From: Qwen4-35B-A3B perf baseline (2026-12-07).
 
 - [ ] [measured] **The 3.6 and 3.8 graphs still prefill attention on candle's steel kernel with a materialized mask.**
   `flash_tc.metal` is the head-256 causal tensor kernel the flash item asked for, and

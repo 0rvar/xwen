@@ -4,6 +4,26 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-08 — Qwen4 prefill: a split-activation gemm for the BF16 hyper-connection planes and two exact folds, +8.3 to +8.8% at 3851 tokens
+
+[61c4c81](https://github.com/0rvar/xwen/commit/61c4c81) and
+[96e45e7](https://github.com/0rvar/xwen/commit/96e45e7). Relative figures only, the
+machine being shared: paired ABBA quads on pinned binaries, `pmset -g` reading
+` lowpowermode         2`, against 03325f1. The 41 BF16 hyper-connection gates left
+candle's f32 matmul for `bf16_split.metal`, which stages the activation as two half
+terms: +1.9 to +2.9% at 3851 tokens, +1.0 to +2.9% at 16k. The refused one-term route's
+damage was the f32 activation consumed at reduced precision, not the weight, and the
+new kernel is closer to an f64 product than candle on all ten captured planes. A gate
+takes it only where the load proves its activations fit. `ops::qg_split` and
+`ops::gated_residual_rows` fold the `attn_q` split and the shared-expert add, bitwise:
++4.9 to +6.7% at 3851 on top, +4.2 to +5.7% at 16k. A nine-fixture experiment found a
+hard replay step on 03325f1 itself, so one hard step over three fixtures is inside this
+checkpoint's noise; the gate's rule is unchanged and `XWEN_HC_BF16_PREFILL=1` stays
+off. Three new switches. The gate passes with both controls, 24 against 23. The 35B
+parity gate was not run, its file not being cached. The absolute figures are due a
+quiet re-measure. [Record](records/qwen4-35b-prefill-gemm-and-folds.md),
+[figures](perf-state.md), [decisions](decisions.md).
+
 ## 2026-12-08 — Qwen4 prefill attention on a Metal-4 tensor kernel: +10% at 3851 tokens, +21% at 16k, +33% at 65k
 
 [03325f1](https://github.com/0rvar/xwen/commit/03325f1). Full attention at prefill left
