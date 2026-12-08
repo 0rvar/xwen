@@ -13,6 +13,7 @@ pub mod ref_qsa;
 pub mod hc;
 pub mod indexer;
 pub mod iq4nl;
+pub mod mtp;
 pub mod ple;
 pub mod stack;
 

@@ -43,5 +43,17 @@ clang++ -std=c++17 -O2 -o "$REPO/build/bin/llama-logits-all" "$SRC" \
   -L "$REPO/build/bin" -lllama -lggml -lggml-base \
   -Wl,-rpath,@loader_path
 
+# scripts/llama-mtp-logits.cpp is the oracle for the MTP draft heads: the target's
+# nextn hidden rows, and the head's logits and hidden for every row and chain step.
+# It is built only against a checkout whose API carries a state row per batch entry,
+# which the Qwen4 pin does and the two older pins do not.
+if grep -q llama_batch_ext_set_embd_state "$REPO/include/llama.h"; then
+  clang++ -std=c++17 -O2 -Wno-deprecated-declarations \
+    -o "$REPO/build/bin/llama-mtp-logits" "$SCRIPTS/llama-mtp-logits.cpp" \
+    -I "$REPO/include" -I "$REPO/ggml/include" \
+    -L "$REPO/build/bin" -lllama -lggml -lggml-base \
+    -Wl,-rpath,@loader_path
+fi
+
 echo
 echo "built binaries in $REPO/build/bin"

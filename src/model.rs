@@ -216,6 +216,13 @@ pub struct XwenModel {
     /// drained by `take_post_norm_hidden`. This is what the MTP head's `h` input
     /// is — NOT the pre-norm residual `spec_taps` carries.
     pub(crate) post_norm_hidden: Option<Tensor>,
+    /// Whether to retain the hyper-connection carrier for the `qwen4exp` MTP
+    /// draft head. Off by default, for the reason `keep_post_norm` is.
+    pub(crate) keep_carrier: bool,
+    /// The most recent forward's carrier `[seq, hc_count * hidden]` f32 as it
+    /// stands after the last layer and BEFORE the tail mixer, drained by
+    /// `take_carrier`. Only the `qwen4exp` stack sets it.
+    pub(crate) carrier: Option<Tensor>,
     /// Per-stage forward timing, present only under `XWEN_STACK_PROFILE`
     /// (`ops::stack_profile`). `None` — the normal case — costs one `Option`
     /// check per instrumented site; `Some` brackets every stage with device
@@ -513,6 +520,8 @@ impl XwenModel {
             spec_taps: Vec::new(),
             keep_post_norm: false,
             post_norm_hidden: None,
+            keep_carrier: false,
+            carrier: None,
             profile: crate::ops::stack_profile().then(crate::stack_profile::StackProfiler::new),
             _weights_mmap: Vec::new(),
             checkpoint,
@@ -783,6 +792,8 @@ impl XwenModel {
             spec_taps: Vec::new(),
             keep_post_norm: false,
             post_norm_hidden: None,
+            keep_carrier: false,
+            carrier: None,
             profile: crate::ops::stack_profile().then(crate::stack_profile::StackProfiler::new),
             _weights_mmap: gguf.mmap_sources(),
             checkpoint: gguf.checkpoint_id(),
@@ -1309,6 +1320,22 @@ impl XwenModel {
         self.post_norm_hidden.take()
     }
 
+    /// Retain the hyper-connection carrier on every forward, for the `qwen4exp`
+    /// MTP draft head. Its `h` input is the carrier BEFORE the tail mixer, all
+    /// `hc_count` streams of it, which is neither the tail mixer's output
+    /// ([`XwenModel::set_keep_post_norm`]) nor any layer tap.
+    pub fn set_keep_carrier(&mut self, on: bool) {
+        self.keep_carrier = on;
+        self.carrier = None;
+    }
+
+    /// Drain the most recent forward's carrier `[seq, hc_count * hidden]` f32,
+    /// or `None` if capture is off, no forward has run since it was armed, or
+    /// the architecture has no carrier.
+    pub fn take_carrier(&mut self) -> Option<Tensor> {
+        self.carrier.take()
+    }
+
     /// Reorder a forward's loop-captured spec taps into the configured order and
     /// stash them for `take_spec_taps`. No-op when taps are unset.
     fn publish_spec_taps(&mut self, captured: Vec<(usize, Tensor)>) {
@@ -1485,6 +1512,7 @@ impl XwenModel {
         self.taps.clear();
         self.spec_taps.clear();
         self.post_norm_hidden = None;
+        self.carrier = None;
         let hidden = hidden?.to_dtype(DType::BF16)?;
         Ok((hidden, ids.len()))
     }

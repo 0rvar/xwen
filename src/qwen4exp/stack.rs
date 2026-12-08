@@ -799,6 +799,11 @@ pub fn run_stack_hc(
     if model.tap_enabled {
         taps.push(("h_nextn".to_string(), stream.clone()));
     }
+    // What the MTP head reads as `h` (qwen4exp.cpp:565-568): this carrier, not
+    // the tail mixer's output below.
+    if model.keep_carrier {
+        model.carrier = Some(stream.clone());
+    }
 
     // The tail mixer replaces `output_norm`: same read path, no injection
     // head. [seq, hidden]. The last layer read it with its write-back; a
