@@ -1136,7 +1136,7 @@ impl XwenModel {
         let Some(host) = host else { return Ok(None) };
 
         crate::stack_profile::stage_begin(&mut self.profile, &self.device)?;
-        let mask = PrefillMask::from_host(host, n_head, &self.device)?;
+        let mask = PrefillMask::causal_from_host(host, n_head, &self.device)?;
         crate::stack_profile::stage_end(
             &mut self.profile,
             &self.device,

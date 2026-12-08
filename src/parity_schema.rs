@@ -139,7 +139,9 @@ pub struct ProvenanceField {
 /// counters and that no tier pins. `hc_gate_prefill`, `hc_bf16` and `hc_routes`
 /// (2026-12-07, the fused hc decode gate on Qwen4-35B-A3B) and `moe_router_sort`,
 /// `mv_id_q8_rows` and `decode_routes` (same day, the counting router and the
-/// q8_0 row-group gather). They were added without a version bump: a dump
+/// q8_0 row-group gather), and `attn_prefill` (2026-12-08, the cooperative-tensor
+/// prefill attention on the `qwen4exp` checkpoints, which the parity gate's
+/// checkpoints never take). They were added without a version bump: a dump
 /// lacking them is not stale for anything the gate grades. The router arms are
 /// bit-identical, and the row-group gather takes only q8_0 expert rows of at
 /// most 512 inputs, which neither gate checkpoint has and which the strict

@@ -147,6 +147,11 @@ const ATTN_DECODE_SOURCE: &str = include_str!("attn_decode.metal");
 /// library, compiled lazily on first dispatch, so `flash.metal` carries no
 /// Metal-4 dependency and a tensor-op compile problem breaks only this arm.
 const FLASH_T_SOURCE: &str = include_str!("flash_t.metal");
+
+/// Causal and masked flash attention at head_dim 256 on the Metal-4
+/// cooperative-tensor ops (`src/ops/flash_tc.metal`): the language models'
+/// full-attention prefill. Own library, compiled lazily on first dispatch.
+const FLASH_TC_SOURCE: &str = include_str!("flash_tc.metal");
 /// Vendored fused gated-DeltaNet kernels (conv+silu+state, beta/decay head,
 /// recurrent scan, gated output norm). Own library (no Metal-4 dependency).
 /// The conv and beta/decay kernels pin FP contraction/reassociation off at
@@ -410,6 +415,12 @@ pub(crate) fn attn_decode_pipeline(device: &Device, name: &str) -> Result<Comput
 /// cooperative-tensor ops). Its own library, compiled lazily on first dispatch.
 pub(crate) fn flash_t_pipeline(device: &Device, name: &str) -> Result<ComputePipeline> {
     compiled_pipeline(device, FLASH_T_SOURCE, "flash_t", name)
+}
+
+/// Pipeline for a `flash_tc.metal` kernel (causal and masked flash attention
+/// at head_dim 256 on the cooperative-tensor ops).
+pub(crate) fn flash_tc_pipeline(device: &Device, name: &str) -> Result<ComputePipeline> {
+    compiled_pipeline(device, FLASH_TC_SOURCE, "flash_tc", name)
 }
 
 /// Pipeline for a `delta.metal` kernel (vendored fused gated-DeltaNet ops).

@@ -373,6 +373,7 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
     let hc = hc_provenance(model);
     let (router_counting, router_network, q8_rows, q8_classic) = xwen::ops::decode_route_counts();
     let (router_tokens, router_sorted) = xwen::ops::router_arm_stats();
+    let (attn_tensor, attn_steel) = xwen::ops::attn_prefill_route_counts();
     Ok(json!({
         "schema_version": xwen::parity_schema::PROVENANCE_SCHEMA_VERSION,
         "moe_impl": moe_impl,
@@ -562,7 +563,21 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
         // Reference runner, or XWEN_MV_CLASSIC (candle's baked gather). NOT
         // bit-identical: the summation order differs.
         "mv_id_q8_rows": observed_arm(q8_rows, q8_classic, "rows", "classic"),
-        // The launch counts those two labels are derived from.
+        // OBSERVED from its own two call counters: the kernel a multi-row
+        // full-attention call took. "tensor" is the cooperative-tensor kernel
+        // of flash_tc.metal (the qwen4exp checkpoints), "steel" candle's sdpa
+        // (XWEN_ATTN_TENSOR_CLASSIC, the 3.6 and 3.8 graphs, a chunk whose
+        // mask is not the plain causal one; under XWEN_SDPA_F32 that is
+        // candle's f32 kernel on the dense and mask routes, which is what
+        // the `sdpa` field reports from the switch, while a sparse-tile
+        // chunk on steel stays f16 whatever that field says), and "none" means
+        // no such call ran: a single-token dump, or a checkpoint whose prefill
+        // attention is its own kernel (Flint, the dense Qwen3). NOT
+        // bit-identical: the two kernels round differently. XWEN_ATTN_F32
+        // changes the projection weights and not this route, so a dump under
+        // it still reads "tensor".
+        "attn_prefill": observed_arm(attn_tensor, attn_steel, "tensor", "steel"),
+        // The launch counts the two labels above are derived from.
         "decode_routes": json!({
             // Zero unless XWEN_MOE_ROUTER_ARM_STATS is set: tokens routed on
             // the counting arm, and how many of them fell to the network.

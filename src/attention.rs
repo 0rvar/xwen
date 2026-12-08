@@ -31,6 +31,11 @@ const Q8_DECODE_MAX_SEQ: usize = 8;
 pub struct PrefillMask {
     raw: Tensor,
     sdpa: Tensor,
+    /// Whether this is the plain causal mask of a chunk appended at the end
+    /// of the cache (`MaskKind::Full`), which a kernel that takes causality
+    /// from the cache length may stand in for. False for anything a caller
+    /// built through [`Self::from_raw`] or [`Self::from_host`].
+    causal: bool,
 }
 
 impl PrefillMask {
@@ -49,7 +54,21 @@ impl PrefillMask {
             Some(h) => h,
             None => return Ok(None),
         };
-        Ok(Some(Self::from_host(host, n_head, device)?))
+        let mut mask = Self::from_host(host, n_head, device)?;
+        mask.causal = kind == MaskKind::Full;
+        Ok(Some(mask))
+    }
+
+    /// [`Self::from_host`] for a host mask that `attn_mask_data` filled at
+    /// `MaskKind::Full`: the plain causal mask, marked as such.
+    pub(crate) fn causal_from_host(
+        host: crate::kv_cache::MaskHost,
+        n_head: usize,
+        device: &Device,
+    ) -> Result<Self> {
+        let mut mask = Self::from_host(host, n_head, device)?;
+        mask.causal = true;
+        Ok(mask)
     }
 
     /// The causal prefill mask built ON THE DEVICE, which is the shipped path.
@@ -94,7 +113,9 @@ impl PrefillMask {
         let neg = Tensor::full(f32::NEG_INFINITY, (1, 1), device)?.broadcast_as((seq, k_seq))?;
         let zero = Tensor::zeros((1, 1), DType::F32, device)?.broadcast_as((seq, k_seq))?;
         let raw = blocked.where_cond(&neg, &zero)?;
-        Ok(Some(Self::from_raw(raw, n_head)?))
+        let mut mask = Self::from_raw(raw, n_head)?;
+        mask.causal = true;
+        Ok(Some(mask))
     }
 
     /// The device half of `build`: upload an already-filled host mask and
@@ -134,7 +155,11 @@ impl PrefillMask {
             .to_dtype(DType::F16)?
             .contiguous()?
             .broadcast_as((1, n_head, s, kk))?;
-        Ok(Self { raw, sdpa })
+        Ok(Self {
+            raw,
+            sdpa,
+            causal: false,
+        })
     }
 }
 
@@ -305,6 +330,20 @@ pub struct AttnBlock {
     n_head: usize,
     n_kv_head: usize,
     head_dim: usize,
+    /// Whether a prefill chunk's attention runs on the cooperative-tensor
+    /// kernel (`ops::flash_attn_causal_tensor`) instead of candle's steel
+    /// attention. Set at load for the `qwen4exp` checkpoints, whose replay
+    /// gates grade it, unless `XWEN_ATTN_TENSOR_CLASSIC` or the f32 sdpa
+    /// experiment is on; the 3.6 and 3.8 graphs share this block and stay on
+    /// steel.
+    tensor_prefill: bool,
+}
+
+/// Whether a block of this config asks for the cooperative-tensor prefill
+/// kernel, before the kill switches: the `qwen4exp` graph at the head width
+/// the kernel is compiled for.
+fn wants_tensor_prefill(cfg: &XwenConfig) -> bool {
+    cfg.arch == crate::config::Arch::Qwen4Exp && cfg.head_dim == crate::ops::flash_tc::HEAD_DIM
 }
 
 impl AttnBlock {
@@ -331,6 +370,9 @@ impl AttnBlock {
             n_head: cfg.n_head(il),
             n_kv_head: cfg.n_kv_head,
             head_dim: cfg.head_dim,
+            tensor_prefill: wants_tensor_prefill(cfg)
+                && !crate::ops::attn_tensor_classic()
+                && !crate::ops::sdpa_f32(),
         })
     }
 
@@ -369,6 +411,7 @@ impl AttnBlock {
             n_head,
             n_kv_head,
             head_dim,
+            tensor_prefill: false,
         }
     }
 
@@ -512,6 +555,63 @@ impl AttnBlock {
         } else {
             v.to_dtype(DType::F16)?
         };
+        // The cooperative-tensor route for a prefill chunk: causality is
+        // arithmetic in the kernel and a selection arrives as the indexer's
+        // raw `[seq, K]` plane, so neither needs the per-head f16 mask the
+        // steel route materializes. The kernel takes causality from the
+        // cache length, so the route is open only where that is what the
+        // caller asked for: under a selection, which replaces the caller's
+        // mask on every route, or under a mask marked as the plain causal
+        // one. A mask built by hand, or no mask at all, stays on the route
+        // that reads it.
+        //
+        // Decided and validated here, BEFORE the chunk enters the cache: a
+        // call this route refuses leaves the cache as it found it.
+        let causal_or_selected = match qsa {
+            Some(QsaSelection::Mask(_) | QsaSelection::Sparse(_)) => true,
+            Some(QsaSelection::Rows(_)) => false,
+            Some(QsaSelection::Dense) | None => mask.is_some_and(|m| m.causal),
+        };
+        let tensor_route = self.tensor_prefill
+            && seq > 1
+            && causal_or_selected
+            && matches!(x_normed.device(), Device::Metal(_))
+            && cache.mask_kind() == crate::kv_cache::MaskKind::Full
+            && q.dtype() == DType::F32;
+        // The selection the kernel reads, packed: a broadcast or strided
+        // plane is materialized as the steel route's f16 copy materializes
+        // it, and the indexer's own contiguous plane is a handle clone.
+        let mut tensor_selection = None;
+        if tensor_route {
+            ensure!(
+                cache.len() == pos,
+                "the tensor prefill route takes causality from the cache length: a chunk at \
+                 position {pos} cannot follow a cache of {} keys",
+                cache.len()
+            );
+            match qsa {
+                Some(QsaSelection::Mask(m)) => {
+                    ensure!(
+                        m.dims() == [seq, pos + seq]
+                            && matches!(m.dtype(), DType::F32 | DType::F16),
+                        "the selection mask is {:?} {:?}, expected [{seq}, {}] f32 or f16",
+                        m.dims(),
+                        m.dtype(),
+                        pos + seq
+                    );
+                    tensor_selection = Some(m.contiguous()?);
+                }
+                Some(QsaSelection::Sparse(_)) => {}
+                _ => {
+                    let dims = mask.map(|m| m.raw.dims().to_vec());
+                    ensure!(
+                        dims.as_deref() == Some(&[seq, pos + seq]),
+                        "the causal mask is {dims:?}, not this chunk's [{seq}, {}]",
+                        pos + seq
+                    );
+                }
+            }
+        }
         let (k_all, v_all) = cache.append(&k16, &v16)?;
         let scale = 1.0f32 / (self.head_dim as f32).sqrt();
 
@@ -562,18 +662,24 @@ impl AttnBlock {
                     "QsaSelection::Mask is the prefill overlay; at seq 1 candle's vector sdpa \
                      ignores the mask and attends densely instead — use Rows"
                 );
-                Some(crate::ops::dup(crate::ops::DupStage::QsaMask, seq, || {
-                    PrefillMask::from_raw(m.clone(), self.n_head)
-                })?)
+                if tensor_route {
+                    None
+                } else {
+                    Some(crate::ops::dup(crate::ops::DupStage::QsaMask, seq, || {
+                        PrefillMask::from_raw(m.clone(), self.n_head)
+                    })?)
+                }
             }
             _ => None,
         };
         let mask = qsa_mask.as_ref().or(mask);
 
-        // Attention proper. The vendored flash kernel is NOT a route here: it is
-        // compiled at head dim 128 (flash.metal's `BD == 128`) and this
-        // architecture is 256, so prefill goes through candle's sdpa with the
-        // materialized mask that `model.rs` builds. Two routes remain:
+        // Attention proper. The vendored causal flash kernel is NOT a route
+        // here: it is compiled at head dim 128 (flash.metal's `BD == 128`) and
+        // this architecture is 256. A prefill chunk of a block that asked for it
+        // runs on the cooperative-tensor kernel (flash_tc.metal, the two
+        // `tensor_route` arms below); everything else goes through candle's
+        // sdpa with the materialized mask that `model.rs` builds, on two routes:
         //  - Metal: candle's sdpa (including XWEN_SDPA_F32), consuming the
         //    materialized f16 mask. On the fused-glue decode route the entry
         //    casts are folded away (q arrives f16 from rope) — bit-identical by
@@ -591,13 +697,39 @@ impl AttnBlock {
                 matches!(x_normed.device(), Device::Metal(_)),
                 "QsaSelection::Sparse is Metal-only"
             );
-            crate::ops::dup(crate::ops::DupStage::Sdpa, seq, || {
-                crate::ops::qsa_tiles::attend(&q, &k_all, &v_all, sp, scale, crate::ops::qsa_tile())
-            })?
+            let out = crate::ops::dup(crate::ops::DupStage::Sdpa, seq, || {
+                crate::ops::qsa_tiles::attend(
+                    &q,
+                    &k_all,
+                    &v_all,
+                    sp,
+                    scale,
+                    crate::ops::qsa_tile(),
+                    tensor_route,
+                )
+            })?;
+            crate::ops::count_attn_prefill(tensor_route);
+            out
+        } else if tensor_route {
+            let out = crate::ops::dup(crate::ops::DupStage::Sdpa, seq, || {
+                crate::ops::flash_attn_causal_tensor(
+                    &q,
+                    &k_all,
+                    &v_all,
+                    tensor_selection.as_ref(),
+                    scale,
+                )
+            })?;
+            crate::ops::count_attn_prefill(true);
+            out
         } else if matches!(x_normed.device(), Device::Metal(_)) {
-            crate::ops::dup(crate::ops::DupStage::Sdpa, seq, || {
+            let out = crate::ops::dup(crate::ops::DupStage::Sdpa, seq, || {
                 self.sdpa_attention(&q, &k_all, &v_all, mask.map(|m| &m.sdpa), scale)
-            })?
+            })?;
+            if seq > 1 {
+                crate::ops::count_attn_prefill(false);
+            }
+            out
         } else {
             self.manual_attention(&q, &k_all, &v_all, mask.map(|m| &m.raw), scale, seq)?
         }; // [n_head, seq, head_dim] f32 — except the fused-glue decode route,
@@ -1808,6 +1940,340 @@ mod tests {
                 "n {n}: the sparse route produced a non-finite value"
             );
         }
+    }
+
+    /// The cooperative-tensor prefill route against the steel route on the
+    /// same block, over the three shapes a `qwen4exp` chunk takes: a plain
+    /// causal chunk from zero, a chunk under the indexer's selection mask, and
+    /// the same selection through the sparse tiles, at the Qwen4 head counts
+    /// (16 query heads over 2). The two kernels round differently (steel
+    /// stores its output as half), so each pair agrees to f16 output
+    /// precision and is not bitwise equal, and this thread's route counters
+    /// say which one ran.
+    #[test]
+    fn tensor_prefill_route_tracks_the_steel_route() {
+        let dev = metal_device().unwrap();
+        let (n_head, n_kv_head, hd, hidden) = (16usize, 2usize, 256usize, 512usize);
+        let cfg = test_cfg(n_head, n_kv_head, hd, hidden, 64);
+        let rope = Arc::new(Rope::new(cfg.rope(), 4096, &dev).unwrap());
+        let w = raw_weights(n_head, n_kv_head, hd, hidden, &dev);
+        let steel = build_block(&w, &cfg, 0, rope.clone(), &dev, AttnWeights::DequantF32);
+        let mut tensor = build_block(&w, &cfg, 0, rope, &dev, AttnWeights::DequantF32);
+        assert!(
+            !steel.tensor_prefill,
+            "the test config is not a qwen4exp one"
+        );
+        tensor.tensor_prefill = true;
+
+        let (prefix, n, ratio, budget) = (2560usize, 203usize, 4usize, 256usize);
+        let n_kv = prefix + n;
+        let n_blocks = n_kv / ratio;
+        let x0 = dense(prefix, cfg.hidden, 95, &dev);
+        let x1 = dense(n, cfg.hidden, 96, &dev);
+        // `dense` is in [-0.5, 0): shifted positive so the scores differ and
+        // every query keeps its own blocks.
+        let scores = dense(n, n_blocks, 97, &dev).affine(1.0, 0.75).unwrap();
+        let (mask, blocks, nsel) =
+            crate::ops::qsa_select::select_mask_lists(&scores, prefix, ratio, budget / ratio)
+                .unwrap();
+        {
+            let rows: Vec<Vec<f32>> = mask.narrow(1, 0, prefix).unwrap().to_vec2().unwrap();
+            let differing = rows.windows(2).filter(|w| w[0] != w[1]).count();
+            assert!(
+                differing > n / 2,
+                "only {differing} of {n} neighbouring queries select different blocks"
+            );
+        }
+        let sparse = QsaSelection::Sparse(crate::ops::qsa_tiles::SparsePrefill {
+            mask: mask.clone(),
+            blocks,
+            nsel,
+            ratio,
+            n_blocks,
+        });
+        let selection = QsaSelection::Mask(mask);
+
+        // (first chunk, second chunk) of one run.
+        let run = |block: &AttnBlock, qsa: Option<&QsaSelection>| {
+            let mut cache = LayerCache::new(&cfg, 0, 4096, &dev).unwrap();
+            let host = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let m0 = block.prefill_mask(&cache, prefix, 0).unwrap();
+            let a = host(
+                block
+                    .forward(&x0, &mut cache, 0, m0.as_ref(), None)
+                    .unwrap(),
+            );
+            let m1 = block.prefill_mask(&cache, n, prefix).unwrap();
+            let b = host(
+                block
+                    .forward(&x1, &mut cache, prefix, m1.as_ref(), qsa)
+                    .unwrap(),
+            );
+            (a, b)
+        };
+        let max_diff = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0f32, f32::max)
+        };
+        // The bar is relative to the output's magnitude, at f16 output
+        // precision: the steel kernel stores its result as half.
+        let compare = |what: &str, got: &[f32], want: &[f32]| -> f32 {
+            let mag = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let err = max_diff(got, want);
+            println!("{what}: max abs diff {err:.4} on magnitude {mag:.1}");
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "{what}: non-finite output"
+            );
+            assert!(
+                err <= 1e-3 * mag,
+                "{what}: the tensor route is {err} from the steel route on values of magnitude {mag}"
+            );
+            assert!(err > 0.0, "{what}: the two routes must be different code");
+            err
+        };
+
+        let (t0, s0) = crate::ops::attn_prefill_route_counts_local();
+        let (steel_first, steel_causal) = run(&steel, None);
+        let (t1, s1) = crate::ops::attn_prefill_route_counts_local();
+        assert_eq!(
+            (t1, s1),
+            (t0, s0 + 2),
+            "the steel block runs two steel calls"
+        );
+        let (tensor_first, tensor_causal) = run(&tensor, None);
+        let (t2, s2) = crate::ops::attn_prefill_route_counts_local();
+        assert_eq!(
+            (t2, s2),
+            (t1 + 2, s1),
+            "the tensor block runs two tensor calls"
+        );
+        compare("causal chunk from zero", &tensor_first, &steel_first);
+        compare(
+            "causal chunk deep in the cache",
+            &tensor_causal,
+            &steel_causal,
+        );
+
+        let (_, steel_sel) = run(&steel, Some(&selection));
+        let (_, tensor_sel) = run(&tensor, Some(&selection));
+        let sel_err = compare("selection mask", &tensor_sel, &steel_sel);
+        // The selection is real on both routes: it moves the output away from
+        // the plain causal chunk by several times more than the two
+        // kernels differ, so a route that dropped the mask could not pass the
+        // comparison above.
+        let moved = max_diff(&tensor_sel, &tensor_causal);
+        println!("the selection moves the output by {moved:.4}");
+        assert!(
+            moved > 5.0 * sel_err,
+            "the selection moved the tensor route by only {moved}, against {sel_err} between the kernels"
+        );
+
+        let (_, steel_tiles) = run(&steel, Some(&sparse));
+        let before = crate::ops::attn_prefill_route_counts_local();
+        let (_, tensor_tiles) = run(&tensor, Some(&sparse));
+        let after = crate::ops::attn_prefill_route_counts_local();
+        assert_eq!(
+            after,
+            (before.0 + 2, before.1),
+            "the tiles count as tensor calls"
+        );
+        compare("sparse tiles", &tensor_tiles, &steel_tiles);
+        compare(
+            "sparse tiles against the selection mask",
+            &tensor_tiles,
+            &steel_sel,
+        );
+    }
+
+    /// Which blocks ask for the tensor prefill kernel: the `qwen4exp` graph at
+    /// head width 256 and nothing else, and a block built from such a config
+    /// takes it unless a kill switch is set in this process.
+    #[test]
+    fn only_a_qwen4exp_block_at_head_256_asks_for_the_tensor_route() {
+        let moe = test_cfg(16, 2, 256, 512, 64);
+        let mut q4 = test_cfg(16, 2, 256, 512, 64);
+        q4.arch = Arch::Qwen4Exp;
+        let mut narrow = test_cfg(16, 2, 128, 512, 64);
+        narrow.arch = Arch::Qwen4Exp;
+        assert!(wants_tensor_prefill(&q4));
+        assert!(!wants_tensor_prefill(&moe), "the 3.6 graphs stay on steel");
+        assert!(
+            !wants_tensor_prefill(&narrow),
+            "the kernel is compiled for 256"
+        );
+
+        let dev = metal_device().unwrap();
+        let rope = Arc::new(Rope::new(q4.rope(), 64, &dev).unwrap());
+        let w = raw_weights(16, 2, 256, 512, &dev);
+        let block = build_block(&w, &q4, 0, rope.clone(), &dev, AttnWeights::DequantF32);
+        assert_eq!(
+            block.tensor_prefill,
+            !crate::ops::attn_tensor_classic() && !crate::ops::sdpa_f32()
+        );
+        let block = build_block(&w, &moe, 0, rope, &dev, AttnWeights::DequantF32);
+        assert!(!block.tensor_prefill);
+    }
+
+    /// The tensor route stands in only for the plain causal mask. A mask a
+    /// caller built by hand, and a multi-row call with no mask at all, stay
+    /// on the route that reads them, so a tensor block answers them with the
+    /// steel block's bits; and a selection that arrives as a broadcast view
+    /// is packed rather than refused after the cache has advanced.
+    #[test]
+    fn tensor_prefill_route_honours_a_mask_that_is_not_plain_causal() {
+        let dev = metal_device().unwrap();
+        let (n_head, n_kv_head, hd, hidden) = (4usize, 2usize, 256usize, 512usize);
+        let cfg = test_cfg(n_head, n_kv_head, hd, hidden, 64);
+        let rope = Arc::new(Rope::new(cfg.rope(), 256, &dev).unwrap());
+        let w = raw_weights(n_head, n_kv_head, hd, hidden, &dev);
+        let steel = build_block(&w, &cfg, 0, rope.clone(), &dev, AttnWeights::DequantF32);
+        let mut tensor = build_block(&w, &cfg, 0, rope, &dev, AttnWeights::DequantF32);
+        tensor.tensor_prefill = true;
+        let seq = 40usize;
+        let x = dense(seq, cfg.hidden, 131, &dev);
+        let host = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+
+        // Causal, and every row past the first also hides key 0.
+        let mut custom = vec![f32::NEG_INFINITY; seq * seq];
+        for (i, row) in custom.chunks_mut(seq).enumerate() {
+            for (j, slot) in row.iter_mut().enumerate().take(i + 1) {
+                if j > 0 || i == 0 {
+                    *slot = 0.0;
+                }
+            }
+        }
+        let run = |block: &AttnBlock, mask: Option<&PrefillMask>, qsa: Option<&QsaSelection>| {
+            let mut cache = LayerCache::new(&cfg, 0, 256, &dev).unwrap();
+            let out = host(block.forward(&x, &mut cache, 0, mask, qsa).unwrap());
+            (out, cache.len())
+        };
+        let by_hand = || {
+            PrefillMask::from_raw(
+                Tensor::from_vec(custom.clone(), (seq, seq), &dev).unwrap(),
+                n_head,
+            )
+            .unwrap()
+        };
+        let before = crate::ops::attn_prefill_route_counts_local();
+        let (want, _) = run(&steel, Some(&by_hand()), None);
+        let (got, _) = run(&tensor, Some(&by_hand()), None);
+        assert!(
+            bits(&got, &want),
+            "a hand-built mask must reach the kernel that reads it"
+        );
+        let (want_none, _) = run(&steel, None, None);
+        let (got_none, _) = run(&tensor, None, None);
+        assert!(
+            bits(&got_none, &want_none),
+            "no mask means no causal rule on either block"
+        );
+        let after = crate::ops::attn_prefill_route_counts_local();
+        assert_eq!(
+            after,
+            (before.0, before.1 + 4),
+            "all four calls ran on steel"
+        );
+        assert!(!bits(&want, &want_none), "the hand-built mask must matter");
+
+        // The plain causal mask does open the route.
+        let causal = tensor
+            .prefill_mask(&LayerCache::new(&cfg, 0, 256, &dev).unwrap(), seq, 0)
+            .unwrap();
+        let (_, _) = run(&tensor, causal.as_ref(), None);
+        let opened = crate::ops::attn_prefill_route_counts_local();
+        assert_eq!(
+            opened,
+            (after.0 + 1, after.1),
+            "the causal mask takes the tensor route"
+        );
+
+        // A selection as a broadcast view: one row saying "key 0 only".
+        let mut row = vec![f32::NEG_INFINITY; seq];
+        row[0] = 0.0;
+        let view = Tensor::from_vec(row, (1, seq), &dev)
+            .unwrap()
+            .broadcast_as((seq, seq))
+            .unwrap();
+        assert!(!view.is_contiguous());
+        let sel = QsaSelection::Mask(view);
+        let (want_sel, _) = run(&steel, None, Some(&sel));
+        let before_sel = crate::ops::attn_prefill_route_counts_local();
+        let (got_sel, len) = run(&tensor, None, Some(&sel));
+        assert_eq!(len, seq, "the chunk is appended once");
+        assert_eq!(
+            crate::ops::attn_prefill_route_counts_local(),
+            (before_sel.0 + 1, before_sel.1),
+            "the broadcast selection ran on the tensor kernel"
+        );
+        assert!(
+            got_sel.iter().chain(&want_sel).all(|v| v.is_finite()),
+            "non-finite output under the broadcast selection"
+        );
+
+        // A call the route refuses leaves the cache where it was: a selection
+        // of the wrong shape, and a chunk whose position is not the cache's
+        // length.
+        let bad = QsaSelection::Mask(Tensor::zeros((seq, seq + 1), DType::F32, &dev).unwrap());
+        let mut cache = LayerCache::new(&cfg, 0, 256, &dev).unwrap();
+        assert!(tensor.forward(&x, &mut cache, 0, None, Some(&bad)).is_err());
+        assert_eq!(cache.len(), 0, "a refused selection must not append");
+        assert!(
+            tensor
+                .forward(&x, &mut cache, 7, causal.as_ref(), None)
+                .is_err()
+        );
+        assert_eq!(cache.len(), 0, "a refused position must not append");
+        tensor
+            .forward(&x, &mut cache, 0, causal.as_ref(), None)
+            .unwrap();
+        assert_eq!(cache.len(), seq);
+        // A causal mask built for another chunk is refused too.
+        assert!(
+            tensor
+                .forward(&x, &mut cache, seq, causal.as_ref(), None)
+                .is_err()
+        );
+        assert_eq!(cache.len(), seq, "a stale causal mask must not append");
+
+        // A two-row chunk at a nonzero cache offset, against steel.
+        let x2 = dense(2, cfg.hidden, 132, &dev);
+        let two = |block: &AttnBlock| {
+            let mut cache = LayerCache::new(&cfg, 0, 256, &dev).unwrap();
+            let m0 = block.prefill_mask(&cache, seq, 0).unwrap();
+            block.forward(&x, &mut cache, 0, m0.as_ref(), None).unwrap();
+            let m1 = block.prefill_mask(&cache, 2, seq).unwrap();
+            host(
+                block
+                    .forward(&x2, &mut cache, seq, m1.as_ref(), None)
+                    .unwrap(),
+            )
+        };
+        let (want2, got2) = (two(&steel), two(&tensor));
+        let mag2 = want2.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(got2.iter().all(|v| v.is_finite()));
+        let err2 = got2
+            .iter()
+            .zip(&want2)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            err2 <= 1e-3 * mag2 && err2 > 0.0,
+            "two rows deep: {err2} on {mag2}"
+        );
+        let mag = want_sel.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let err = got_sel
+            .iter()
+            .zip(&want_sel)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            err <= 1e-3 * mag,
+            "broadcast selection: {err} on magnitude {mag}"
+        );
     }
 
     /// A prefill `Mask` replaces the causal mask rather than composing with it,

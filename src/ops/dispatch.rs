@@ -6188,6 +6188,289 @@ pub(crate) fn run_flash_attn_tensor(
     Ok(output_tensor(dst, mdev, out_count, (n_head, seq, head_dim)))
 }
 
+// ---------------------------------------------------------------------------
+// Causal and masked flash attention at head_dim 256 on the cooperative-tensor
+// path, see src/ops/flash_tc.metal.
+
+/// Matches the Metal `flash_tc_args` struct (src/ops/flash_tc.metal).
+/// `#[repr(C)]` pins the layout: eight 4-byte fields then six `i64` strides.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FlashTcArgs {
+    n_q: i32,
+    n_k: i32,
+    gqa_factor: i32,
+    scale_log2: f32,
+    k_vis0: i32,
+    mask_esize: i32,
+    tile_q: i32,
+    pad: i32,
+    q_stride_h: i64,
+    k_stride_h: i64,
+    v_stride_h: i64,
+    o_stride_h: i64,
+    kv_stride_b: i64,
+    mask_stride_b: i64,
+}
+
+/// The head width `flash_tc.metal` is compiled for.
+pub(crate) const FLASH_TC_BD: usize = 256;
+
+/// Query rows per threadgroup of `flash_tc.metal`: four simdgroups of 16.
+pub(crate) const FLASH_TC_BQ: usize = 64;
+
+/// Query rows per simdgroup of `flash_tc.metal`, which a tile must be a
+/// whole number of.
+pub(crate) const FLASH_TC_ROWS: usize = 16;
+
+/// The key-block widths `flash_tc.metal` instantiates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlashTcBlock {
+    K32,
+    K64,
+}
+
+impl FlashTcBlock {
+    pub const ALL: [FlashTcBlock; 2] = [FlashTcBlock::K32, FlashTcBlock::K64];
+
+    fn kernel_name(self) -> &'static str {
+        match self {
+            FlashTcBlock::K32 => "kernel_flash_attn_tc_k32",
+            FlashTcBlock::K64 => "kernel_flash_attn_tc_k64",
+        }
+    }
+}
+
+/// What a query row may see, beyond the key range itself.
+pub(crate) struct FlashTcVisibility<'a> {
+    /// Keys query row 0 sees by causality; row `i` sees `k_vis0 + i`. Pass
+    /// the key count for no causal limit.
+    pub k_vis0: usize,
+    /// Visibility plane, f32 or f16, contiguous: `[seq, K]` for one batch,
+    /// `[n_batch, tile_q, K]` for tiles. A set sign bit hides the key and
+    /// nothing is added to a score.
+    pub mask: Option<&'a Tensor>,
+}
+
+/// Flash attention through the `kernel_flash_attn_tc_*` family, both products
+/// on the Metal-4 cooperative tensor ops. `q` is `[n_head, seq, 256]` f32
+/// contiguous and the result has the same shape and dtype. `k`/`v` are f16
+/// with contiguous rows: `[n_kv, K, 256]` (head-strided views allowed) when
+/// `tile_q` is `None`, and `[n_batch, n_kv, K, 256]` contiguous when it is
+/// `Some(t)`, where query rows `[b * t, (b + 1) * t)` attend over batch `b`.
+pub(crate) fn run_flash_attn_tc(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    vis: FlashTcVisibility<'_>,
+    tile_q: Option<usize>,
+    scale: f32,
+    block: FlashTcBlock,
+) -> Result<Tensor> {
+    let cdev = q.device().clone();
+    let Device::Metal(mdev) = &cdev else {
+        bail!("flash_attn_tc requires q on a Metal device");
+    };
+    let (n_head, seq, head_dim) = q
+        .dims3()
+        .map_err(|e| anyhow::anyhow!("q must be rank-3 [n_head, seq, head_dim]: {e}"))?;
+    if q.dtype() != DType::F32 {
+        bail!("q must be f32, got {:?}", q.dtype());
+    }
+    if !q.is_contiguous() {
+        bail!("q must be contiguous");
+    }
+    if head_dim != FLASH_TC_BD {
+        bail!("flash_attn_tc is compiled for head_dim {FLASH_TC_BD}, got {head_dim}");
+    }
+    if seq == 0 {
+        bail!("flash_attn_tc requires at least one query row");
+    }
+
+    // Shapes and strides of k and v, per batch.
+    let (n_batch, n_kv, k_len, k_stride_h, v_stride_h, kv_stride_b) = match tile_q {
+        None => {
+            let (n_kv, k_len, sh) = check_flash_kv(k, "k", head_dim, &cdev)?;
+            let (n_kv_v, v_len, sh_v) = check_flash_kv(v, "v", head_dim, &cdev)?;
+            if (n_kv_v, v_len) != (n_kv, k_len) {
+                bail!("k and v disagree on shape");
+            }
+            (1usize, n_kv, k_len, sh, sh_v, 0usize)
+        }
+        Some(t) => {
+            if t == 0 || t % FLASH_TC_ROWS != 0 {
+                bail!("flash_attn_tc tile size {t} must be a positive multiple of {FLASH_TC_ROWS}");
+            }
+            let (nb, n_kv, k_len, hd) = k
+                .dims4()
+                .map_err(|e| anyhow::anyhow!("tiled k must be rank-4: {e}"))?;
+            if v.dims4()? != (nb, n_kv, k_len, hd) || hd != head_dim {
+                bail!("tiled k and v must both be [n_batch, n_kv, K, {head_dim}]");
+            }
+            if k.dtype() != DType::F16 || v.dtype() != DType::F16 {
+                bail!("tiled k and v must be f16");
+            }
+            if !k.is_contiguous() || !v.is_contiguous() {
+                bail!("tiled k and v must be contiguous");
+            }
+            if !k.device().same_device(&cdev) || !v.device().same_device(&cdev) {
+                bail!("tiled k and v must live on q's device");
+            }
+            if nb != seq.div_ceil(t) || k_len == 0 {
+                bail!("tiled k has {nb} batches of {k_len} keys for {seq} queries in tiles of {t}");
+            }
+            (
+                nb,
+                n_kv,
+                k_len,
+                k_len * head_dim,
+                k_len * head_dim,
+                n_kv * k_len * head_dim,
+            )
+        }
+    };
+    if n_kv == 0 || !n_head.is_multiple_of(n_kv) {
+        bail!("n_head ({n_head}) must be a positive multiple of n_kv ({n_kv})");
+    }
+    let tile = tile_q.unwrap_or(seq.next_multiple_of(FLASH_TC_BQ));
+    if i32::try_from(tile).is_err() {
+        bail!("flash_attn_tc tile size {tile} overflows i32");
+    }
+    if vis.k_vis0 == 0 {
+        bail!("flash_attn_tc: query row 0 must see at least one key");
+    }
+    for (what, val) in [
+        ("seq", seq),
+        ("K", k_len),
+        ("k_vis0 + seq", vis.k_vis0 + seq),
+    ] {
+        if i32::try_from(val).is_err() {
+            bail!("flash_attn_tc {what} ({val}) overflows the kernel's i32 extents");
+        }
+    }
+    glue_index_fits_i32(checked_elems(&[n_head, seq, head_dim], "flash_attn_tc q")?)?;
+    glue_index_fits_i32(checked_elems(&[n_kv, k_len, head_dim], "flash_attn_tc k")?)?;
+    // The kernel's scores are in log2 units, and its unseen-row sentinel
+    // (-1e30) must stay below every visible score. A dot product of 256 half
+    // operands is at most 256 * 65504^2 = 1.1e12 in magnitude, so a scale
+    // whose log2 form is at most 1e6 leaves twelve orders of margin.
+    let scale_log2 = scale * std::f32::consts::LOG2_E;
+    if !(scale > 0.0 && scale_log2.is_finite() && scale_log2 <= 1.0e6) {
+        bail!("flash_attn_tc requires a positive scale of at most 1e6 / log2(e), got {scale}");
+    }
+    if !view_offset_aligned_16(q) {
+        bail!("flash_attn_tc requires q to start on a 16-byte boundary");
+    }
+    let mask_esize = match vis.mask {
+        None => 0usize,
+        Some(m) => {
+            let want: &[usize] = match tile_q {
+                None => &[seq, k_len],
+                Some(t) => &[n_batch, t, k_len],
+            };
+            if m.dims() != want {
+                bail!("flash_attn_tc mask is {:?}, expected {want:?}", m.dims());
+            }
+            if !m.is_contiguous() || !m.device().same_device(&cdev) {
+                bail!("flash_attn_tc mask must be contiguous and on q's device");
+            }
+            match m.dtype() {
+                DType::F32 => 4,
+                DType::F16 => 2,
+                other => bail!("flash_attn_tc mask must be f32 or f16, got {other:?}"),
+            }
+        }
+    };
+
+    let out_count = checked_elems(&[n_head, seq, head_dim], "flash_attn_tc")?;
+    let dst = mdev.new_buffer(out_count, DType::F32, "flash_attn_tc")?;
+
+    let (q_guard, q_layout) = metal_of(q, "flash_attn_tc q")?;
+    let (k_guard, k_layout) = metal_of(k, "flash_attn_tc k")?;
+    let (v_guard, v_layout) = metal_of(v, "flash_attn_tc v")?;
+    let mask_guard = vis
+        .mask
+        .map(|m| metal_of(m, "flash_attn_tc mask"))
+        .transpose()?;
+
+    let pipeline = pipelines::flash_tc_pipeline(mdev.device(), block.kernel_name())?;
+    // Four whole simdgroups per threadgroup, one staged query tile between
+    // them; a pipeline that admits fewer threads has no partition this kernel
+    // can use.
+    let threads = 32 * FLASH_TC_BQ / FLASH_TC_ROWS;
+    if pipeline.max_total_threads_per_threadgroup() < threads {
+        bail!(
+            "flash_attn_tc needs {threads} threads per threadgroup, the pipeline admits {}",
+            pipeline.max_total_threads_per_threadgroup()
+        );
+    }
+    let smem = FLASH_TC_BQ * FLASH_TC_BD * DType::F16.size_in_bytes();
+
+    let args = FlashTcArgs {
+        n_q: seq as i32,
+        n_k: k_len as i32,
+        gqa_factor: (n_head / n_kv) as i32,
+        scale_log2,
+        k_vis0: vis.k_vis0.min(k_len) as i32,
+        mask_esize: mask_esize as i32,
+        tile_q: tile as i32,
+        pad: 0,
+        q_stride_h: (seq * head_dim) as i64,
+        k_stride_h: k_stride_h as i64,
+        v_stride_h: v_stride_h as i64,
+        o_stride_h: (seq * head_dim) as i64,
+        kv_stride_b: kv_stride_b as i64,
+        mask_stride_b: (tile * k_len) as i64,
+    };
+
+    let nq = seq.div_ceil(FLASH_TC_BQ);
+    {
+        let cmd = mdev.command_encoder()?;
+        let ep = &cmd;
+        let encoder = ep.encoder();
+        let encoder: &ComputeCommandEncoder = encoder.as_ref();
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_bytes(0, &args);
+        encoder.set_input_buffer(
+            1,
+            Some(metal_buf(&q_guard)),
+            q_layout.start_offset() * DType::F32.size_in_bytes(),
+        );
+        encoder.set_input_buffer(
+            2,
+            Some(metal_buf(&k_guard)),
+            k_layout.start_offset() * DType::F16.size_in_bytes(),
+        );
+        encoder.set_input_buffer(
+            3,
+            Some(metal_buf(&v_guard)),
+            v_layout.start_offset() * DType::F16.size_in_bytes(),
+        );
+        encoder.set_output_buffer(4, Some(&dst), 0);
+        match &mask_guard {
+            Some((g, l)) => {
+                encoder.set_input_buffer(5, Some(metal_buf(g)), l.start_offset() * mask_esize)
+            }
+            // The kernel never reads it without a mask; bind something valid.
+            None => encoder.set_input_buffer(
+                5,
+                Some(metal_buf(&q_guard)),
+                q_layout.start_offset() * DType::F32.size_in_bytes(),
+            ),
+        }
+        encoder.set_threadgroup_memory_length(0, smem);
+        // One threadgroup per (query block, query head); four simdgroups.
+        let grid = mtl_size(nq, n_head, 1);
+        encoder.dispatch_thread_groups(grid, mtl_size(threads, 1, 1));
+    }
+    drop(mask_guard);
+    drop(q_guard);
+    drop(k_guard);
+    drop(v_guard);
+
+    Ok(output_tensor(dst, mdev, out_count, (n_head, seq, head_dim)))
+}
+
 /// Number of `i32` words `kernel_flash_attn_t_probe` writes for the r16/k32
 /// geometry: an 8-word header, then a (column, row) pair per lane per element
 /// of S (capacity 16 x 32 / 32 lanes) and of O (16 x 128 / 32 lanes). Sized

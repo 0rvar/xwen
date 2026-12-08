@@ -12,6 +12,7 @@ pub mod f16;
 pub mod f32_mv;
 pub mod flash;
 pub mod flash_t;
+pub mod flash_tc;
 pub mod gated_residual;
 pub mod group_norm;
 pub mod hc;
@@ -47,6 +48,7 @@ pub use f16::matmul_f16;
 pub use f32_mv::{matmul_f32, matmul_f32_supported};
 pub use flash::{flash_attn, flash_attn_bidirectional, flash_attn_sinks};
 pub use flash_t::{FlashTGeometry, flash_attn_tensor, flash_attn_tensor_with};
+pub use flash_tc::{flash_attn_causal_tensor, flash_attn_tiles_tensor};
 pub use gated_residual::gated_residual;
 pub use group_norm::{group_norm, group_norm_apply, group_norm_fold};
 pub use hc::{
@@ -1092,6 +1094,68 @@ pub fn router_mv_enabled() -> bool {
 pub fn attn_glue_classic() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var_os("XWEN_ATTN_GLUE_CLASSIC").is_some())
+}
+
+/// `XWEN_ATTN_TENSOR_CLASSIC=1` keeps a full-attention prefill chunk on
+/// candle's steel attention. Unset, a block that asks for it (the
+/// `qwen4exp` checkpoints, head_dim 256) runs the chunk on
+/// `ops::flash_attn_causal_tensor`, the Metal-4 cooperative-tensor kernel of
+/// flash_tc.metal, and a sparse-tile chunk on `ops::flash_attn_tiles_tensor`.
+/// The two arms are different code with different rounding (both accumulate
+/// in f32; steel stores its output as half, the tensor kernel rounds the
+/// softmax weights to half and stores f32), so this is a real control arm,
+/// bounded and not bitwise. Decode is untouched: a single query row never
+/// reaches either. PRESENCE-BASED and read once, by the attention block when
+/// it loads.
+///
+/// `XWEN_ATTN_F32` does NOT close this route: it widens the projection
+/// weights and leaves the attention kernel alone, so the replay gate's
+/// `--control XWEN_ATTN_F32=1` arm runs the same prefill kernel as the default
+/// and is a control for the projections only. This switch is the control for
+/// the kernel.
+pub fn attn_tensor_classic() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_ATTN_TENSOR_CLASSIC").is_some())
+}
+
+static ATTN_PREFILL_TENSOR: AtomicU64 = AtomicU64::new(0);
+static ATTN_PREFILL_STEEL: AtomicU64 = AtomicU64::new(0);
+
+/// One multi-row full-attention call on a Metal device, by the kernel it took.
+pub(crate) fn count_attn_prefill(tensor: bool) {
+    let c = if tensor {
+        &ATTN_PREFILL_TENSOR
+    } else {
+        &ATTN_PREFILL_STEEL
+    };
+    c.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    ATTN_PREFILL_LOCAL.with(|l| {
+        let (t, s) = l.get();
+        l.set(if tensor { (t + 1, s) } else { (t, s + 1) });
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static ATTN_PREFILL_LOCAL: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The same two counts for the calling thread alone, so a test can assert
+/// exact deltas while other tests run attention on theirs.
+#[cfg(test)]
+pub(crate) fn attn_prefill_route_counts_local() -> (u64, u64) {
+    ATTN_PREFILL_LOCAL.with(|c| c.get())
+}
+
+/// What this process has run so far, for a dump's provenance: `(multi-row
+/// full-attention calls on the cooperative-tensor kernel, on candle's steel
+/// attention)`.
+pub fn attn_prefill_route_counts() -> (u64, u64) {
+    (
+        ATTN_PREFILL_TENSOR.load(Ordering::Relaxed),
+        ATTN_PREFILL_STEEL.load(Ordering::Relaxed),
+    )
 }
 
 /// `XWEN_HC_CLASSIC=1` reverts the qwen4exp hyper-connection gates — the

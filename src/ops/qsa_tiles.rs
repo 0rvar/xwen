@@ -50,6 +50,11 @@ const S_ALIGN: usize = 64;
 /// Attention of `q` (`[n_head, n, head_dim]` f32) over the cache views `k_all`
 /// / `v_all` (`[n_kv_head, n_kv, head_dim]` f16) under `sp`'s selection, in
 /// tiles of `t` queries. `[n_head, n, head_dim]` f32.
+///
+/// `tensor` runs the tiles on the cooperative-tensor kernel
+/// (`ops::flash_attn_tiles_tensor`) instead of candle's batched steel
+/// attention: the same gathered K, V and tile mask, the queries read in place
+/// and the output written in its final layout.
 pub fn attend(
     q: &Tensor,
     k_all: &Tensor,
@@ -57,6 +62,7 @@ pub fn attend(
     sp: &SparsePrefill,
     scale: f32,
     t: usize,
+    tensor: bool,
 ) -> Result<Tensor> {
     let (n_head, n, head_dim) = q.dims3()?;
     ensure!(
@@ -79,8 +85,18 @@ pub fn attend(
     let s = (u_max * sp.ratio).max(t).div_ceil(S_ALIGN) * S_ALIGN;
     let (k_sel, v_sel) =
         dispatch::run_qsa_tile_gather_kv(&union, &count, k_all, v_all, n, t, s, sp.ratio)?;
-    let mask = dispatch::run_qsa_tile_mask(&union, &count, &sp.mask, t, s, sp.ratio)?
-        .broadcast_as((n_tiles, n_head, t, s))?;
+    let mask = dispatch::run_qsa_tile_mask(&union, &count, &sp.mask, t, s, sp.ratio)?;
+    if tensor {
+        return crate::ops::flash_attn_tiles_tensor(
+            q,
+            &k_sel,
+            &v_sel,
+            &mask.reshape((n_tiles, t, s))?,
+            t,
+            scale,
+        );
+    }
+    let mask = mask.broadcast_as((n_tiles, n_head, t, s))?;
     let qt = dispatch::run_qsa_tile_q(q, t)?;
     let out = candle_nn::ops::sdpa(&qt, &k_sel, &v_sel, Some(&mask), false, scale, 1.0)?;
     // [n_tiles, n_head, t, hd] f16 -> [n_head, n, hd] f32.
