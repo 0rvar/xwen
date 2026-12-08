@@ -232,6 +232,11 @@ last commit being 2026-12-05, so its re-conversion is pending. Drafting goes las
 the levers for that reason. Before the defaults are fitted, check whether ggml-org has
 re-converted; if it has not, build and test against the current sidecar and refit when
 the new one lands (2026-12-07).
+2026-12-08: ggml-org re-converted. All three `mtp-Qwen4-35B-A3B-*.gguf` were replaced
+on 2026-12-07 at 18:28Z, repo commit a13293c9, from Qwen's e45bb95 "Update MTP weights
+(1207)". The trunk shards are byte-identical to before. Qwen's commit of 2026-12-08,
+c93e56b, changes only its README. So the pending sentence above is history and the
+drafting arc builds against the new sidecar from the start.
 
 **The hyper-connection prefill matmuls stay exact f32 on Qwen4-35B-A3B.** The fused
 decode gate's first tree also moved the 41 BF16 gates' bottleneck matmuls at prefill

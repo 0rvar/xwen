@@ -250,15 +250,23 @@ projection and the small GDN gemm, is about 1.6% and exact on purpose, so it is 
 record line and not an item. The hyper-connection traffic item at 6 carries a dated
 line with this model's price. Nothing is promoted. The Front is nine.]
 
+[Amended 2026-12-08, evening, after the mix moved into the up gemm's kernel (log.md
+"Qwen4 prefill: the hyper-connection mix in the up gemm's kernel, +1.6% at 3851 tokens,
+bitwise, and the prefill ledger closed"): the hyper-connection traffic item at 6 shipped
+in two folds, +1.8 to +2.6% and +1.1 to +2.0% of prefill at 3851 tokens on
+Qwen4-35B-A3B, and moved to the archive. Its remainders are under the 1.5% stop rule and
+are record lines. The prefill ledger for Qwen4-35B-A3B is closed. MTP drafting at 2 is
+the next live item and ggml-org's re-converted sidecar is out. Nothing is promoted into
+the freed place. The Front is eight.]
+
 1. **Drafting reads below plain on the 35B-A3B after the router gemv** (Drafting, measured): the default path of the 35B loses 8% at 1k tokens deepening to 37% at 16k, and 4% on a 256-token code prompt, in two independent measurements; the retune sweep either refits `p_min`/depth or flips the default off, and either way is worth more than any entry below
-2. **MTP drafting for Qwen4-35B-A3B on the qwen4exp trunk** (Drafting, unpriced): the largest estimate on the model, +20% on the head ggml-org ships today (llama.cpp's M5 figure) and +35-50% on Qwen's 12-07 head by unsloth's own table, under a plain decode of 85.6 tok/s; the sidecar is ggml-org's alone by the owner's decision and its re-conversion is pending, the head graph and the qwen4exp tap contract do not exist, and 35B-A3B drafting reading below plain is the counter-evidence
+2. **MTP drafting for Qwen4-35B-A3B on the qwen4exp trunk** (Drafting, unpriced): the largest estimate on the model, +20% on the head ggml-org ships today (llama.cpp's M5 figure) and +35-50% on Qwen's 12-07 head by unsloth's own table, under a plain decode of 85.6 tok/s; the sidecar is ggml-org's alone by the owner's decision and was re-converted from the 12-07 head on 2026-12-07 (repo commit a13293c9, not in the local cache yet), the head graph and the qwen4exp tap contract do not exist, and 35B-A3B drafting reading below plain is the counter-evidence
 3. **Threadgroup-count-against-bytes audit of every decode dispatch** (Decode performance, unpriced): the instrument that would have found the router gemv (+10.3% on the 35B, +4.8% on Flash-Next); occupancy is the third decode cost class and nothing else names the next lever
 4. **Hyper-connection carrier: 672 dispatches/token (35% of all launches), the largest population** (Decode performance, measured): (e) the 8-token decode tail after a ragged prefill read 47.9-52.1 tok/s fused against 55.4-57.6 split, all nine pairs, no valid recheck: a possible ~10% regression on the default path; (a) is a further -96 dispatches, +2%
 5. **Expert gemm efficiency: 14-43% of wall, bracketed by two in-situ A/Bs** (Prefill performance, measured): prefill runs at ~45% of its ~2500 tok/s gemm-only ceiling and 38% of its wall is unpriced; pricing it is an hour and decides the second prefill lever
-6. **Hyper-connection activation traffic: ~8% of wall estimated** (Prefill performance, measured): 0.39 s of 3.4 s prefill wall (11.3%) by the probe, and the whole-gate fusion is the kernel work the decode gate already shipped
-7. **Reduce candle's CPU-side locking per dispatch** (Research candidates, measured): 1740 dispatches x 2.4 us is ~4.2 ms of a 19-21 ms token and it attacks the floor every fusion here buys against; the first step is a cheap CPU-vs-wall read
-8. **The 3.6 and 3.8 graphs still prefill attention on candle's steel kernel with a materialized mask** (Prefill performance, measured): attention is 77-81% of the 35B's 128k prefill (156-161 s of 200) on steel, and the head-256 tensor kernel that replaces it shipped for the qwen4exp checkpoints at +10% to +33% of prefill; opening it is one predicate plus the parity gate with the 3.6 files cached
-9. **A time-per-image figure for Qwen-Image 2.1** (Image generation, small): perf-state.md has the section and no figure, every timing so far being low power mode on an unpinned build; the owner is rendering with the model, the direct-conv arm it waited on landed in 1e028be, and an hour with a pinned binary settles how much of the 5.3-6.1 s a step at 1024x1024 is the power mode
+6. **Reduce candle's CPU-side locking per dispatch** (Research candidates, measured): 1740 dispatches x 2.4 us is ~4.2 ms of a 19-21 ms token and it attacks the floor every fusion here buys against; the first step is a cheap CPU-vs-wall read
+7. **The 3.6 and 3.8 graphs still prefill attention on candle's steel kernel with a materialized mask** (Prefill performance, measured): attention is 77-81% of the 35B's 128k prefill (156-161 s of 200) on steel, and the head-256 tensor kernel that replaces it shipped for the qwen4exp checkpoints at +10% to +33% of prefill; opening it is one predicate plus the parity gate with the 3.6 files cached
+8. **A time-per-image figure for Qwen-Image 2.1** (Image generation, small): perf-state.md has the section and no figure, every timing so far being low power mode on an unpinned build; the owner is rendering with the model, the direct-conv arm it waited on landed in 1e028be, and an hour with a pinned binary settles how much of the 5.3-6.1 s a step at 1024x1024 is the power mode
 
 ## Decode performance
 
@@ -527,21 +535,6 @@ line with this model's price. Nothing is promoted. The Front is nine.]
    gate/up pair was priced at 28-32% of prefill wall by the probe on 2026-09-05.
   From: Flash-Next perf ledger, re-ranked from the measured budgets (2026-09-05, step 4).
 
-- [ ] [measured] **Hyper-connection activation traffic: ~8% of wall estimated** — MEASURED 0.39 s
-   (11.3%) by the probe, of which the two bottleneck gemms 0.14 and the glue kernels plus
-   the write 0.25 s (7.3%) (the 84 MB carrier
-   read/written ~8-10 times per gate). Whole-gate fusion at prefill is the same kernel
-   work as «Hyper-connection carrier: 672 dispatches/token (35% of all launches), the
-   largest population» in "Decode performance", paid twice.
-    2026-12-08: on Qwen4-35B-A3B the same glue (norm_inject, mix, write) is 141 ms of a
-    1205 ms profiled prefill at 3851 tokens on 03325f1, bandwidth-bound, the largest row
-    left there ([record](docs/records/qwen4-35b-prefill-gemm-and-folds.md), "Lever D").
-    2026-12-08, later: shipped in part on both qwen4exp checkpoints, 652e873 (write and
-    next norm in one kernel, bitwise, +1.8 to +2.6% at 3851 paired). Remainder: `hc_mix`
-    folded into the up gemm's store, est. 3.5%, entry `bottleneck_mix` in src/qwen4exp/hc.rs
-    ([record](docs/records/qwen4-35b-prefill-hc-write-norm.md)).
-  From: Flash-Next perf ledger, re-ranked from the measured budgets (2026-09-05, step 4).
-
 - [ ] [measured] **GDN prefill (`mixer_delta`, ranked 2nd at 20% by the profiler, unpriced).** No
    amortized bench exists for the chunked scan at 2048 rows; build one before
    touching it. PRICED 2026-09-05 by the probe: the GDN kernels are 0.23 s (6.7%), the
@@ -749,6 +742,9 @@ line with this model's price. Nothing is promoted. The Front is nine.]
   so unsloth's file is not registered and not measured. First step: check ggml-org for the
   12-07 head; build against its current sidecar meanwhile and refit when it lands.
   [Decisions](docs/decisions/qwen4.md), "There is no drafting on Qwen4-35B-A3B yet".
+  2026-12-08: ggml-org re-converted (a13293c9, from Qwen's e45bb95); the local cache is on
+  d41263c4 with no sidecar. Next: fetch `mtp-Qwen4-35B-A3B-Q8_0.gguf`, then the tap contract
+  in src/qwen4exp/stack.rs and the head beside src/mtp.rs, graded against llama.cpp at `p_min` 0.
   From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
 
 - [ ] [blocked] **Flash-Next still ships no drafter, and `supports_drafting()` stays false.** The

@@ -162,6 +162,23 @@ beyond its bytes; the fixed-cost term is the residual, attributed at ~4 µs/disp
    surrounding block — re-running the router, the gathers or an allocation would put
    their cost into the delta too (Qwen review, 2026-09-05).
 
+[Shipped 2026-12-08 (652e873 and 354a75e), moved verbatim: the hyper-connection glue at prefill was taken in two bitwise folds on both `qwen4exp` checkpoints. The carrier write-back and the next gate's norm are one kernel, +1.8 to +2.6% of prefill at 3851 tokens on Qwen4-35B-A3B by paired A/B, and the mix runs as the up gemm's epilogue, +1.1 to +2.0%, half its 3.5% estimate. The whole-gate fusion the item names was not built: what is left of the glue is one bandwidth-bound kernel per gate and the fused up-and-mix, and the remainders are under the 1.5% stop rule (the bf16 epilogue 0.6%, not materialising `normed` about 1%). They are record lines with reopen conditions, not ledger items, and Flash-Next's own prefill on these kernels is on the quiet re-measure list in perf-state.md (log.md "Qwen4 prefill: the hyper-connection mix in the up gemm's kernel, +1.6% at 3851 tokens, bitwise, and the prefill ledger closed"; record docs/records/qwen4-35b-prefill-hc-up-mix.md, "Not taken now").]
+
+- [x] [measured] **Hyper-connection activation traffic: ~8% of wall estimated** — MEASURED 0.39 s
+   (11.3%) by the probe, of which the two bottleneck gemms 0.14 and the glue kernels plus
+   the write 0.25 s (7.3%) (the 84 MB carrier
+   read/written ~8-10 times per gate). Whole-gate fusion at prefill is the same kernel
+   work as «Hyper-connection carrier: 672 dispatches/token (35% of all launches), the
+   largest population» in "Decode performance", paid twice.
+    2026-12-08: on Qwen4-35B-A3B the same glue (norm_inject, mix, write) is 141 ms of a
+    1205 ms profiled prefill at 3851 tokens on 03325f1, bandwidth-bound, the largest row
+    left there ([record](records/qwen4-35b-prefill-gemm-and-folds.md), "Lever D").
+    2026-12-08, later: shipped in part on both qwen4exp checkpoints, 652e873 (write and
+    next norm in one kernel, bitwise, +1.8 to +2.6% at 3851 paired). Remainder: `hc_mix`
+    folded into the up gemm's store, est. 3.5%, entry `bottleneck_mix` in src/qwen4exp/hc.rs
+    ([record](records/qwen4-35b-prefill-hc-write-norm.md)).
+  From: Flash-Next perf ledger, re-ranked from the measured budgets (2026-09-05, step 4).
+
 ## Priority order (decided 2026-07-28; P1-P9 shipped by 2026-07-29)
 
 [Sub-item (c) of the open item «The DFlash drafter's per-token cache sync, its unre-derived draft-ctx horizon, and the deferred ring-buffer cache» shipped 2026-09-06, moved verbatim. Its open remainder — (b), the per-token cache sync — stays in TODO.md under "Drafting".]

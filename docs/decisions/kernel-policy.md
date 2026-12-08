@@ -650,3 +650,29 @@ never folds, and a batch folds from `XWEN_HC_SPLIT_MAX_N` rows up. Both `qwen4ex
 checkpoints take it. Paired under load on Qwen4-35B-A3B: +1.8 to +2.6% of prefill at
 3851 tokens, about +1% at 16k and not proven there
 (652e873, 2026-12-08, [record](../records/qwen4-35b-prefill-hc-write-norm.md)).
+
+**At prefill the hyper-connection mix runs in the up gemm's kernel, and the mix's
+rounding is written down.** `src/ops/hc_up_mix.metal` holds two kernels,
+`kernel_hc_up_mix_q8_0` and `kernel_hc_up_mix_bf16`, each a copy of the gemm it
+replaces (the dense Q8_0 tensor gemm and the split-activation gemm) with `hc_mix`'s
+statement as an epilogue, so the up projection's `[rows, hc_count * hidden]` output is
+never written and read back. They are copies in their own library on purpose: sharing
+the body would put every other caller of those gemms in the blast radius. The rule that
+pays for the copy is that an edit to a copied K loop is made in both places, and
+`the_up_mix_k_loops_are_their_originals` holds the marked text equal without a GPU. A
+gate folds only when its up route is one of the two gemms, the geometry tiles, the
+activations and the weight bind, the device gives a thread at most 64 elements of the
+tile, and the read is more than 8 rows; anything else keeps two launches. The second
+rule is about rounding. `kernel_hc_mix` had been shipping the contracted form by the
+compiler's choice, measured at 6144 of 6144 elements. That form is now explicit in both
+kernels, one fused multiply-add per stream in stream order with contraction and
+reassociation pinned off, and no bit moved. A kernel whose bit identity another kernel
+depends on states its rounding in the source and does not leave it to the compiler.
+`XWEN_HC_UP_MIX_CLASSIC=1` is a timing arm and not a control. Paired under load on
+Qwen4-35B-A3B: +1.1 to +2.0% of prefill at 3851 tokens over ten quads in two rounds,
+mean +1.6%, three quads under the arc's +1.5% stop rule; half the 3.5% estimate, the
+read of the normed carrier and the sigmoids staying. Keeping it at that margin was the
+coordinating agent's call and not the owner's, made because the fold is exact and the
+peak footprint is not above; the owner can overrule it, and reverting 354a75e takes it
+out whole. It is the last prefill lever above the stop rule on this checkpoint
+(354a75e, 2026-12-08, [record](../records/qwen4-35b-prefill-hc-up-mix.md)).

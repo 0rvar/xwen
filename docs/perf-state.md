@@ -48,6 +48,7 @@ reasoning behind the choice that produced it lives in [decisions](decisions.md).
 | Qwen4-35B-A3B | plain decode @131,411, before the fused hc gate | 69.8 tok/s, not re-measured on 4597170 | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
 | Qwen4-35B-A3B | prefill @880 / @3851 / @131,411 | 2681-2695 / 2776-2792 / 1018 tok/s (chunk 2048) | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
 | Qwen4-35B-A3B | prefill since 03325f1, RELATIVE only | +10.0% @3851, +21.2% @16,415 and +33.1% @65,509 against 2d8529a by paired A/B on a shared machine; no absolute figure, the row above is the last one measured and a quiet re-measure is due | 2026-12-08, 03325f1 | `lowpowermode         2` |
+| Qwen4-35B-A3B | prefill since 354a75e, RELATIVE only | on top of the row above at 3851 tokens, each paired against the commit before it: +8.3 to +8.8% (61c4c81 with 96e45e7), +1.8 to +2.6% (652e873), +1.1 to +2.0% (354a75e); about +24% since 2d8529a by arithmetic, not a measurement; the prefill ledger is closed and the quiet re-measure is due ("The prefill ledger is closed after 354a75e", below) | 2026-12-08, 354a75e | `lowpowermode         2` |
 | Qwen3.8-Flash-Next | plain decode @596 | 52.9 tok/s | 2026-09-06, 24c4069; its `XWEN_ROUTER_MV_CLASSIC` arm read 50.5 in the same rounds, so +4.8%, ahead in all three | not recorded |
 | Qwen3.8-Flash-Next | plain decode by context | 46 tok/s below the 2048 indexer budget, 44-45 at 3.8k-32k | 2026-08-30, after the QSA block-key cache, fused gather and device-side selection | `powermode 0` |
 | Qwen3.8-Flash-Next | plain decode, 2..8-token forwards | 149.7 tok/s at chunk 8, 108.9 at 4, 68.1 at 2; the `XWEN_HC_GATE_CLASSIC` arm read 93.2 / 69.5 / 38.6, so +57-76% | 2026-09-06, every forward forced to n tokens with `XWEN_PREFILL_CHUNK` | not recorded |
@@ -790,6 +791,27 @@ quiet window: every absolute prefill figure, the 16k figure for this lever, Flas
 on the final kernels, and the Mask/Sparse crossover.
 [Record](records/qwen4-35b-prefill-hc-write-norm.md).
 
+**The prefill ledger is closed after 354a75e.** The one candidate above was built:
+`hc_up_mix.metal` runs the mix as the up gemm's epilogue, bit-identical. Paired under
+load against a 652e873 pin, `pmset -g` reading ` lowpowermode         2`: +1.1 to +2.0%
+of prefill at 3851 tokens on the final pin (mean +1.6%, five quads) and +1.5 to +1.9% on
+the prototype round (mean +1.7%, five quads), three of the ten under +1.5%. That is half
+the 3.5% estimate: the profile reads 17.6 ms saved of 1091, the read of the normed
+carrier and the sigmoids staying. At 16k only 3 of 12 quads were valid (+1.67, +0.67,
++2.01%), an indication. Flash-Next at 3851: one valid quad of eight at +2.0%, all eight
+faster, so no figure. Peak footprint is not above the pin's (11.83 against 12.05 GB at
+3851). Compounded over the paired deltas since 2d8529a, prefill at 3851 tokens is about
++24% (1.100 x 1.085 x 1.021 x 1.016), which is arithmetic and not a measurement. Nothing
+is left above the 1.5% stop rule; what remains is compute-bound tensor gemms, the
+sequential delta scan, the refused one-term gemm and items under the rule, listed with
+reopen conditions in the record.
+The quiet re-measure is due and has to cover: absolute decode and prefill at 596 and
+3851 tokens on the current head; the long-context decode rows; Flash-Next prefill on the
+new kernels (attention, the folds, the write-norm, the up-mix); the 49,152-key Mask/Sparse
+crossover; and the 16k rows for 652e873 and 354a75e. Until then every figure for these
+levers is a paired relative delta and is read that way.
+[Record](records/qwen4-35b-prefill-hc-up-mix.md), "The prefill ledger is closed".
+
 The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
 "Levers, ranked".
 
@@ -798,6 +820,9 @@ The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
 Narrative, protocol and the tables that produced these figures live in the log and its
 records, not here:
 
+- [records/qwen4-35b-prefill-hc-up-mix.md](records/qwen4-35b-prefill-hc-up-mix.md),
+  the 2026-12-08 mix folded into the up gemm at prefill: the paired A/B under load, why
+  it is half the estimate, and the closing of the prefill ledger.
 - [records/qwen4-35b-prefill-hc-write-norm.md](records/qwen4-35b-prefill-hc-write-norm.md),
   the 2026-12-08 fused carrier write-back and norm at prefill: the glue's profile, the
   paired A/B under load, and the table of every prefill profile row above 1%.

@@ -212,6 +212,8 @@ is closed on.
   same sigmoid and the same sum order. It is the one prefill candidate left above the
   1.5% stop rule and it is the next lever being built. Entry point `bottleneck_mix` in
   `src/qwen4exp/hc.rs`.
+  Later on 2026-12-08 it was built, 354a75e, and reads +1.6% and not 3.5%
+  ([record](qwen4-35b-prefill-hc-up-mix.md)).
 - **Not materialising `normed` on the BF16 gates.** About 11 ms, 1%. Under the stop
   rule alone, and it complicates the mix. Reopen only together with the item above.
 - **`mm_id_map0` in parallel.** At most 1.1%. Reopen if the expert routing map is

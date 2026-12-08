@@ -4,6 +4,23 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-08 — Qwen4 prefill: the hyper-connection mix in the up gemm's kernel, +1.6% at 3851 tokens, bitwise, and the prefill ledger closed
+
+[354a75e](https://github.com/0rvar/xwen/commit/354a75e). Relative figures only, the
+machine being shared: paired ABBA quads on pinned binaries, `pmset -g` reading
+` lowpowermode         2`, against 652e873. A gate's up projection wrote its output and
+`hc_mix` read it back; two kernels in `hc_up_mix.metal`, copies of the Q8_0 and the
+split-activation gemm, run the mix as the gemm's epilogue. +1.1 to +2.0% at 3851 tokens
+over ten quads, mean +1.6%, half the 3.5% estimate and right at the 1.5% stop rule.
+Bit-identical at every position on Qwen4-35B-A3B and on Flash-Next. The mix's rounding
+is now explicit in the source. Flash-Next read faster in all eight quads of one round
+with one valid. One new switch, `XWEN_HC_UP_MIX_CLASSIC`, a timing arm. Nothing is left
+above the stop rule, so the prefill ledger for the checkpoint is closed, about +24%
+since 2d8529a by arithmetic, with a quiet re-measure due. ggml-org re-converted the MTP
+sidecars on 2026-12-07, so drafting is next.
+[Record](records/qwen4-35b-prefill-hc-up-mix.md), [figures](perf-state.md),
+[decisions](decisions.md).
+
 ## 2026-12-08 — Qwen4 prefill: the carrier write-back and the next gate's norm in one pass, about +2% at 3851 tokens, bitwise
 
 [652e873](https://github.com/0rvar/xwen/commit/652e873). Relative figures only, the
