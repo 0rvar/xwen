@@ -770,6 +770,26 @@ accumulator layout. Below the bar and recorded: down-plane geometry (perhaps 0.6
 two remaining broadcast multiplies (6 ms).
 [Record](records/qwen4-35b-prefill-gemm-and-folds.md), "Lever D".
 
+**What prefill fruit remains after 652e873.** The glue was re-profiled on 96e45e7:
+141.3 ms of 1111.6 ms of GPU time at 3851 tokens, 12.7%, in three bandwidth-bound
+steps (norm_inject 51.1, mix 47.7, write 40.9). 652e873 runs the write and the next
+gate's norm as one kernel, bit-identical, which takes 21.5 ms of it. Paired under load
+against a 96e45e7 pin, `pmset -g` reading ` lowpowermode         2`: +1.8 to +2.6% of
+prefill at 3851 tokens over five quads (mean +2.1%), and about +1% at 16k, where only 5
+of 23 quads were valid and one of them read -3.13%, so that figure is not proven. Peak
+footprint at 3851 went from 12.00 to 11.80 GB. Compounded over the paired deltas since
+2d8529a, prefill at 3851 tokens is about +22% (1.100 x 1.085 x 1.021), which is
+arithmetic and not a measurement. The record lists every profile row above 1% with its
+verdict. One candidate is left above the 1.5% stop rule: `hc_mix` folded into the up
+gemm's store, estimated at about 3.5% at 3851, an epilogue in two gemm kernels. Under
+the rule and recorded: not materialising `normed` on the BF16 gates (about 1%), a
+parallel `mm_id_map0` (at most 1.1%). The one-term bf16 gemm (about 2.7%) stays
+refused on correctness. Everything else above 1% is a tensor gemm that is
+compute-bound, a fused kernel that is bandwidth-bound, or exact on purpose. Due in a
+quiet window: every absolute prefill figure, the 16k figure for this lever, Flash-Next
+on the final kernels, and the Mask/Sparse crossover.
+[Record](records/qwen4-35b-prefill-hc-write-norm.md).
+
 The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
 "Levers, ranked".
 
@@ -778,6 +798,9 @@ The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
 Narrative, protocol and the tables that produced these figures live in the log and its
 records, not here:
 
+- [records/qwen4-35b-prefill-hc-write-norm.md](records/qwen4-35b-prefill-hc-write-norm.md),
+  the 2026-12-08 fused carrier write-back and norm at prefill: the glue's profile, the
+  paired A/B under load, and the table of every prefill profile row above 1%.
 - [records/qwen4-35b-prefill-gemm-and-folds.md](records/qwen4-35b-prefill-gemm-and-folds.md),
   the 2026-12-08 split-activation gemm for the BF16 hyper-connection planes and the two
   exact folds: the paired A/B under load, the host-reference table, and the

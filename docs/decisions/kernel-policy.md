@@ -629,3 +629,24 @@ of prefill at 3851 tokens and +4.2 to +5.7% at 16k. Held bitwise on Qwen4-35B-A3
 3851 tokens and on Qwen3.8-27B at 600; the 35B parity gate was not run, its file not
 being cached
 (96e45e7, 2026-12-08, [record](../records/qwen4-35b-prefill-gemm-and-folds.md)).
+
+**At prefill a hyper-connection write-back and the next gate's norm are one kernel, and
+the carrier is never stale in the loop.** `kernel_hc_write_norm` and
+`kernel_hc_write_norm_inject` form the written carrier value in the norm's threadgroup,
+store it and norm it from registers, where the gate wrote the carrier in one launch and
+the next gate read it back in the next. Contraction and reassociation are pinned off in
+the write and the norm keeps its partition and reduction order, so the pair is
+bit-identical to the two launches and `XWEN_HC_WRITE_NORM_CLASSIC=1` is a timing arm
+and not a control. The attention write folds into the same layer's FFN gate. The FFN
+write is made at the end of the layer that produced it, in the same kernel as the read
+of the gate that takes the carrier next, and that read is carried into the next layer
+or the tail. The first version instead deferred the FFN write and applied it at the
+next gate, which left the carrier one write behind between layers and made the carrier
+tap correct only through a tapped branch; review found no stale read and refused the
+shape anyway. The rule for this loop is that `stream` is the current carrier at every
+statement, and a tapped forward takes the route an untapped one takes. The write ahead
+of a PLE layer stays alone, the PLE addend landing between the two. A one-row step
+never folds, and a batch folds from `XWEN_HC_SPLIT_MAX_N` rows up. Both `qwen4exp`
+checkpoints take it. Paired under load on Qwen4-35B-A3B: +1.8 to +2.6% of prefill at
+3851 tokens, about +1% at 16k and not proven there
+(652e873, 2026-12-08, [record](../records/qwen4-35b-prefill-hc-write-norm.md)).

@@ -4,6 +4,22 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-08 — Qwen4 prefill: the carrier write-back and the next gate's norm in one pass, about +2% at 3851 tokens, bitwise
+
+[652e873](https://github.com/0rvar/xwen/commit/652e873). Relative figures only, the
+machine being shared: paired ABBA quads on pinned binaries, `pmset -g` reading
+` lowpowermode         2`, against 96e45e7. The hyper-connection glue was 141 ms of a
+1112 ms profiled prefill, all of it bandwidth-bound. `kernel_hc_write_norm` stores the
+carrier and norms it from registers, so the next gate does not read it back: +1.8 to
++2.6% at 3851 tokens over five quads, about +1% at 16k and poorly measured there, peak
+footprint 12.00 to 11.80 GB. Bit-identical at every position on Qwen4-35B-A3B and on
+Flash-Next. Review replaced a deferred write with a read made at the end of the layer,
+so the carrier is never stale and a tapped run takes the same route. One new switch,
+`XWEN_HC_WRITE_NORM_CLASSIC`, a timing arm. The record lists every profile row above 1%
+with its verdict; one candidate is left above the stop rule, the mix folded into the up
+gemm's store. [Record](records/qwen4-35b-prefill-hc-write-norm.md),
+[figures](perf-state.md), [decisions](decisions.md).
+
 ## 2026-12-08 — Qwen4 prefill: a split-activation gemm for the BF16 hyper-connection planes and two exact folds, +8.3 to +8.8% at 3851 tokens
 
 [61c4c81](https://github.com/0rvar/xwen/commit/61c4c81) and

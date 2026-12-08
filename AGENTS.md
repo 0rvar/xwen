@@ -845,6 +845,9 @@ attention.
 [records/qwen4-35b-prefill-gemm-and-folds.md](docs/records/qwen4-35b-prefill-gemm-and-folds.md)
 is the fourth and fifth: a split-activation gemm for the BF16 hyper-connection planes
 at prefill, and two exact folds in the shared attention and MoE blocks.
+[records/qwen4-35b-prefill-hc-write-norm.md](docs/records/qwen4-35b-prefill-hc-write-norm.md)
+is the sixth: the carrier write-back and the next gate's norm in one kernel at
+prefill, bitwise, with the table of every prefill profile row above 1%.
 Ground truth is llama.cpp `src/models/qwen4exp.cpp` at aace1f5 and the GGUF's own
 metadata and tensor table, in that order; transformers' `modular_qwen4_moe.py` is a thin
 subclass of `qwen4_exp` and is for intent.
@@ -1064,6 +1067,17 @@ Traps that are silent:
   bit-identical on every checkpoint by construction, so they are timing arms and an
   A/B with them proves nothing about output
   ([record](docs/records/qwen4-35b-prefill-gemm-and-folds.md)).
+  `XWEN_HC_WRITE_NORM_CLASSIC=1` (652e873) is bit-identical too, on this checkpoint
+  and on Flash-Next: it keeps the prefill carrier write-back and the next gate's norm
+  as two launches where the default runs `kernel_hc_write_norm`. The dump key
+  `hc_write_norm` reads `mixed f/t` by DEFAULT on a file with a PLE layer, 158/160 here
+  at 3851 tokens and 95/96 on Flash-Next at 600, the write ahead of the PLE layer never
+  folding, so `mixed` there is not a fault. In `run_stack_hc` the carrier `stream` is
+  current at every statement and a tapped forward takes the untapped route; a change
+  that defers a write breaks both. The stack profiler's `ResidualAttn` and
+  `ResidualFfn` stages record only where the pair is two launches, so a stack profile
+  from before 652e873 does not compare row for row with one after
+  ([record](docs/records/qwen4-35b-prefill-hc-write-norm.md)).
 - **The fused hyper-connection decode gate runs on all 81 gates since 4597170, and it
   is a second table row, not a general partition.** Until then it never ran here while
   the dump said `"hc_gate":"fused"`: the down kernel was fitted to Flash-Next's carrier
@@ -1234,9 +1248,9 @@ dense pair as last fitted: **27B 24.8-25.3 plain, 37.5-38.2 drafted on code**
 (2026-08-08), **3.8-27B 23.7-24.8 plain, 34.4-35.7 drafted on code** (2026-08-15).
 Prefill: **35B 3081-3090 at 3803 tokens** and **Flash-Next 1140 at 3851** (2026-08-30 and
 2026-09-05), **Flash-Next 428-456 at 131424** (2026-09-06, sparse-tile attention; 231 that
-morning), **Qwen4-35B-A3B 2776-2792 at 3851** and 1018 at 131,411 (2026-12-07; those are one lever old, 03325f1 putting prefill attention
+morning), **Qwen4-35B-A3B 2776-2792 at 3851** and 1018 at 131,411 (2026-12-07; those are four levers old, 03325f1 putting prefill attention
 on a tensor kernel for +10.0% at 3851, +21.2% at 16k and +33.1% at 65k on top by paired
-A/B on a shared machine, and 61c4c81 with 96e45e7 another +8.3 to +8.8% at 3851 on top of that, relative only until a quiet re-measure), the dense **27B 702 at 880 tokens** (2026-07-29; recorded as "at 925" until
+A/B on a shared machine, 61c4c81 with 96e45e7 another +8.3 to +8.8% at 3851 on top of that, and 652e873 about +2% more, relative only until a quiet re-measure), the dense **27B 702 at 880 tokens** (2026-07-29; recorded as "at 925" until
 2026-09-06, which is the bench fixture's NAME and not its token count). Read a drafted or an A/B figure
 only against the arm measured in its own session.
 

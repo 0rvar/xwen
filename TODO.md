@@ -536,6 +536,10 @@ line with this model's price. Nothing is promoted. The Front is nine.]
     2026-12-08: on Qwen4-35B-A3B the same glue (norm_inject, mix, write) is 141 ms of a
     1205 ms profiled prefill at 3851 tokens on 03325f1, bandwidth-bound, the largest row
     left there ([record](docs/records/qwen4-35b-prefill-gemm-and-folds.md), "Lever D").
+    2026-12-08, later: shipped in part on both qwen4exp checkpoints, 652e873 (write and
+    next norm in one kernel, bitwise, +1.8 to +2.6% at 3851 paired). Remainder: `hc_mix`
+    folded into the up gemm's store, est. 3.5%, entry `bottleneck_mix` in src/qwen4exp/hc.rs
+    ([record](docs/records/qwen4-35b-prefill-hc-write-norm.md)).
   From: Flash-Next perf ledger, re-ranked from the measured budgets (2026-09-05, step 4).
 
 - [ ] [measured] **GDN prefill (`mixer_delta`, ranked 2nd at 20% by the profiler, unpriced).** No

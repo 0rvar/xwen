@@ -280,6 +280,9 @@ On a 1205 ms prefill at 3851 tokens:
 | Down-plane geometry | perhaps 0.6% | below the bar |
 | Two remaining broadcast multiplies | 6 ms | below the bar |
 
+Later on 2026-12-08 the first row was built in part: 652e873 runs the write and the
+next gate's norm as one kernel ([record](qwen4-35b-prefill-hc-write-norm.md)).
+
 ## Not taken now
 
 - **A principled accumulation for the split kernel.** A second destination tensor for
