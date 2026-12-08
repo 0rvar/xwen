@@ -25,6 +25,29 @@ pub fn matmul_bf16(weight: &Tensor, x: &Tensor) -> Result<Tensor> {
     dispatch::run_matmul_bf16(weight, x)
 }
 
+/// [`matmul_bf16`] with the gemm above 8 rows on the split-activation tensor
+/// kernel (`bf16_split.metal`): each activation is staged as two half values,
+/// `hi = half(x)` and `lo = half(x - hi)`, and both products accumulate in
+/// f32, so the activation keeps 22 significant bits where the one-term tensor
+/// gemm consumes it at less than f16 precision. On the hyper-connection inputs
+/// of a real Qwen4-35B-A3B prefill it sits closer to an f64 reference than
+/// candle's f32 gemm (the figures are in the kernel's header).
+///
+/// The weight is still staged to half, so the plane must sit inside f16's
+/// range, and so must EVERY ACTIVATION: one past 65504 stages as infinity and
+/// the kernel has no way to say so. A caller proves the bound before it
+/// routes here. Up to 8 rows this is the same exact gemv as [`matmul_bf16`].
+pub fn matmul_bf16_split(weight: &Tensor, x: &Tensor) -> Result<Tensor> {
+    dispatch::run_matmul_bf16_split(weight, x)
+}
+
+/// The one-term tensor gemm by name, whatever the process's switches say, for
+/// a test that compares it with [`matmul_bf16_split`].
+#[cfg(test)]
+pub(crate) fn matmul_bf16_one_term(weight: &Tensor, x: &Tensor) -> Result<Tensor> {
+    dispatch::run_matmul_bf16_variant(weight, x, dispatch::F16MmKernel::Tensor)
+}
+
 /// Row count up to which [`matmul_bf16`] is the exact-widening gemv. Above it
 /// the weight is staged to half.
 pub const MATMUL_BF16_GEMV_MAX_ROWS: usize = dispatch::BF16_GEMV_MAX_ROWS;
@@ -341,5 +364,194 @@ mod tests {
         let w = Tensor::zeros((64, 32), DType::BF16, &device).unwrap();
         let x9 = Tensor::zeros((9, 32), DType::F32, &device).unwrap();
         assert!(dispatch::run_matmul_bf16_variant(&w, &x9, F16MmKernel::TensorMixed).is_err());
+    }
+
+    /// A bf16-representable `[n_out, k]` weight on `device`, with its values.
+    fn bf16_weight(
+        n_out: usize,
+        k: usize,
+        seed: u64,
+        scale: f32,
+        device: &Device,
+    ) -> (Tensor, Vec<f32>) {
+        let v: Vec<f32> = pseudo_random(n_out * k, seed, -1.0, 1.0)
+            .iter()
+            .map(|x| scale * x)
+            .collect();
+        let bf = Tensor::from_vec(v, (n_out, k), &Device::Cpu)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap();
+        let vals = bf
+            .to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        (bf.to_device(device).unwrap(), vals)
+    }
+
+    /// `x @ w^T` in f64 on the host, every element.
+    fn host_f64(x: &[f32], w: &[f32], t: usize, k: usize, n_out: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(t * n_out);
+        for r in 0..t {
+            for o in 0..n_out {
+                let mut acc = 0f64;
+                for j in 0..k {
+                    acc += x[r * k + j] as f64 * w[o * k + j] as f64;
+                }
+                out.push(acc as f32);
+            }
+        }
+        out
+    }
+
+    fn host(t: &Tensor) -> Vec<f32> {
+        t.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+    }
+
+    /// The split-activation gemm against an f64 host reference, every output
+    /// element, at the two hyper-connection shapes of Qwen4-35B-A3B and at a
+    /// shape whose rows and tokens both end in partial tiles. Activations
+    /// span six decades so the two half terms both carry signal. It has to sit
+    /// in the f32 class, where candle's f32 gemm is, and the one-term tensor
+    /// gemm has to sit well outside it on the same operands, which is what
+    /// says the two are different kernels and that the second term is live.
+    #[test]
+    fn the_split_gemm_is_in_the_f32_class_and_the_one_term_gemm_is_not() {
+        let device = metal_device().unwrap();
+        // (n_out, k, tokens)
+        for (n_out, k, t) in [
+            (256usize, 8192usize, 300usize),
+            (8192, 256, 130),
+            (100, 96, 9),
+            (64, 32, 129),
+        ] {
+            let (w, wv) = bf16_weight(n_out, k, 0xB16 + n_out as u64, 0.5, &device);
+            let xv: Vec<f32> = pseudo_random(t * k, 0x51 + t as u64, -1.0, 1.0)
+                .iter()
+                .enumerate()
+                .map(|(i, v)| v * [1e-3f32, 0.1, 1.0, 30.0, 400.0, 1e-5][i % 6])
+                .collect();
+            let x = Tensor::from_vec(xv.clone(), (t, k), &device).unwrap();
+            let want = host_f64(&xv, &wv, t, k, n_out);
+
+            let split = matmul_bf16_split(&w, &x).unwrap();
+            assert_eq!(split.dims(), [t, n_out]);
+            let one_term = dispatch::run_matmul_bf16_variant(&w, &x, F16MmKernel::Tensor).unwrap();
+            let w32 = Tensor::from_vec(wv.clone(), (n_out, k), &device).unwrap();
+            let candle = x.matmul(&w32.t().unwrap()).unwrap();
+
+            let (e_split, e_one, e_candle) = (
+                rel_l2(&host(&split), &want),
+                rel_l2(&host(&one_term), &want),
+                rel_l2(&host(&candle), &want),
+            );
+            assert!(
+                e_split <= 3e-6,
+                "[{n_out}, {k}] x {t}: split-activation gemm rel_l2 {e_split} (candle f32 {e_candle})"
+            );
+            assert!(
+                e_one >= 20.0 * e_split,
+                "[{n_out}, {k}] x {t}: the one-term gemm ({e_one}) should sit well outside \
+                 the split-activation gemm ({e_split})"
+            );
+            assert!(host(&split).iter().all(|v| v.is_finite()));
+        }
+    }
+
+    /// Activations whose low term is always a subnormal half: every element
+    /// in [1e-3, 0.1] by magnitude, so `hi` is a normal half and `x - hi` is
+    /// below half's smallest normal value. A kernel that flushed subnormal
+    /// halves would lose the low term and read in the one-term class; it is
+    /// held to the bar of the mixed-magnitude test, against the same f64
+    /// reference.
+    #[test]
+    fn the_split_gemm_keeps_a_subnormal_low_term() {
+        let device = metal_device().unwrap();
+        for (n_out, k, t) in [
+            (256usize, 8192usize, 300usize),
+            (8192, 256, 130),
+            (100, 96, 9),
+        ] {
+            let (w, wv) = bf16_weight(n_out, k, 0xB17 + n_out as u64, 0.5, &device);
+            let xv: Vec<f32> = pseudo_random(t * k, 0x52 + t as u64, -1.0, 1.0)
+                .iter()
+                .map(|v| v.signum() * (1e-3 + 0.099 * v.abs()))
+                .collect();
+            assert!(xv.iter().all(|v| (1e-3..=0.1).contains(&v.abs())));
+            let lo_subnormal = xv
+                .iter()
+                .filter(|v| {
+                    let lo = **v - half::f16::from_f32(**v).to_f32();
+                    lo != 0.0 && lo.abs() < 6.1035e-5
+                })
+                .count();
+            assert!(
+                lo_subnormal * 10 > xv.len() * 9,
+                "the low terms are not subnormal"
+            );
+            let x = Tensor::from_vec(xv.clone(), (t, k), &device).unwrap();
+            let want = host_f64(&xv, &wv, t, k, n_out);
+            let e_split = rel_l2(&host(&matmul_bf16_split(&w, &x).unwrap()), &want);
+            let e_one = rel_l2(&host(&matmul_bf16_one_term(&w, &x).unwrap()), &want);
+            assert!(e_split <= 3e-6, "[{n_out}, {k}] x {t}: rel_l2 {e_split}");
+            assert!(
+                e_one >= 20.0 * e_split,
+                "[{n_out}, {k}] x {t}: {e_one} against {e_split}"
+            );
+        }
+    }
+
+    /// Up to the gemv's row window the split entry point is the same exact
+    /// gemv `matmul_bf16` runs, bit for bit: the split kernel is a gemm only.
+    #[test]
+    fn the_split_entry_point_is_the_gemv_inside_its_row_window() {
+        let device = metal_device().unwrap();
+        let (n_out, k) = (256usize, 8192usize);
+        let (w, _) = bf16_weight(n_out, k, 0xC0DE, 0.5, &device);
+        for t in [1usize, MATMUL_BF16_GEMV_MAX_ROWS] {
+            let x = Tensor::from_vec(
+                pseudo_random(t * k, 0x77 + t as u64, -1.0, 1.0),
+                (t, k),
+                &device,
+            )
+            .unwrap();
+            let bits = |t: &Tensor| host(t).iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                bits(&matmul_bf16_split(&w, &x).unwrap()),
+                bits(&matmul_bf16(&w, &x).unwrap())
+            );
+        }
+    }
+
+    /// The activation contract, both sides of it. At f16's largest finite
+    /// value the result is still in the f32 class; past it `half(x)` is
+    /// infinity and the output is not finite, which is why a caller has to
+    /// prove the bound (`HcRead::split_bounds`) before routing here.
+    #[test]
+    fn the_split_gemm_needs_activations_inside_f16_range() {
+        let device = metal_device().unwrap();
+        let (n_out, k, t) = (64usize, 64usize, 16usize);
+        let (w, wv) = bf16_weight(n_out, k, 0xFACE, 0.5, &device);
+        let run = |peak: f32| {
+            let mut xv = pseudo_random(t * k, 0x99, -1.0, 1.0);
+            xv[5 * k + 7] = peak;
+            let x = Tensor::from_vec(xv.clone(), (t, k), &device).unwrap();
+            (
+                host(&matmul_bf16_split(&w, &x).unwrap()),
+                host_f64(&xv, &wv, t, k, n_out),
+            )
+        };
+        let (got, want) = run(65504.0);
+        assert!(got.iter().all(|v| v.is_finite()));
+        let e = rel_l2(&got, &want);
+        assert!(e <= 3e-6, "at f16's largest value: rel_l2 {e}");
+        let (got, _) = run(1.0e6);
+        assert!(
+            got[5 * n_out..6 * n_out].iter().any(|v| !v.is_finite()),
+            "an activation past f16's range must not produce a plausible row"
+        );
     }
 }

@@ -507,8 +507,11 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
         // Which bf16 routes a BF16-stored bottleneck projection has: "none"
         // (no plane held: a Q8_0 file, XWEN_HC_BF16_CLASSIC, or a plane the
         // kernels cannot read), "decode" (the fused gate's bf16 kernels and the
-        // bf16 gemv; prefill on exact f32) or "prefill" (XWEN_HC_BF16_PREFILL
-        // also puts prefill on the bf16 tensor gemm, and nothing revokes it).
+        // bf16 gemv; prefill on exact f32), "split" (as "decode", and a
+        // prefill matmul of this dump ran the split-activation bf16 gemm, the
+        // default above the dense gemm's row threshold; OBSERVED from the
+        // route counts) or "prefill" (XWEN_HC_BF16_PREFILL puts prefill on the
+        // one-term bf16 tensor gemm, and nothing revokes it).
         "hc_bf16": hc.bf16,
         // Raw read and bottleneck-matmul counts per route and phase, which the
         // three labels above and `hc_gemm` are derived from.
@@ -638,7 +641,15 @@ fn hc_provenance(model: &XwenModel) -> HcProvenance {
     };
     let (decode, prefill) = xwen::qwen4exp::hc::hc_route_counts();
     let phase = |c: &xwen::qwen4exp::hc::HcRouteCounts| {
-        let arm = |r: &[u64; 4]| json!({"qmatmul": r[0], "gemm": r[1], "bf16_gemv": r[2], "bf16_gemm": r[3]});
+        let arm = |r: &[u64; xwen::qwen4exp::hc::HC_MATMUL_ROUTES]| {
+            json!({
+                "qmatmul": r[0],
+                "gemm": r[1],
+                "bf16_gemv": r[2],
+                "bf16_gemm": r[3],
+                "bf16_split": r[4],
+            })
+        };
         json!({
             "gate_fused": c.gate_fused,
             "gate_split": c.gate_split,
@@ -646,6 +657,11 @@ fn hc_provenance(model: &XwenModel) -> HcProvenance {
             "down": arm(&c.down),
             "up": arm(&c.up),
         })
+    };
+    // Observed: a prefill matmul of this process ran the split-activation gemm.
+    let split_ran = {
+        let r = xwen::qwen4exp::hc::HcMatmul::Bf16Split as usize;
+        prefill.down[r] + prefill.up[r] > 0
     };
     HcProvenance {
         gate_decode: decode.gate_label(),
@@ -657,6 +673,8 @@ fn hc_provenance(model: &XwenModel) -> HcProvenance {
             && xwen::ops::hc_gemm_qmatmul() != xwen::ops::HcGemmQmatmul::Both
         {
             "prefill"
+        } else if split_ran {
+            "split"
         } else {
             "decode"
         },

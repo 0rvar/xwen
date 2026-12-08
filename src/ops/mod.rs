@@ -31,7 +31,7 @@ pub mod silu_mul;
 
 pub use attn_decode::attn_decode;
 pub use attn_glue::{attn_gate, cast_f16, cast_f32, permute_01, permute_01_f16, rope_neox};
-pub use bf16::{MATMUL_BF16_GEMV_MAX_ROWS, matmul_bf16, matmul_bf16_shape_ok};
+pub use bf16::{MATMUL_BF16_GEMV_MAX_ROWS, matmul_bf16, matmul_bf16_shape_ok, matmul_bf16_split};
 pub use channel_l2_norm::channel_l2_norm;
 pub use combine::combine;
 pub use conv2d_direct::{
@@ -1412,10 +1412,13 @@ pub fn hc_bf16_classic() -> bool {
 /// `XWEN_HC_BF16_PREFILL=1` opts a BF16-stored hyper-connection projection
 /// into the bf16 tensor gemm (`ops::matmul_bf16` above 8 rows) at prefill,
 /// from `ops::dense_mm_min_seq()` rows up. OFF by default, because that gemm
-/// stages the weight to half and is the reduced-precision class: on
-/// Qwen4-35B-A3B it moved 41 gates off exact f32, bought 4% of prefill and
-/// turned one replay step hard (2026-12-07), so it is kept as the measured
-/// candidate and not shipped. `XWEN_DENSE_MM_CLASSIC` revokes it like every
+/// consumes the f32 activation at reduced precision (relative error 3.6e-4
+/// against an f64 reference on real inputs, where the f32 matmul reads 1e-6;
+/// the weight staging is not the cause): on Qwen4-35B-A3B it moved 41 gates
+/// off exact f32, bought 4% of prefill and turned one replay step hard
+/// (2026-12-07), so it is kept as the measured candidate and not shipped.
+/// The default prefill route for these planes is the split-activation gemm
+/// ([`hc_bf16_split_classic`]), and this opt-in takes precedence over it. `XWEN_DENSE_MM_CLASSIC` revokes it like every
 /// dense-gemm route, and `XWEN_HC_GEMM_QMATMUL` per arm. Without BF16 planes
 /// (a Q8_0 file, or [`hc_bf16_classic`]) it does nothing.
 ///
@@ -1423,6 +1426,21 @@ pub fn hc_bf16_classic() -> bool {
 pub fn hc_bf16_prefill() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var_os("XWEN_HC_BF16_PREFILL").is_some())
+}
+
+/// `XWEN_HC_BF16_SPLIT_CLASSIC=1` returns a BF16-stored hyper-connection
+/// projection's prefill matmul from the split-activation tensor gemm
+/// (`ops::matmul_bf16_split`) to the f32 `QMatMul` it ran on before. Unset,
+/// a gate whose activations are provably inside f16's range takes that gemm
+/// from `ops::dense_mm_min_seq()` rows up; `XWEN_DENSE_MM_CLASSIC` and
+/// `XWEN_HC_GEMM_QMATMUL` revoke it like every dense-gemm route, and
+/// [`hc_bf16_prefill`] takes precedence over it. Decode is untouched either
+/// way. Without BF16 planes it does nothing.
+///
+/// PRESENCE-BASED and cached, like the sibling switches.
+pub fn hc_bf16_split_classic() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_HC_BF16_SPLIT_CLASSIC").is_some())
 }
 
 /// Whether the fused decode gate can run in this process AT ALL: neither kill

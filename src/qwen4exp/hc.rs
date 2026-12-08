@@ -33,11 +33,16 @@
 //! A file may store a bottleneck projection BF16 instead of Q8_0
 //! (Qwen4-35B-A3B's `hc_ffn_*` and `output_hc_*`). `QMatMul` holds it as
 //! f32, and that exact f32 matmul is what such a projection runs at prefill.
-//! The gate ALSO keeps it as a dense BF16 plane for the small-batch paths,
-//! which widen bf16 to f32 exactly: the fused decode gate has bf16 kernels,
-//! and the split path runs the bf16 gemv up to its 8 rows. The bf16 tensor
-//! gemm above that stages the weight to half, so it is opt-in
-//! (`XWEN_HC_BF16_PREFILL`) and off under `XWEN_DENSE_MM_CLASSIC`.
+//! The gate ALSO keeps it as a dense BF16 plane, which the small-batch paths
+//! widen to f32 exactly: the fused decode gate has bf16 kernels, and the
+//! split path runs the bf16 gemv up to its 8 rows. At prefill the plane runs
+//! the split-activation tensor gemm (`ops::matmul_bf16_split`), which carries
+//! the activation as two half terms and sits as close to an f64 reference as
+//! the f32 matmul does, for a gate whose activations are provably inside
+//! f16's range ([`HcRead::split_bounds`]); `XWEN_HC_BF16_SPLIT_CLASSIC`
+//! returns those matmuls to the f32 `QMatMul`. The one-term bf16 tensor gemm
+//! consumes the f32 activation at reduced precision, so it stays the opt-in
+//! (`XWEN_HC_BF16_PREFILL`). Both are off under `XWEN_DENSE_MM_CLASSIC`.
 //! `XWEN_HC_BF16_CLASSIC` drops the planes and with them every bf16 route.
 //!
 //! Each fused path is taken only for a geometry its kernels cover
@@ -67,7 +72,13 @@ pub enum HcMatmul {
     Bf16Gemv,
     /// The bf16 tensor gemm (`ops::matmul_bf16` above 8 rows).
     Bf16Gemm,
+    /// The split-activation bf16 tensor gemm (`ops::matmul_bf16_split` above
+    /// 8 rows).
+    Bf16Split,
 }
+
+/// Number of [`HcMatmul`] routes, the width of a per-projection count.
+pub const HC_MATMUL_ROUTES: usize = 5;
 
 /// Reads and bottleneck matmuls per route since process start, for one phase:
 /// one-token reads (decode) or multi-token ones (prefill).
@@ -82,9 +93,9 @@ pub struct HcRouteCounts {
     pub gate_candle: u64,
     /// Split-path down projections, indexed by [`HcMatmul`] in declaration
     /// order.
-    pub down: [u64; 4],
+    pub down: [u64; HC_MATMUL_ROUTES],
     /// Split-path up projections, likewise.
-    pub up: [u64; 4],
+    pub up: [u64; HC_MATMUL_ROUTES],
 }
 
 impl HcRouteCounts {
@@ -116,7 +127,7 @@ impl HcRouteCounts {
     /// `mixed` for anything else (a bf16 route, or gates that differ), and
     /// `None` when the phase ran no split matmul.
     pub fn gemm_label(&self) -> Option<&'static str> {
-        let all = |c: &[u64; 4], r: HcMatmul| c.iter().sum::<u64>() == c[r as usize];
+        let all = |c: &[u64; HC_MATMUL_ROUTES], r: HcMatmul| c.iter().sum::<u64>() == c[r as usize];
         if self.down.iter().chain(&self.up).sum::<u64>() == 0 {
             return None;
         }
@@ -138,7 +149,7 @@ impl HcRouteCounts {
     }
 }
 
-const ROUTE_SLOTS: usize = 11;
+const ROUTE_SLOTS: usize = 3 + 2 * HC_MATMUL_ROUTES;
 static ROUTES: [[AtomicU64; ROUTE_SLOTS]; 2] =
     [const { [const { AtomicU64::new(0) }; ROUTE_SLOTS] }; 2];
 
@@ -156,11 +167,24 @@ pub fn hc_route_counts() -> (HcRouteCounts, HcRouteCounts) {
             gate_fused: v(0),
             gate_split: v(1),
             gate_candle: v(2),
-            down: [v(3), v(4), v(5), v(6)],
-            up: [v(7), v(8), v(9), v(10)],
+            down: std::array::from_fn(|i| v(3 + i)),
+            up: std::array::from_fn(|i| v(3 + HC_MATMUL_ROUTES + i)),
         }
     };
     (phase(0), phase(1))
+}
+
+/// The process switches a BF16 plane's prefill route depends on.
+#[derive(Clone, Copy, Debug)]
+struct Bf16Switches {
+    /// This arm's `XWEN_HC_GEMM_QMATMUL`.
+    on_qmatmul: bool,
+    dense_mm_classic: bool,
+    dense_mm_min_seq: usize,
+    /// `XWEN_HC_BF16_PREFILL`.
+    one_term: bool,
+    /// `XWEN_HC_BF16_SPLIT_CLASSIC`.
+    split_classic: bool,
 }
 
 /// One hyper-connection read gate: the grouped norm, the low-rank mix-weight
@@ -196,6 +220,11 @@ pub struct HcRead {
     /// own pages made resident beside it: about 0.33 GB on Qwen4-35B-A3B.
     down_bf16: Option<Tensor>,
     up_bf16: Option<Tensor>,
+    /// Whether each BF16 plane may take the split-activation gemm at prefill:
+    /// the plane is held and every activation it can be handed is provably
+    /// inside f16's range ([`split_bounds`](Self::split_bounds)).
+    down_split: bool,
+    up_split: bool,
     /// Whether this device can launch the fused gate's two kernels for this
     /// gate's weights, asked once.
     gate_launches: OnceLock<bool>,
@@ -292,6 +321,11 @@ impl HcRead {
         )?;
         gate.down_bf16 = down_bf16;
         gate.up_bf16 = up_bf16;
+        // Under its kill switch the split route is never taken, so its
+        // bounds are not computed.
+        if !crate::ops::hc_bf16_split_classic() {
+            (gate.down_split, gate.up_split) = gate.split_bounds()?;
+        }
         Ok(gate)
     }
 
@@ -335,6 +369,7 @@ impl HcRead {
     pub(crate) fn with_bf16_planes(mut self, down: Option<Tensor>, up: Option<Tensor>) -> Self {
         self.down_bf16 = down.filter(Self::bf16_readable);
         self.up_bf16 = up.filter(Self::bf16_readable);
+        (self.down_split, self.up_split) = self.split_bounds().expect("split bounds");
         self.gate_launches = OnceLock::new();
         self
     }
@@ -359,36 +394,193 @@ impl HcRead {
         }
     }
 
-    /// The BF16 plane a split-path matmul of `rows` rows reads, when it reads
-    /// one: always inside the gemv's row window, where bf16 widens exactly,
-    /// and above it only when the prefill opt-in is on, no switch revokes the
-    /// gemm (`on_qmatmul` is this arm's `XWEN_HC_GEMM_QMATMUL`) and the batch
-    /// is one the dense gemm would also take.
-    fn bf16_at(plane: &Option<Tensor>, rows: usize, on_qmatmul: bool) -> Option<&Tensor> {
-        let gemm = crate::ops::hc_bf16_prefill()
-            && !on_qmatmul
-            && !crate::ops::dense_mm_classic()
-            && rows > crate::ops::dense_mm_min_seq();
-        plane
-            .as_ref()
-            .filter(|_| rows <= crate::ops::MATMUL_BF16_GEMV_MAX_ROWS || gemm)
+    /// Largest proven activation magnitude a gate may hand the split-activation
+    /// gemm: half of f16's largest finite value (65504), past which its
+    /// `half(x)` is infinity. The factor of two is room for the f32 rounding
+    /// of the norm and the matmul the bound is derived over.
+    const SPLIT_ACTIVATION_MAX: f64 = 32752.0;
+
+    /// Largest share of a plane's energy the split-activation gemm may lose by
+    /// staging it as half: `||w - half(w)|| / ||w||`, which is what weights in
+    /// half's subnormal range and below it cost. The shipped Qwen4-35B-A3B
+    /// planes read at most 7e-9 (held under 2e-8 with the file in the cache); a plane
+    /// past this keeps the f32 matmul, which reads its weights whole.
+    const SPLIT_WEIGHT_FLOOR_MAX: f64 = 1e-7;
+
+    /// Whether the down and the up projection may take the split-activation
+    /// gemm: `(down, up)`, each true when its BF16 plane is held and no input
+    /// it can be handed leaves f16's range. The kernel cannot report an
+    /// activation it staged as infinity, so the bound is proved here, from
+    /// the weights alone, and a gate that fails it keeps the f32 matmul.
+    ///
+    /// The down projection reads the grouped-normed carrier. Within a stream
+    /// `|x_i| / rms(x) <= sqrt(hidden)`, so every element is at most
+    /// `sqrt(hidden) * max|norm_w|` and the row's L2 norm at most
+    /// `sqrt(hc_count * hidden) * max|norm_w|`. The up projection reads
+    /// `silu(z / hc_count)` with `z` the down projection's output, and
+    /// `|silu(t)| <= |t|`, so by Cauchy-Schwarz it is at most the largest
+    /// down row's L2 norm times that carrier norm, over `hc_count`. The
+    /// first step needs an RMS norm that divides by something positive, so a
+    /// gate whose eps is not positive and finite takes neither.
+    ///
+    /// Each plane must also lose little to half's floor
+    /// ([`SPLIT_WEIGHT_FLOOR_MAX`](Self::SPLIT_WEIGHT_FLOOR_MAX)). Its range is
+    /// already established: a plane is held only when every weight is inside
+    /// f16's (`bf16_plane`).
+    fn split_bounds(&self) -> Result<(bool, bool)> {
+        if self.down_bf16.is_none() && self.up_bf16.is_none() {
+            return Ok((false, false));
+        }
+        if !(self.eps.is_finite() && self.eps > 0.0) {
+            return Ok((false, false));
+        }
+        let (down_in, up_in) = self.activation_bounds()?;
+        let inside = |b: f64| b <= Self::SPLIT_ACTIVATION_MAX;
+        let keeps = |plane: &Option<Tensor>| -> Result<bool> {
+            Ok(match plane {
+                Some(p) => Self::weight_floor_loss(p)? <= Self::SPLIT_WEIGHT_FLOOR_MAX,
+                None => false,
+            })
+        };
+        Ok((
+            inside(down_in) && keeps(&self.down_bf16)?,
+            up_in.is_some_and(inside) && keeps(&self.up_bf16)?,
+        ))
+    }
+
+    /// A BF16 plane's values on the host.
+    fn plane_host(plane: &Tensor) -> Result<Vec<f32>> {
+        Ok(plane
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?)
+    }
+
+    /// `||w - half(w)|| / ||w||` for a plane, in f64: what staging it as half
+    /// loses. Zero for an all-zero plane, infinite for one holding a value
+    /// that is not finite, which no bound can be proved over.
+    fn weight_floor_loss(plane: &Tensor) -> Result<f64> {
+        let (mut lost, mut all) = (0f64, 0f64);
+        for v in Self::plane_host(plane)? {
+            if !v.is_finite() {
+                return Ok(f64::INFINITY);
+            }
+            let d = v as f64 - half::f16::from_f32(v).to_f64();
+            lost += d * d;
+            all += v as f64 * v as f64;
+        }
+        Ok(if all > 0.0 { (lost / all).sqrt() } else { 0.0 })
+    }
+
+    /// The largest of `values`, or infinity when any of them is not finite: a
+    /// maximum that a NaN cannot hide in.
+    fn max_or_unbounded(values: impl Iterator<Item = f64>) -> f64 {
+        let mut m = 0f64;
+        for v in values {
+            if !v.is_finite() {
+                return f64::INFINITY;
+            }
+            m = m.max(v);
+        }
+        m
+    }
+
+    /// The largest magnitude the down projection's input can take, and the up
+    /// projection's when it can be bounded: [`split_bounds`](Self::split_bounds)
+    /// has the argument. The up bound needs the down projection's rows, and
+    /// reads them from the BF16 plane; without one it is `None`, a gate with
+    /// only its up projection BF16 being a shape no file here has.
+    ///
+    /// Summed on the host in f64: an f32 square of a small weight underflows,
+    /// and a bound must not come out low. A norm weight or a down weight that
+    /// is not finite gives an infinite bound, which is outside.
+    fn activation_bounds(&self) -> Result<(f64, Option<f64>)> {
+        let max_norm_w = Self::max_or_unbounded(
+            self.norm_w
+                .flatten_all()?
+                .to_vec1::<f32>()?
+                .iter()
+                .map(|v| v.abs() as f64),
+        );
+        let down_in = (self.hidden as f64).sqrt() * max_norm_w;
+        let up_in = match &self.down_bf16 {
+            Some(down) => {
+                let k = down.dim(1)?;
+                let row_sq = Self::max_or_unbounded(
+                    Self::plane_host(down)?
+                        .chunks_exact(k)
+                        .map(|row| row.iter().map(|v| *v as f64 * *v as f64).sum::<f64>()),
+                );
+                let carrier_l2 = ((self.hc_count * self.hidden) as f64).sqrt() * max_norm_w;
+                Some(row_sq.sqrt() * carrier_l2 / self.hc_count as f64)
+            }
+            None => None,
+        };
+        Ok((down_in, up_in))
+    }
+
+    /// How many of the two projections may take the split-activation gemm.
+    pub fn split_planes(&self) -> usize {
+        usize::from(self.down_split) + usize::from(self.up_split)
+    }
+
+    /// The route a BF16 plane's split-path matmul of `rows` rows takes, when
+    /// it reads the plane at all: the widening gemv inside its row window; above
+    /// it the one-term tensor gemm when that is opted in, else the
+    /// split-activation gemm when this projection's bound holds (`split_ok`)
+    /// and `XWEN_HC_BF16_SPLIT_CLASSIC` is unset. Both gemms need a batch the
+    /// dense gemm would also take and no switch revoking it (`on_qmatmul` is
+    /// this arm's `XWEN_HC_GEMM_QMATMUL`).
+    fn bf16_route(rows: usize, on_qmatmul: bool, split_ok: bool) -> Option<HcMatmul> {
+        Self::bf16_route_under(
+            rows,
+            split_ok,
+            Bf16Switches {
+                on_qmatmul,
+                dense_mm_classic: crate::ops::dense_mm_classic(),
+                dense_mm_min_seq: crate::ops::dense_mm_min_seq(),
+                one_term: crate::ops::hc_bf16_prefill(),
+                split_classic: crate::ops::hc_bf16_split_classic(),
+            },
+        )
+    }
+
+    /// [`bf16_route`](Self::bf16_route) as a function of the switches, which
+    /// the process reads once.
+    fn bf16_route_under(rows: usize, split_ok: bool, s: Bf16Switches) -> Option<HcMatmul> {
+        if rows <= crate::ops::MATMUL_BF16_GEMV_MAX_ROWS {
+            return Some(HcMatmul::Bf16Gemv);
+        }
+        if s.on_qmatmul || s.dense_mm_classic || rows <= s.dense_mm_min_seq {
+            return None;
+        }
+        if s.one_term {
+            Some(HcMatmul::Bf16Gemm)
+        } else if split_ok && !s.split_classic {
+            Some(HcMatmul::Bf16Split)
+        } else {
+            None
+        }
     }
 
     /// One bottleneck matmul of the split path, and the route it took.
     fn bottleneck(
         lin: &QLinear,
         bf16: &Option<Tensor>,
+        split_ok: bool,
         x: &Tensor,
         rows: usize,
         on_qmatmul: bool,
     ) -> Result<(Tensor, HcMatmul)> {
-        if let Some(w) = Self::bf16_at(bf16, rows, on_qmatmul) {
-            let route = if rows <= crate::ops::MATMUL_BF16_GEMV_MAX_ROWS {
-                HcMatmul::Bf16Gemv
-            } else {
-                HcMatmul::Bf16Gemm
+        let plane = bf16
+            .as_ref()
+            .and_then(|w| Self::bf16_route(rows, on_qmatmul, split_ok).map(|r| (w, r)));
+        if let Some((w, route)) = plane {
+            let out = match route {
+                HcMatmul::Bf16Split => crate::ops::matmul_bf16_split(w, x)?,
+                _ => crate::ops::matmul_bf16(w, x)?,
             };
-            Ok((crate::ops::matmul_bf16(w, x)?, route))
+            Ok((out, route))
         } else if on_qmatmul {
             Ok((lin.forward(x)?, HcMatmul::QMatMul))
         } else if lin.gemm_at(rows) {
@@ -554,6 +746,8 @@ impl HcRead {
             up,
             down_bf16: None,
             up_bf16: None,
+            down_split: false,
+            up_split: false,
             gate_launches: OnceLock::new(),
             inject,
             inject_dense,
@@ -740,15 +934,18 @@ impl HcRead {
         // separately revocable by `XWEN_HC_GEMM_QMATMUL` because their shapes
         // differ (down k = hc_count*hidden, up k = low_rank). Below the gemm's
         // row threshold a Q8_0 projection is the same `QMatMul` gemv either
-        // way. A projection held as a BF16 plane takes the bf16 gemv inside
-        // its row window and the exact f32 `QMatMul` above it, where the bf16
-        // tensor gemm is the opt-in (`bf16_at`).
+        // way. A projection held as a BF16 plane takes the route
+        // `bf16_route` names: the bf16 gemv inside its row window, the
+        // split-activation gemm above the dense gemm's threshold, the
+        // one-term tensor gemm there when it is opted in, and the exact f32
+        // `QMatMul` otherwise.
         let arms = crate::ops::hc_gemm_qmatmul();
         let (low_in, down_route) = crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
             crate::ops::dup(crate::ops::DupStage::HcGemm, rows, || {
                 Self::bottleneck(
                     &self.down,
                     &self.down_bf16,
+                    self.down_split,
                     &normed,
                     rows,
                     arms.down_on_qmatmul(),
@@ -761,10 +958,17 @@ impl HcRead {
         })?;
         let (up, up_route) = crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
             crate::ops::dup(crate::ops::DupStage::HcGemm, rows, || {
-                Self::bottleneck(&self.up, &self.up_bf16, &low, rows, arms.up_on_qmatmul())
+                Self::bottleneck(
+                    &self.up,
+                    &self.up_bf16,
+                    self.up_split,
+                    &low,
+                    rows,
+                    arms.up_on_qmatmul(),
+                )
             })
         })?;
-        count_route(rows, 7 + up_route as usize);
+        count_route(rows, 3 + HC_MATMUL_ROUTES + up_route as usize);
         let mixed = crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
             crate::ops::hc_mix(&up, &normed, self.hc_count, self.hidden)
         })?;
@@ -1534,12 +1738,15 @@ mod tests {
     /// A gate whose projections the file stores BF16, at Qwen4-35B-A3B's
     /// geometry (four streams of 2048, bottleneck 256, a 256-run carrier). It
     /// decodes on the fused gate's bf16 kernels, takes the bf16 gemv on the
-    /// split path inside that kernel's row window, and above it runs the exact
-    /// f32 `QMatMul` unless the prefill opt-in is on. Each arm is pinned
-    /// BITWISE against the kernels it should have called, which is what proves
-    /// the route; the oracle bound is what proves the numbers.
+    /// split path inside that kernel's row window, runs the exact f32
+    /// `QMatMul` from there to the dense gemm's row threshold, and above that
+    /// the split-activation gemm (or the one-term tensor gemm when the prefill
+    /// opt-in is on, or `QMatMul` again under a switch that revokes both).
+    /// Each arm is pinned BITWISE against the kernels it should have called,
+    /// which is what proves the route; the oracle bound is what proves the
+    /// numbers, and the split-activation gemm is held to the f32 bound.
     #[test]
-    fn a_bf16_gate_decodes_on_bf16_kernels_and_prefills_on_f32() {
+    fn a_bf16_gate_decodes_on_bf16_kernels_and_prefills_on_the_split_gemm() {
         let dev = dev();
         let (hc_count, hidden, low_rank) = (4usize, 2048usize, 256usize);
         let width = hc_count * hidden;
@@ -1588,6 +1795,11 @@ mod tests {
         let gate = f32_gate.with_bf16_planes(Some(down_bf.clone()), Some(up_bf.clone()));
         assert_eq!(gate.bf16_planes(), 2);
         assert_eq!(
+            gate.split_planes(),
+            2,
+            "these weights bound both activations far inside f16's range"
+        );
+        assert_eq!(
             gate.decodes_fused(),
             ceiling >= 1,
             "a bf16 gate at this geometry takes the fused decode gate when it is on"
@@ -1603,7 +1815,9 @@ mod tests {
             inject_w: inject_v,
         };
 
-        let mut sizes = vec![1usize, gemv_rows, gemv_rows + 1, 64];
+        // 32 is the last row count below the dense gemm's default threshold,
+        // 64 and 200 are above it, 200 with a partial token tile.
+        let mut sizes = vec![1usize, gemv_rows, gemv_rows + 1, 32, 64, 200];
         if ceiling >= 1 {
             sizes.extend([ceiling, ceiling + 1]);
         }
@@ -1617,7 +1831,7 @@ mod tests {
             let (mixed, inject) = gate.read(&stream).unwrap();
             let inject = inject.expect("a block gate has an injection head");
 
-            let split = |bf16_down: bool, bf16_up: bool| {
+            let chain = |down_route: Option<HcMatmul>, up_route: Option<HcMatmul>, forced: bool| {
                 let (normed, _) = crate::ops::hc_norm(
                     &stream,
                     &gate.norm_w,
@@ -1627,26 +1841,40 @@ mod tests {
                     eps as f32,
                 )
                 .unwrap();
-                let low_in = if bf16_down {
-                    crate::ops::matmul_bf16(&down_bf, &normed).unwrap()
-                } else {
-                    gate.down.forward(&normed).unwrap()
-                };
+                // The entry points production calls, so the pin below is
+                // on its route, except the one-term gemm, which is named:
+                // above the gemv's window `matmul_bf16` is the classic
+                // float-tile gemm under XWEN_ATTN_MM_CLASSIC.
+                let mm =
+                    |route: Option<HcMatmul>, w: &Tensor, lin: &QLinear, x: &Tensor| match route {
+                        Some(HcMatmul::Bf16Split) => crate::ops::matmul_bf16_split(w, x).unwrap(),
+                        Some(HcMatmul::Bf16Gemm) if forced => {
+                            crate::ops::bf16::matmul_bf16_one_term(w, x).unwrap()
+                        }
+                        Some(_) => crate::ops::matmul_bf16(w, x).unwrap(),
+                        None => lin.forward(x).unwrap(),
+                    };
+                let low_in = mm(down_route, &down_bf, &gate.down, &normed);
                 let low = crate::ops::hc_silu_quarter(&low_in, hc_count).unwrap();
-                let up = if bf16_up {
-                    crate::ops::matmul_bf16(&up_bf, &low).unwrap()
-                } else {
-                    gate.up.forward(&low).unwrap()
-                };
+                let up = mm(up_route, &up_bf, &gate.up, &low);
                 crate::ops::hc_mix(&up, &normed, hc_count, hidden).unwrap()
             };
-            // The opt-in tensor gemm, with everything that revokes it.
+            // The gemm above the gemv's window, with everything that revokes
+            // it: the one-term opt-in, else the split-activation default.
             let gemm = |on_qmatmul: bool| {
-                crate::ops::hc_bf16_prefill()
-                    && !on_qmatmul
+                let on = !on_qmatmul
                     && !crate::ops::dense_mm_classic()
-                    && n > crate::ops::dense_mm_min_seq()
+                    && n > crate::ops::dense_mm_min_seq();
+                if on && crate::ops::hc_bf16_prefill() {
+                    Some(HcMatmul::Bf16Gemm)
+                } else if on && !crate::ops::hc_bf16_split_classic() {
+                    Some(HcMatmul::Bf16Split)
+                } else {
+                    None
+                }
             };
+            let gemv = Some(HcMatmul::Bf16Gemv);
+            let split = |d, u| chain(d, u, false);
             let (want, exact) = if n <= ceiling {
                 let (low, _, scales) = crate::ops::hc_gate_down(
                     &stream,
@@ -1672,30 +1900,60 @@ mod tests {
                 .unwrap();
                 (mixed, true)
             } else if n <= gemv_rows {
-                (split(true, true), true)
+                (split(gemv, gemv), true)
             } else {
                 let (d, u) = (gemm(arms.down_on_qmatmul()), gemm(arms.up_on_qmatmul()));
-                (split(d, u), !(d || u))
+                let one_term = |r| r == Some(HcMatmul::Bf16Gemm);
+                (split(d, u), !(one_term(d) || one_term(u)))
             };
             assert_eq!(
                 bits(&mixed),
                 bits(&want),
                 "n = {n}: the read took another route"
             );
-            if n > gemv_rows && exact {
-                // The two prefill routes are different code with different
+            if n > gemv_rows {
+                // The three prefill routes are different code with different
                 // numbers, so the pin above is not one chain compared with
-                // itself.
+                // itself. The gemv's window ends at 8 rows, so from 9 up the
+                // one-term and the split-activation gemm are both tensor
+                // kernels, named here whatever the process's switches route.
+                let f32_route = split(None, None);
+                let one_term = chain(Some(HcMatmul::Bf16Gemm), Some(HcMatmul::Bf16Gemm), true);
+                let two_term = chain(Some(HcMatmul::Bf16Split), Some(HcMatmul::Bf16Split), true);
                 assert_ne!(
-                    bits(&mixed),
-                    bits(&split(true, true)),
+                    bits(&f32_route),
+                    bits(&one_term),
                     "n = {n}: the f32 route and the bf16 tensor gemm must differ"
                 );
+                {
+                    assert_ne!(
+                        bits(&f32_route),
+                        bits(&two_term),
+                        "n = {n}: the f32 route and the split-activation gemm must differ"
+                    );
+                    assert_ne!(
+                        bits(&one_term),
+                        bits(&two_term),
+                        "n = {n}: the one-term and the split-activation gemm must differ"
+                    );
+                    // The split-activation gemm is in the f32 class and the
+                    // one-term gemm is not, on the same inputs.
+                    let (want_mixed, _) = reference.read_batch(&stream_v, eps as f32);
+                    let e2 = rel_l2(&flat(&two_term), &want_mixed);
+                    let e1 = rel_l2(&flat(&one_term), &want_mixed);
+                    assert!(e2 <= 1e-5, "n = {n}: split-activation gemm rel_l2 {e2}");
+                    assert!(
+                        e1 > 4.0 * e2,
+                        "n = {n}: the one-term gemm ({e1}) should sit well outside \
+                         the split-activation gemm ({e2})"
+                    );
+                }
             }
 
-            // 1e-5 wherever every product is f32 over exactly widened weights;
-            // the bf16 tensor gemm stages half tiles, the reduced-precision
-            // class every prefill gemm here is in.
+            // 1e-5 wherever every product is f32 over exactly widened weights,
+            // which the split-activation gemm holds too; the one-term bf16
+            // tensor gemm consumes the activation at reduced precision, the
+            // class every other prefill gemm here is in.
             let tol = if exact { 1e-5 } else { 2e-3 };
             let (want_mixed, want_inject) = reference.read_batch(&stream_v, eps as f32);
             let e = rel_l2(&flat(&mixed), &want_mixed);
@@ -1896,39 +2154,324 @@ mod tests {
         }
     }
 
+    /// The split-activation gemm stages each activation as half, so a gate
+    /// takes it only where its weights prove no activation leaves f16's range.
+    /// A norm weight large enough to break the down projection's bound closes
+    /// both projections; a down projection whose rows are long enough to break
+    /// the up projection's bound closes that one alone. A closed projection
+    /// runs the f32 `QMatMul`, bit for bit.
+    #[test]
+    fn a_gate_outside_the_activation_bound_keeps_the_f32_matmul() {
+        let dev = dev();
+        let (hc_count, hidden, low_rank) = (4usize, 2048usize, 256usize);
+        let width = hc_count * hidden;
+        let eps = 1e-6f64;
+        let n = 64usize;
+        assert!(n > crate::ops::dense_mm_min_seq() || crate::ops::dense_mm_min_seq() != 32);
+        let inject_v: Vec<f32> = seeded(hc_count * width, 3222)
+            .iter()
+            .map(|v| 0.04 * v)
+            .collect();
+        let inject_t = tensor2(&inject_v, hc_count, width, &dev);
+        let up_src: Vec<f32> = seeded(width * low_rank, 3424)
+            .iter()
+            .map(|v| 0.1 * v)
+            .collect();
+        let (up_bf, up_f, _) = bf16_rounded(&dev, up_src, width, low_rank);
+        let stream_v: Vec<f32> = seeded(n * width, 3525).iter().map(|v| 4.0 * v).collect();
+        let stream = tensor2(&stream_v, n, width, &dev);
+
+        // (norm weight scale, down weight scale, expected (down, up)).
+        // sqrt(2048) = 45.3: a norm weight near 2000 puts the normed carrier
+        // past the bound. A down row of 8192 weights of scale 200 has an L2 norm
+        // in the thousands, and that times sqrt(8192) * 1.1 / 4 is past it too.
+        let cases = [
+            (1.0f32, 0.06f32, (true, true)),
+            (2000.0, 0.06, (false, false)),
+            (1.0, 200.0, (true, false)),
+        ];
+        for (norm_scale, down_scale, (down_ok, up_ok)) in cases {
+            let norm_w: Vec<f32> = seeded(width, 3121)
+                .iter()
+                .map(|v| norm_scale * (1.0 + 0.1 * v))
+                .collect();
+            let down_src: Vec<f32> = seeded(low_rank * width, 3323)
+                .iter()
+                .map(|v| down_scale * v)
+                .collect();
+            let (down_bf, down_f, _) = bf16_rounded(&dev, down_src, low_rank, width);
+            let build = || {
+                HcRead::from_tensors(
+                    hc_count,
+                    hidden,
+                    low_rank,
+                    eps,
+                    Tensor::from_slice(&norm_w, width, &dev).unwrap(),
+                    &down_f,
+                    &up_f,
+                    Some(&inject_t),
+                )
+                .unwrap()
+            };
+            let gate = build().with_bf16_planes(Some(down_bf.clone()), Some(up_bf.clone()));
+            assert_eq!(
+                (gate.down_split, gate.up_split),
+                (down_ok, up_ok),
+                "norm x{norm_scale}, down x{down_scale}"
+            );
+            assert_eq!(
+                gate.split_planes(),
+                usize::from(down_ok) + usize::from(up_ok)
+            );
+
+            let (mixed, _) = gate.read(&stream).unwrap();
+            let (f32_mixed, _) = build().read(&stream).unwrap();
+            let revoked = crate::ops::hc_bf16_split_classic()
+                || crate::ops::hc_bf16_prefill()
+                || crate::ops::dense_mm_classic()
+                || crate::ops::hc_gemm_qmatmul() != crate::ops::HcGemmQmatmul::Neither
+                || n <= crate::ops::dense_mm_min_seq()
+                || !gate.fused(&stream);
+            if revoked {
+                continue;
+            }
+            // The exact mix the bounds name: each projection on the split
+            // gemm when it is open and on the f32 `QMatMul` when it is not.
+            let (normed, _) = crate::ops::hc_norm(
+                &stream,
+                &gate.norm_w,
+                gate.inject_dense.as_ref(),
+                hc_count,
+                hidden,
+                eps as f32,
+            )
+            .unwrap();
+            let mm = |open: bool, w: &Tensor, lin: &QLinear, x: &Tensor| {
+                if open {
+                    crate::ops::matmul_bf16_split(w, x).unwrap()
+                } else {
+                    lin.forward(x).unwrap()
+                }
+            };
+            let low_in = mm(down_ok, &down_bf, &gate.down, &normed);
+            let low = crate::ops::hc_silu_quarter(&low_in, hc_count).unwrap();
+            let up = mm(up_ok, &up_bf, &gate.up, &low);
+            let want = crate::ops::hc_mix(&up, &normed, hc_count, hidden).unwrap();
+            assert_eq!(
+                bits(&mixed),
+                bits(&want),
+                "norm x{norm_scale}, down x{down_scale}: not the mix the bounds name"
+            );
+            if down_ok || up_ok {
+                assert_ne!(
+                    bits(&mixed),
+                    bits(&f32_mixed),
+                    "norm x{norm_scale}, down x{down_scale}: an open projection runs the split gemm"
+                );
+            } else {
+                assert_eq!(
+                    bits(&mixed),
+                    bits(&f32_mixed),
+                    "norm x{norm_scale}, down x{down_scale}: a closed gate is the f32 matmul"
+                );
+            }
+        }
+    }
+
+    /// Two more things close the split-activation gemm for a gate, each
+    /// leaving it on the f32 matmul: an RMS eps that is not positive and
+    /// finite, under which the activation bound proves nothing, and a plane
+    /// that would lose too much of itself to half's subnormal range. The
+    /// second is per projection.
+    #[test]
+    fn a_bad_eps_or_a_plane_under_the_half_floor_closes_the_split_gemm() {
+        let dev = dev();
+        let (hc_count, hidden, low_rank) = (2usize, 64usize, 32usize);
+        let width = hc_count * hidden;
+        let norm_w: Vec<f32> = seeded(width, 4121).iter().map(|v| 1.0 + 0.1 * v).collect();
+        let plane = |rows: usize, cols: usize, seed: u64, scale: f32| {
+            let v: Vec<f32> = seeded(rows * cols, seed)
+                .iter()
+                .map(|v| scale * v)
+                .collect();
+            bf16_rounded(&dev, v, rows, cols)
+        };
+        let build = |eps: f64, down_scale: f32, up_scale: f32| {
+            let (down_bf, down_f, _) = plane(low_rank, width, 4323, down_scale);
+            let (up_bf, up_f, _) = plane(width, low_rank, 4424, up_scale);
+            HcRead::from_tensors(
+                hc_count,
+                hidden,
+                low_rank,
+                eps,
+                Tensor::from_slice(&norm_w, width, &dev).unwrap(),
+                &down_f,
+                &up_f,
+                None,
+            )
+            .unwrap()
+            .with_bf16_planes(Some(down_bf), Some(up_bf))
+        };
+        let split = |g: &HcRead| (g.down_split, g.up_split);
+        assert_eq!(split(&build(1e-6, 0.06, 0.1)), (true, true));
+        for eps in [0.0, -1e-6, f64::NAN, f64::INFINITY] {
+            let gate = build(eps, 0.06, 0.1);
+            assert_eq!(gate.bf16_planes(), 2);
+            assert_eq!(split(&gate), (false, false), "eps {eps}");
+        }
+        // Weights of 1e-6 are all in half's subnormal range, whose step is
+        // 6e-8: a twentieth of each is rounding.
+        assert_eq!(split(&build(1e-6, 1e-6, 0.1)), (false, true));
+        assert_eq!(split(&build(1e-6, 0.06, 1e-6)), (true, false));
+        // A value that is not finite refuses, wherever it sits: in the norm
+        // weight or a down row it voids the activation bound, in a plane its
+        // floor loss. Each is planted FIRST, with finite values after it.
+        let planted = |mut v: Vec<f32>, bad: f32| {
+            v[0] = bad;
+            v
+        };
+        for bad in [f32::NAN, f32::INFINITY] {
+            let (down_bf, down_f, _) = plane(low_rank, width, 4323, 0.06);
+            let (up_bf, up_f, _) = plane(width, low_rank, 4424, 0.1);
+            let gate = |norm: Vec<f32>, down: Tensor, up: Tensor| {
+                HcRead::from_tensors(
+                    hc_count,
+                    hidden,
+                    low_rank,
+                    1e-6,
+                    Tensor::from_slice(&norm, width, &dev).unwrap(),
+                    &down_f,
+                    &up_f,
+                    None,
+                )
+                .unwrap()
+                .with_bf16_planes(Some(down), Some(up))
+            };
+            let poisoned = |t: &Tensor| {
+                let (r, c) = t.dims2().unwrap();
+                let v = planted(flat(&t.to_dtype(DType::F32).unwrap()), bad);
+                Tensor::from_vec(v, (r, c), &dev)
+                    .unwrap()
+                    .to_dtype(DType::BF16)
+                    .unwrap()
+            };
+            let bad_norm = gate(planted(norm_w.clone(), bad), down_bf.clone(), up_bf.clone());
+            assert_eq!(split(&bad_norm), (false, false), "norm weight {bad}");
+            let bad_down = gate(norm_w.clone(), poisoned(&down_bf), up_bf.clone());
+            assert_eq!(split(&bad_down), (false, false), "down weight {bad}");
+            let bad_up = gate(norm_w.clone(), down_bf.clone(), poisoned(&up_bf));
+            assert_eq!(split(&bad_up), (true, false), "up weight {bad}");
+            assert_eq!(
+                HcRead::weight_floor_loss(&poisoned(&up_bf)).unwrap(),
+                f64::INFINITY
+            );
+        }
+        let (tiny, _, _) = plane(low_rank, width, 4525, 1e-6);
+        let (fine, _, _) = plane(low_rank, width, 4525, 0.06);
+        assert!(HcRead::weight_floor_loss(&tiny).unwrap() > 1e-3);
+        assert!(HcRead::weight_floor_loss(&fine).unwrap() < HcRead::SPLIT_WEIGHT_FLOOR_MAX);
+    }
+
+    /// The route table, over every setting of the switches in one run: the
+    /// gemv inside its 8-row window whatever they say; nothing from there to
+    /// the dense gemm's threshold; above it the one-term opt-in before the
+    /// split-activation gemm, the split gemm only inside its bound and with
+    /// its switch unset, and nothing at all under either revoking switch.
+    #[test]
+    fn the_bf16_route_table_holds_under_every_switch() {
+        let gemv = crate::ops::MATMUL_BF16_GEMV_MAX_ROWS;
+        assert_eq!(gemv, 8);
+        for bits in 0u32..32 {
+            let on = |i: u32| bits & (1 << i) != 0;
+            let (on_qmatmul, dense_mm_classic, one_term, split_classic, split_ok) =
+                (on(0), on(1), on(2), on(3), on(4));
+            for min_seq in [32usize, 100] {
+                let s = Bf16Switches {
+                    on_qmatmul,
+                    dense_mm_classic,
+                    dense_mm_min_seq: min_seq,
+                    one_term,
+                    split_classic,
+                };
+                for rows in [1usize, gemv, gemv + 1, min_seq, min_seq + 1, 2048] {
+                    let want = if rows <= gemv {
+                        Some(HcMatmul::Bf16Gemv)
+                    } else if on_qmatmul || dense_mm_classic || rows <= min_seq {
+                        None
+                    } else if one_term {
+                        Some(HcMatmul::Bf16Gemm)
+                    } else if split_ok && !split_classic {
+                        Some(HcMatmul::Bf16Split)
+                    } else {
+                        None
+                    };
+                    assert_eq!(
+                        HcRead::bf16_route_under(rows, split_ok, s),
+                        want,
+                        "rows {rows}, {s:?}, split_ok {split_ok}"
+                    );
+                }
+            }
+        }
+        // The cases a precedence slip would change, spelled out.
+        let s = |one_term, split_classic| Bf16Switches {
+            on_qmatmul: false,
+            dense_mm_classic: false,
+            dense_mm_min_seq: 32,
+            one_term,
+            split_classic,
+        };
+        let route = |split_ok, sw| HcRead::bf16_route_under(2048, split_ok, sw);
+        assert_eq!(route(true, s(false, false)), Some(HcMatmul::Bf16Split));
+        assert_eq!(route(true, s(true, false)), Some(HcMatmul::Bf16Gemm));
+        assert_eq!(route(true, s(true, true)), Some(HcMatmul::Bf16Gemm));
+        assert_eq!(route(true, s(false, true)), None);
+        assert_eq!(route(false, s(false, false)), None);
+        assert_eq!(route(false, s(true, false)), Some(HcMatmul::Bf16Gemm));
+        assert_eq!(HcRead::bf16_route_under(32, true, s(false, false)), None);
+        assert_eq!(
+            HcRead::bf16_route_under(33, true, s(false, false)),
+            Some(HcMatmul::Bf16Split)
+        );
+    }
+
     /// The dump's labels over the route counters.
     #[test]
     fn route_counts_label_what_ran() {
         let none = HcRouteCounts::default();
         assert_eq!(none.gate_label(), "none");
         assert_eq!(none.gemm_label(), None);
-        let c = |gate_fused, gate_split, down: [u64; 4], up: [u64; 4]| HcRouteCounts {
+        let c = |gate_fused, gate_split, down: [u64; 5], up: [u64; 5]| HcRouteCounts {
             gate_fused,
             gate_split,
             gate_candle: 0,
             down,
             up,
         };
-        assert_eq!(c(162, 0, [0; 4], [0; 4]).gate_label(), "fused");
+        assert_eq!(c(162, 0, [0; 5], [0; 5]).gate_label(), "fused");
         assert_eq!(
-            c(0, 162, [162, 0, 0, 0], [162, 0, 0, 0]).gate_label(),
+            c(0, 162, [162, 0, 0, 0, 0], [162, 0, 0, 0, 0]).gate_label(),
             "classic"
         );
-        assert_eq!(c(80, 82, [0; 4], [0; 4]).gate_label(), "mixed 40/81");
-        let q = [5, 0, 0, 0];
-        let g = [0, 5, 0, 0];
+        assert_eq!(c(80, 82, [0; 5], [0; 5]).gate_label(), "mixed 40/81");
+        let q = [5, 0, 0, 0, 0];
+        let g = [0, 5, 0, 0, 0];
         assert_eq!(c(0, 5, q, q).gemm_label(), Some("classic"));
         assert_eq!(c(0, 5, g, g).gemm_label(), Some("fused"));
         assert_eq!(c(0, 5, g, q).gemm_label(), Some("down-only"));
         assert_eq!(c(0, 5, q, g).gemm_label(), Some("up-only"));
         // Qwen4-35B-A3B's default prefill: Q8_0 gates on the gemm, BF16 gates
-        // on QMatMul.
+        // on the split-activation gemm, and on QMatMul under its kill switch.
         assert_eq!(
-            c(0, 81, [41, 40, 0, 0], [41, 40, 0, 0]).gemm_label(),
+            c(0, 81, [0, 40, 0, 0, 41], [0, 40, 0, 0, 41]).gemm_label(),
             Some("mixed")
         );
         assert_eq!(
-            c(0, 5, [0, 0, 0, 5], [0, 0, 0, 5]).gemm_label(),
+            c(0, 81, [41, 40, 0, 0, 0], [41, 40, 0, 0, 0]).gemm_label(),
+            Some("mixed")
+        );
+        assert_eq!(
+            c(0, 5, [0, 0, 0, 5, 0], [0, 0, 0, 5, 0]).gemm_label(),
             Some("mixed")
         );
     }
@@ -1989,6 +2532,32 @@ mod tests {
             }
             // hc_ffn of every layer and the tail mixer, two projections each.
             assert_eq!(planes, 2 * (cfg.n_layer + 1));
+            // Every one of them is inside the split-activation gemm's bound,
+            // with room: the file's own weights cap what the gemm can be
+            // handed two orders of magnitude below f16's largest value.
+            let split: usize = gates.iter().map(|(_, g)| g.split_planes()).sum();
+            if !crate::ops::hc_bf16_split_classic() {
+                assert_eq!(
+                    split, planes,
+                    "a BF16 projection of {model:?} is outside the bounds"
+                );
+            }
+            let mut worst_floor = 0f64;
+            for (_, gate) in &gates {
+                for plane in [&gate.down_bf16, &gate.up_bf16].into_iter().flatten() {
+                    worst_floor = worst_floor.max(HcRead::weight_floor_loss(plane).unwrap());
+                }
+            }
+            println!("{model:?}: worst weight floor loss {worst_floor:.3e}");
+            assert!(worst_floor <= 2e-8);
+            let (mut worst_down, mut worst_up) = (0f64, 0f64);
+            for (_, gate) in gates.iter().filter(|(_, g)| g.bf16_planes() > 0) {
+                let (d, u) = gate.activation_bounds().unwrap();
+                worst_down = worst_down.max(d);
+                worst_up = worst_up.max(u.unwrap());
+            }
+            println!("{model:?}: activation bounds, down {worst_down:.1}, up {worst_up:.1}");
+            assert!(worst_down <= 1000.0 && worst_up <= 6000.0);
 
             let mut offset_views = 0;
             for il in [0usize, cfg.n_layer - 1] {

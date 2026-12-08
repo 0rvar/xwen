@@ -197,6 +197,19 @@ impl Qwen4ExpParts {
                 parts.output_hc.low_rank,
             );
         }
+        // A BF16 plane the split-activation gemm may not take prefills on the
+        // route it had before: correct, slower, and otherwise silent. Which
+        // route the admitted ones take is the switches' to say, not this
+        // line's.
+        let (split, planes) = (parts.hc_split_planes(), parts.hc_bf16_planes());
+        if split < planes && !crate::ops::hc_bf16_split_classic() {
+            eprintln!(
+                "xwen: {} of {planes} BF16 hyper-connection projections are outside the \
+                 split-activation gemm's bounds (activation range or weight floor) and \
+                 will not take it at prefill",
+                planes - split,
+            );
+        }
         Ok(parts)
     }
 
@@ -227,6 +240,11 @@ impl Qwen4ExpParts {
     /// gate.
     pub fn hc_bf16_planes(&self) -> usize {
         self.hc_gates().map(HcRead::bf16_planes).sum()
+    }
+
+    /// How many of those planes may take the split-activation gemm at prefill.
+    pub fn hc_split_planes(&self) -> usize {
+        self.hc_gates().map(HcRead::split_planes).sum()
     }
 
     /// Width of the residual carrier.

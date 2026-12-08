@@ -1684,6 +1684,14 @@ pub(crate) fn run_matmul_bf16(weight: &Tensor, x: &Tensor) -> Result<Tensor> {
     run_matmul_bf16_variant(weight, x, kernel)
 }
 
+/// `run_matmul_bf16` with the gemm branch on the split-activation kernel
+/// (`bf16_split.metal`): the tensor path's speed class with the activation
+/// carried at f32 precision. Same shapes, same gemv at t <= 8. The caller
+/// guarantees every activation is inside f16's range; the kernel cannot check.
+pub(crate) fn run_matmul_bf16_split(weight: &Tensor, x: &Tensor) -> Result<Tensor> {
+    run_matmul_bf16_variant(weight, x, F16MmKernel::TensorSplit)
+}
+
 /// Which prefill (ne11 > 8) mm-branch kernel `run_matmul_f16_variant`
 /// dispatches. Production only ever selects the first two (`run_matmul_f16`);
 /// `TensorMixed` is reachable exclusively from the f16.rs probe tests.
@@ -1701,6 +1709,9 @@ pub(crate) enum F16MmKernel {
     /// non-test builds).
     #[allow(dead_code)]
     TensorMixed,
+    /// The cooperative-tensor kernel with the activation staged as two half
+    /// tiles (`bf16_split.metal`), bf16 weights only: `run_matmul_bf16_split`.
+    TensorSplit,
 }
 
 /// `run_matmul_f16` with the prefill (ne11 > 8) mm-branch kernel chosen
@@ -1943,6 +1954,16 @@ fn run_matmul_dense_variant(
                     4096,
                     128,
                 ),
+                // bf16_t's geometry; the threadgroup memory also holds the two
+                // half activation tiles (4096 + 2 * 8192).
+                (F16MmKernel::TensorSplit, DenseWeight::Bf16) => (
+                    pipelines::bf16_split_pipeline(mdev.device(), "kernel_mul_mm_bf16_f32_split")?,
+                    20480,
+                    128,
+                ),
+                (F16MmKernel::TensorSplit, DenseWeight::F16) => {
+                    bail!("the split-activation gemm exists only for bf16 weights")
+                }
                 (F16MmKernel::TensorMixed, DenseWeight::F16) => (
                     pipelines::f16_t_mixed_pipeline(
                         mdev.device(),
