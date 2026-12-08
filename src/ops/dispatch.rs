@@ -7572,6 +7572,285 @@ impl HcGateWeight<'_> {
     }
 }
 
+/// Matches the Metal `hc_up_mix_args` struct (src/ops/hc_up_mix.metal).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HcUpMixArgs {
+    hc_count: i32,
+    hidden: i32,
+    inv_hc: f32,
+    pad: i32,
+}
+
+/// Output columns and tokens one threadgroup of the fused up-and-mix owns, and
+/// the threads it runs: the two gemms' tile.
+const HC_UP_MIX_NR0: usize = 64;
+const HC_UP_MIX_NR1: usize = 128;
+const HC_UP_MIX_THREADS: usize = 128;
+/// Destination elements one thread of the kernels has accumulator slots for
+/// (hc_up_mix.metal's HC_UP_MIX_CAP).
+pub(crate) const HC_UP_MIX_CAP: usize = 64;
+
+/// The kernel of src/ops/hc_up_mix.metal for an up projection stored as
+/// `dtype`, when there is one.
+fn hc_up_mix_kernel(dtype: GgmlDType) -> Option<(&'static str, usize)> {
+    match dtype {
+        // (kernel, threadgroup memory): the half weight tile, and for bf16
+        // the two half activation tiles beside it.
+        GgmlDType::Q8_0 => Some(("kernel_hc_up_mix_q8_0", DENSE_MM_A_TILE_SMEM)),
+        GgmlDType::BF16 => Some(("kernel_hc_up_mix_bf16", 20480)),
+        _ => None,
+    }
+}
+
+/// Whether the fused up-and-mix covers an up projection `[hc_count * hidden,
+/// low_rank]` stored as `dtype`: a kernel for the dtype, `hidden` a whole
+/// number of 64-column tiles so no tile straddles two streams, and `low_rank`
+/// a whole number of the gemms' 32-wide K steps (which is also a whole number
+/// of Q8_0 blocks).
+pub(crate) fn hc_up_mix_supported(
+    dtype: GgmlDType,
+    hc_count: usize,
+    hidden: usize,
+    low_rank: usize,
+) -> bool {
+    // Every dimension reaches the kernel as an i32.
+    let fits = |v: usize| i32::try_from(v).is_ok();
+    hc_up_mix_kernel(dtype).is_some()
+        && hc_count > 0
+        && hidden > 0
+        && hidden.is_multiple_of(HC_UP_MIX_NR0)
+        && low_rank > 0
+        && low_rank.is_multiple_of(32)
+        && fits(hc_count)
+        && fits(hidden)
+        && fits(low_rank)
+        && hc_count.checked_mul(hidden).is_some_and(fits)
+}
+
+/// Destination elements one thread of the fused up-and-mix holds on this
+/// device for `dtype`, as the kernel library itself reports it
+/// (`kernel_hc_up_mix_capacity_*`): one tiny launch, cached per dtype. The
+/// kernels have [`HC_UP_MIX_CAP`] accumulator slots; the thread count and the
+/// simdgroup width do not determine the layout a device picks.
+pub(crate) fn hc_up_mix_capacity(device: &Device, dtype: GgmlDType) -> Result<usize> {
+    static SEEN: std::sync::Mutex<[Option<usize>; 2]> = std::sync::Mutex::new([None; 2]);
+    let (slot, kernel) = match dtype {
+        GgmlDType::Q8_0 => (0, "kernel_hc_up_mix_capacity_q8_0"),
+        GgmlDType::BF16 => (1, "kernel_hc_up_mix_capacity_bf16"),
+        other => bail!("hc_up_mix has no kernel for a {other:?} up projection"),
+    };
+    if let Some(cap) = SEEN.lock().unwrap()[slot] {
+        return Ok(cap);
+    }
+    let Device::Metal(mdev) = device else {
+        bail!("hc_up_mix requires a Metal device");
+    };
+    let pipeline = pipelines::hc_up_mix_pipeline(mdev.device(), kernel)?;
+    if pipeline.max_total_threads_per_threadgroup() < HC_UP_MIX_THREADS {
+        bail!("{kernel} is not allowed {HC_UP_MIX_THREADS} threads per threadgroup");
+    }
+    let out = mdev.new_buffer(1, DType::F32, "hc_up_mix_capacity")?;
+    // The Q8_0 kernel wraps this as its (32, 128) device operand and reads
+    // nothing through it.
+    let operand = mdev.new_buffer(32 * HC_UP_MIX_NR1, DType::F32, "hc_up_mix_capacity_b")?;
+    {
+        let cmd = mdev.command_encoder()?;
+        let ep = &cmd;
+        let encoder = ep.encoder();
+        let encoder: &ComputeCommandEncoder = encoder.as_ref();
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_output_buffer(0, Some(&out), 0);
+        encoder.set_input_buffer(1, Some(&operand), 0);
+        encoder.dispatch_thread_groups(mtl_size(1, 1, 1), mtl_size(32, 4, 1));
+    }
+    let cap = output_tensor(out, mdev, 1, 1usize).to_vec1::<f32>()?[0];
+    if !(cap >= 1.0 && cap <= 65536.0 && cap.fract() == 0.0) {
+        bail!("{kernel} reported a capacity of {cap}");
+    }
+    let cap = cap as usize;
+    SEEN.lock().unwrap()[slot] = Some(cap);
+    Ok(cap)
+}
+
+/// Whether the up projection binds as [`run_hc_up_mix`] reads it: the bytes
+/// its shape declares are inside its buffer, on `like`'s device, and the
+/// view starts on the alignment the kernel's weight pointer needs.
+pub(crate) fn hc_up_mix_weight_binds(up: &HcGateWeight<'_>, like: &Tensor) -> bool {
+    let align = hc_up_mix_weight_align(up.dtype());
+    up.bind(like, "hc_up_mix up projection", |_, off| {
+        Ok(off.is_multiple_of(align))
+    })
+    .unwrap_or(false)
+}
+
+/// The bf16 kernel reads the weight through `bfloat4`, the q8_0 one through a
+/// block whose widest member is a half.
+fn hc_up_mix_weight_align(dtype: GgmlDType) -> usize {
+    if dtype == GgmlDType::BF16 { 16 } else { 2 }
+}
+
+/// Whether THIS device can launch the fused up-and-mix for `dtype`: the
+/// pipeline compiles (its library needs Metal 4), allows the 128 threads, and
+/// gives each of them no more destination elements than the kernel has
+/// accumulator slots for ([`hc_up_mix_capacity`]).
+/// [`run_hc_up_mix`] hard-errors on each, so a caller asks first and keeps
+/// the separate gemm and mix when the answer is no.
+pub(crate) fn hc_up_mix_pipelines_ok(device: &Device, dtype: GgmlDType) -> bool {
+    let Device::Metal(mdev) = device else {
+        return false;
+    };
+    let Some((kernel, _)) = hc_up_mix_kernel(dtype) else {
+        return false;
+    };
+    let Ok(pipeline) = pipelines::hc_up_mix_pipeline(mdev.device(), kernel) else {
+        return false;
+    };
+    pipeline.max_total_threads_per_threadgroup() >= HC_UP_MIX_THREADS
+        && check_delta_simd_width(&pipeline, kernel).is_ok()
+        && hc_up_mix_capacity(device, dtype).is_ok_and(|cap| cap <= HC_UP_MIX_CAP)
+}
+
+/// The up projection's prefill gemm and [`run_hc_mix`] on its output as ONE
+/// dispatch (src/ops/hc_up_mix.metal): `mixed[t, j] = mean_s sigmoid((low @
+/// up^T)[t, s*hidden + j]) * normed[t, s*hidden + j]`, with the projection's
+/// output never written to device memory. `low` is `[t, low_rank]` f32,
+/// `normed` `[t, hc_count * hidden]` f32; returns `[t, hidden]` f32.
+///
+/// Bit-identical to the pair it replaces for the weight form it is given: the
+/// dense Q8_0 gemm (`run_matmul_dense_q_mm`) for a Q8_0 plane, the
+/// split-activation gemm (`run_matmul_bf16_split`) for a BF16 tensor, each
+/// followed by `run_hc_mix`. Any row count; the caller decides where the pair
+/// would have been those two kernels.
+pub(crate) fn run_hc_up_mix(
+    up: HcGateWeight<'_>,
+    low: &Tensor,
+    normed: &Tensor,
+    hc_count: usize,
+    hidden: usize,
+) -> Result<Tensor> {
+    let cdev = low.device().clone();
+    let Device::Metal(mdev) = &cdev else {
+        bail!("hc_up_mix requires its input on a Metal device");
+    };
+    let dtype = up.dtype();
+    let (n_out, k) = up.dims()?;
+    let Some((kernel, smem)) = hc_up_mix_kernel(dtype) else {
+        bail!("hc_up_mix has no kernel for a {dtype:?} up projection");
+    };
+    if !hc_up_mix_supported(dtype, hc_count, hidden, k) {
+        bail!(
+            "hc_up_mix does not cover hc_count {hc_count}, hidden {hidden}, low_rank {k} \
+             (hidden must be a multiple of {HC_UP_MIX_NR0}, low_rank of 32)"
+        );
+    }
+    let width = checked_elems(&[hc_count, hidden], "hc_up_mix carrier width")?;
+    if n_out != width {
+        bail!("the up projection has {n_out} rows, expected hc_count * hidden = {width}");
+    }
+    let (t, kx) = low
+        .dims2()
+        .map_err(|e| anyhow::anyhow!("hc_up_mix low must be rank-2 [t, low_rank]: {e}"))?;
+    if t == 0 {
+        bail!("hc_up_mix needs at least one token");
+    }
+    if kx != k {
+        bail!("hc_up_mix low is {kx} wide, the up projection takes {k}");
+    }
+    check_f32(low, &[t, k], "hc_up_mix low")?;
+    check_f32(normed, &[t, width], "hc_up_mix normed")?;
+    if !low.device().same_device(normed.device()) {
+        bail!("hc_up_mix operands must live on the same Metal device");
+    }
+    glue_index_fits_i32(checked_elems(&[t, width], "hc_up_mix input")?)?;
+    let n_mixed = checked_elems(&[t, hidden], "hc_up_mix")?;
+
+    let pipeline = pipelines::hc_up_mix_pipeline(mdev.device(), kernel)?;
+    if pipeline.max_total_threads_per_threadgroup() < HC_UP_MIX_THREADS {
+        bail!(
+            "{kernel} needs {HC_UP_MIX_THREADS} threads per threadgroup, the pipeline allows {}",
+            pipeline.max_total_threads_per_threadgroup()
+        );
+    }
+    check_delta_simd_width(&pipeline, kernel)?;
+    let cap = hc_up_mix_capacity(&cdev, dtype)?;
+    if cap > HC_UP_MIX_CAP {
+        bail!(
+            "{kernel} holds {cap} destination elements per thread on this device, \
+             the kernel has {HC_UP_MIX_CAP} accumulator slots"
+        );
+    }
+
+    let bytes_per_row = match dtype {
+        GgmlDType::BF16 => k * DType::BF16.size_in_bytes(),
+        _ => k / dtype.block_size() * dtype.type_size(),
+    };
+    let (low_guard, low_layout) = low.storage_and_layout();
+    let Storage::Metal(low_storage) = &*low_guard else {
+        bail!("hc_up_mix low is not on a Metal device");
+    };
+    let low_off = f32_off(low_layout);
+    // Both kernels read the activation through 16-byte vector types.
+    if !low_off.is_multiple_of(16) {
+        bail!("hc_up_mix requires a 16-byte-aligned low view, got byte offset {low_off}");
+    }
+    let (nm_guard, nm_layout) = normed.storage_and_layout();
+    let Storage::Metal(nm_storage) = &*nm_guard else {
+        bail!("hc_up_mix normed is not on a Metal device");
+    };
+
+    let dst = mdev.new_buffer(n_mixed, DType::F32, "hc_up_mix")?;
+    let nb11 = (k * DType::F32.size_in_bytes()) as u64;
+    let args = MmArgs {
+        ne00: k as i32,
+        ne02: 1,
+        nb01: bytes_per_row as u64,
+        nb02: (n_out * bytes_per_row) as u64,
+        nb03: (n_out * bytes_per_row) as u64,
+        ne12: 1,
+        nb10: DType::F32.size_in_bytes() as u64,
+        nb11,
+        nb12: t as u64 * nb11,
+        nb13: t as u64 * nb11,
+        ne0: n_out as i32,
+        ne1: t as i32,
+        r2: 1,
+        r3: 1,
+    };
+    let mix = HcUpMixArgs {
+        hc_count: hc_count as i32,
+        hidden: hidden as i32,
+        // `run_hc_mix`'s multiplier.
+        inv_hc: (1.0 / hc_count as f64) as f32,
+        pad: 0,
+    };
+    up.bind(low, "hc_up_mix up projection", |w_buf, w_off| {
+        let align = hc_up_mix_weight_align(dtype);
+        if !w_off.is_multiple_of(align) {
+            bail!("hc_up_mix requires a {align}-byte-aligned weight view, got offset {w_off}");
+        }
+        let cmd = mdev.command_encoder()?;
+        let ep = &cmd;
+        let encoder = ep.encoder();
+        let encoder: &ComputeCommandEncoder = encoder.as_ref();
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_bytes(0, &args);
+        encoder.set_input_buffer(1, Some(w_buf), w_off);
+        encoder.set_input_buffer(2, Some(low_storage.buffer()), low_off);
+        encoder.set_output_buffer(3, Some(&dst), 0);
+        encoder.set_input_buffer(4, Some(nm_storage.buffer()), f32_off(nm_layout));
+        encoder.set_bytes(5, &mix);
+        encoder.set_threadgroup_memory_length(0, smem);
+        let grid = mtl_size(t.div_ceil(HC_UP_MIX_NR1), hidden / HC_UP_MIX_NR0, 1);
+        encoder.dispatch_thread_groups(grid, mtl_size(32, 4, 1));
+        Ok(())
+    })?;
+    drop(low_guard);
+    drop(nm_guard);
+
+    Ok(output_tensor(dst, mdev, n_mixed, (t, hidden)))
+}
+
 /// q8_0 blocks of the carrier ONE thread of `kernel_hc_gate_down` stages in
 /// registers. It bounds the kernel's register footprint (32 floats per block),
 /// so a carrier wider than `HC_GATE_THREADS * HC_GATE_MAX_BLK_PER_THREAD` blocks

@@ -123,6 +123,9 @@ kernel void kernel_mul_mm_bf16_f32_split(
     // Activation first, weight second: bf16_t.metal's operand order.
     auto cT = mm.get_destination_cooperative_tensor<decltype(tHi), decltype(tA), float>();
 
+    // hc_up_mix.metal holds a copy of this loop, held equal by a unit test:
+    // change both.
+    // hc_up_mix copy begin: bf16_split
     for (int loop_k = 0; loop_k < K; loop_k += NK) {
         // The weight tile, bf16 narrowed to half, as bf16_t.metal stages it.
         for (int work = tiitg; work < A_WORK_ITEMS; work += NUM_THREADS) {
@@ -185,6 +188,7 @@ kernel void kernel_mul_mm_bf16_f32_split(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    // hc_up_mix copy end
 
     device float * dstD = (device float *)dst;
     auto tD = tensor(dstD, dextents<int32_t, 2>(M, N), array<int, 2>({1, M}));

@@ -280,7 +280,9 @@ kernel void kernel_mul_mm_q_f32_t(
     // same-type operands; mixed half x float operands require this ggml order.
     auto cT = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
 
-    // Accumulate partial results over the K dimension.
+    // Accumulate partial results over the K dimension. hc_up_mix.metal holds
+    // a copy of this loop for q8_0, held equal by a unit test: change both.
+    // hc_up_mix copy begin: dense_mm q8_0
     for (int loop_k = 0; loop_k < K; loop_k += NK) {
         // === PHASE 1: dequantize the weight tile into threadgroup memory ===
         for (int work = tiitg; work < A_WORK_ITEMS; work += NUM_THREADS) {
@@ -321,6 +323,7 @@ kernel void kernel_mul_mm_q_f32_t(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    // hc_up_mix copy end
 
     // Store the result tile directly to device. tD's (M, N) extents clip the
     // out-edge and token-edge partial tiles; dst is [token][out] row-major with

@@ -362,12 +362,22 @@ typedef struct {
 //
 // One thread per OUTPUT element, so each thread walks the hc_count strided
 // stream slots of its own column.
+//
+// ROUNDING, pinned: each term enters the sum through ONE fused multiply-add,
+// `acc = fma(sigmoid(u), normed, acc)`, in stream order from zero, and the
+// mean is one multiply. That is what this kernel compiled to when the product
+// and the add were left to the compiler under fast math (measured against a
+// host computation of both forms, 2026-12-08); it is written out, with
+// contraction and reassociation off, so that hc_up_mix.metal, which repeats
+// the statement in another library, cannot come to disagree with it.
 kernel void kernel_hc_mix(
         constant hc_mix_args & args [[buffer(0)]],
         device const float * up     [[buffer(1)]],
         device const float * normed [[buffer(2)]],
         device       float * dst    [[buffer(3)]],
         uint tid [[thread_position_in_grid]]) {
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
     if ((int) tid >= args.n) {
         return;
     }
@@ -378,7 +388,7 @@ kernel void kernel_hc_mix(
     for (int s = 0; s < args.hc_count; ++s) {
         const size_t i = row + (size_t) s * (size_t) args.hidden + (size_t) j;
         const float u = up[i];
-        acc += (1.0f / (1.0f + exp(-u))) * normed[i];
+        acc = fma(1.0f / (1.0f + exp(-u)), normed[i], acc);
     }
     dst[tid] = acc * args.inv_hc;
 }

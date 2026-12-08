@@ -55,7 +55,8 @@ pub use gated_residual::{gated_residual, gated_residual_rows};
 pub use group_norm::{group_norm, group_norm_apply, group_norm_fold};
 pub use hc::{
     HcGateWeight, hc_gate_down, hc_gate_fused_supported, hc_gate_pipelines_ok, hc_gate_up_mix,
-    hc_mix, hc_norm, hc_norm_supported, hc_silu_quarter, hc_write, hc_write_norm,
+    hc_mix, hc_norm, hc_norm_supported, hc_silu_quarter, hc_up_mix, hc_up_mix_pipelines_ok,
+    hc_up_mix_supported, hc_up_mix_weight_binds, hc_write, hc_write_norm,
     hc_write_norm_pipelines_ok, hc_write_norm_rows_ok,
 };
 pub use mm_id::mul_mm_id;
@@ -291,7 +292,9 @@ pub enum DupStage {
     /// Every hyper-connection kernel: grouped norm, both bottleneck gemms, the
     /// scaled silu, the mix, and the carrier write.
     Hc,
-    /// The two hyper-connection bottleneck gemms alone.
+    /// The two hyper-connection bottleneck gemms alone. Where the mix is
+    /// folded into the up gemm (`ops::hc_up_mix`) that one dispatch is under
+    /// this probe too, mix included.
     HcGemm,
     /// Every gated-DeltaNet device step: conv, beta/decay head, scan, gated norm.
     Gdn,
@@ -786,6 +789,10 @@ impl HcGemmQmatmul {
 }
 
 pub fn hc_gemm_qmatmul() -> HcGemmQmatmul {
+    #[cfg(test)]
+    if let Some(forced) = HC_GEMM_QMATMUL_FORCED.with(|f| f.get()) {
+        return forced;
+    }
     static V: OnceLock<HcGemmQmatmul> = OnceLock::new();
     *V.get_or_init(|| match std::env::var("XWEN_HC_GEMM_QMATMUL") {
         Err(_) => HcGemmQmatmul::Neither,
@@ -793,6 +800,18 @@ pub fn hc_gemm_qmatmul() -> HcGemmQmatmul {
         Ok(v) if v == "up" => HcGemmQmatmul::Up,
         Ok(_) => HcGemmQmatmul::Both,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static HC_GEMM_QMATMUL_FORCED: std::cell::Cell<Option<HcGemmQmatmul>> = const { std::cell::Cell::new(None) };
+}
+
+/// Forces [`hc_gemm_qmatmul`] on the calling thread, so one test process can
+/// run an arm the environment did not pick; `None` hands it back.
+#[cfg(test)]
+pub(crate) fn force_hc_gemm_qmatmul(forced: Option<HcGemmQmatmul>) {
+    HC_GEMM_QMATMUL_FORCED.with(|f| f.set(forced));
 }
 
 /// `XWEN_MOE_GLUE_CLASSIC=1` reverts the MoE block glue — the fused routing
@@ -1212,6 +1231,72 @@ pub fn hc_write_norm_counts() -> (u64, u64) {
 #[cfg(test)]
 pub(crate) fn hc_write_norm_counts_local() -> (u64, u64) {
     HC_WRITE_NORM_LOCAL.with(|l| l.get())
+}
+
+/// `XWEN_HC_UP_MIX_CLASSIC=1` keeps a hyper-connection gate's up projection
+/// and its mix-and-collapse as two launches at prefill, as they were before
+/// the fused up-and-mix.
+///
+/// The default folds the mix into the up gemm's store (`ops::hc_up_mix`)
+/// wherever that gemm is the dense Q8_0 gemm or the split-activation bf16
+/// gemm, so the projection's `[rows, hc_count * hidden]` output is never
+/// written to memory and read back. Bit-identical either way.
+/// `XWEN_HC_CLASSIC` closes it too, with every other hc kernel.
+///
+/// PRESENCE-BASED and cached, like the sibling switches.
+pub fn hc_up_mix_classic() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = HC_UP_MIX_CLASSIC_FORCED.with(|f| f.get()) {
+        return forced;
+    }
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_HC_UP_MIX_CLASSIC").is_some())
+}
+
+/// Forces [`hc_up_mix_classic`] on the calling thread, so one test process
+/// can run both arms; `None` hands it back to the environment.
+#[cfg(test)]
+pub(crate) fn force_hc_up_mix_classic(forced: Option<bool>) {
+    HC_UP_MIX_CLASSIC_FORCED.with(|f| f.set(forced));
+}
+
+/// Counts of multi-row split-path gate reads, as (mix folded into the up
+/// gemm, up projection and mix launched separately).
+static HC_UP_MIX: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+thread_local! {
+    static HC_UP_MIX_LOCAL: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static HC_UP_MIX_CLASSIC_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// One multi-row gate read, on any path, by whether its mix ran inside the
+/// up gemm.
+pub(crate) fn count_hc_up_mix(fused: bool) {
+    HC_UP_MIX[usize::from(!fused)].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    HC_UP_MIX_LOCAL.with(|l| {
+        let (f, c) = l.get();
+        l.set(if fused { (f + 1, c) } else { (f, c + 1) });
+    });
+}
+
+/// What this process has run so far, for a dump's provenance: `(gate reads
+/// whose mix ran inside the up gemm, gate reads that did not)`, every
+/// multi-row read on every path: the split path's separate gemm and mix, the
+/// fused decode gate inside its row window and the candle chain all count as
+/// not folded.
+pub fn hc_up_mix_counts() -> (u64, u64) {
+    (
+        HC_UP_MIX[0].load(Ordering::Relaxed),
+        HC_UP_MIX[1].load(Ordering::Relaxed),
+    )
+}
+
+/// [`hc_up_mix_counts`] for the calling thread alone.
+#[cfg(test)]
+pub(crate) fn hc_up_mix_counts_local() -> (u64, u64) {
+    HC_UP_MIX_LOCAL.with(|l| l.get())
 }
 
 /// Launch counts of the two prefill folds, each as (fused, candle chain):

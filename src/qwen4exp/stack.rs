@@ -1691,6 +1691,94 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+    /// The three tiny files the prefill-fold tests run: 0 the all-f32 one, 1
+    /// the mixed-dtype one (Q8_0 hyper-connection planes), 2 the Qwen4 merged
+    /// layout (Q8_0 attention-side gates, BF16 FFN-side and tail gates).
+    fn three_fixtures(kind: usize, tag: &str, device: &Device) -> (XwenModel, PathBuf) {
+        use crate::qwen4exp::tiny_gguf::{Layout, write_tiny_qwen4exp_qwen4};
+        match kind {
+            0 => tiny_model_of(Fixture::Exact, tag, device, 128),
+            1 => tiny_model_of(Fixture::Mixed, tag, device, 128),
+            _ => {
+                let dir = fixture_dir(tag);
+                let path = dir.join("tiny-qwen4.gguf");
+                write_tiny_qwen4exp_qwen4(&path, &TinyGeometry::quantizable(), Layout::Merged)
+                    .unwrap();
+                let gguf = crate::gguf::open(&path, device).unwrap();
+                let model =
+                    XwenModel::load(CheckpointSource::Gguf(gguf), ExpertRunner::Reference, 128)
+                        .unwrap();
+                (model, dir)
+            }
+        }
+    }
+
+    /// The mix-and-collapse of every gate of a prefill, folded into the up
+    /// gemm or launched after it: the same logits and the same taps, bit for
+    /// bit, with the launch counts the graph implies. 48 tokens, above the
+    /// dense gemm's 32-row threshold so the up gemm really runs. A stack of
+    /// `n` layers reads `2n + 1` gates. On the all-f32 file no up projection
+    /// has a plane and nothing folds; on the mixed file every gate's up
+    /// projection is a Q8_0 plane and all of them fold; on the Qwen4 layout
+    /// the attention-side gates fold on the Q8_0 kernel and the FFN-side and
+    /// tail gates on the bf16 one. A tapped forward takes the same route, and
+    /// the forced kill switch folds nothing.
+    #[test]
+    fn the_mix_folds_into_the_up_gemm_and_changes_no_bit() {
+        let Some(device) = device_or_skip("the_mix_folds_into_the_up_gemm") else {
+            return;
+        };
+        let tokens: Vec<u32> = (0..48u32)
+            .map(|i| if i % 13 == 6 { 3 } else { (i * 53 + 7) % 251 })
+            .collect();
+        let bits = |t: &Tensor| -> Vec<u32> { host(t).iter().map(|v| v.to_bits()).collect() };
+        let defaults = std::env::vars_os().all(|(k, _)| {
+            let k = k.to_string_lossy();
+            !(k.starts_with("XWEN_HC_") || k.starts_with("XWEN_DENSE_MM"))
+        });
+
+        for kind in 0..3usize {
+            let run = |classic: bool, taps: bool, tag: &str| {
+                let (mut model, dir) = three_fixtures(kind, &format!("um{kind}_{tag}"), &device);
+                let reads = 2 * model.layers.len() as u64 + 1;
+                model.set_tap_capture(taps);
+                crate::ops::force_hc_up_mix_classic(Some(classic));
+                let before = crate::ops::hc_up_mix_counts_local();
+                let logits = model.forward(&ids(&device, &tokens), 0).unwrap();
+                let after = crate::ops::hc_up_mix_counts_local();
+                crate::ops::force_hc_up_mix_classic(None);
+                let taps = model.take_taps();
+                let _ = std::fs::remove_dir_all(&dir);
+                (
+                    bits(&logits),
+                    taps,
+                    (after.0 - before.0, after.1 - before.1),
+                    reads,
+                )
+            };
+            let (plain, _, plain_counts, reads) = run(false, false, "plain");
+            let (tapped, taps, tapped_counts, _) = run(false, true, "tapped");
+            let (classic, classic_taps, classic_counts, _) = run(true, true, "classic");
+
+            assert_eq!(plain_counts.0 + plain_counts.1, reads, "fixture {kind}");
+            assert_eq!(tapped_counts, plain_counts, "fixture {kind}: tapped route");
+            assert_eq!(classic_counts, (0, reads), "fixture {kind}: kill switch");
+            if defaults {
+                let want = if kind == 0 { (0, reads) } else { (reads, 0) };
+                assert_eq!(plain_counts, want, "fixture {kind}: the default's route");
+            }
+
+            assert_eq!(plain, tapped, "fixture {kind}: taps changed the logits");
+            assert_eq!(plain, classic, "fixture {kind}: folded against separate");
+            assert_eq!(taps.len(), classic_taps.len());
+            assert!(taps.iter().any(|(n, _)| n.starts_with("hc_mixed_ffn")));
+            for ((name, got), (classic_name, want)) in taps.iter().zip(&classic_taps) {
+                assert_eq!(name, classic_name);
+                assert_eq!(bits(got), bits(want), "fixture {kind}: tap {name}");
+            }
+        }
+    }
+
     /// The carrier write-backs of a prefill, held to the wiring and not only to
     /// the logits. On each fixture, over 48 tokens (a PLE separator among
     /// them, and above the 32-row split ceiling so the folds really run):
@@ -1710,7 +1798,6 @@ mod tests {
     ///   fails here whatever the logits say.
     #[test]
     fn carrier_write_backs_fold_into_the_next_gate_and_leave_the_same_carrier() {
-        use crate::qwen4exp::tiny_gguf::{Layout, write_tiny_qwen4exp_qwen4};
         let Some(device) = device_or_skip("carrier_write_backs_fold_into_the_next_gate") else {
             return;
         };
@@ -1720,23 +1807,7 @@ mod tests {
         let rows = tokens.len();
         let bits = |t: &Tensor| -> Vec<u32> { host(t).iter().map(|v| v.to_bits()).collect() };
 
-        let build = |kind: usize, tag: &str| -> (XwenModel, PathBuf) {
-            match kind {
-                0 => tiny_model_of(Fixture::Exact, tag, &device, 128),
-                1 => tiny_model_of(Fixture::Mixed, tag, &device, 128),
-                _ => {
-                    let dir = fixture_dir(tag);
-                    let path = dir.join("tiny-qwen4.gguf");
-                    write_tiny_qwen4exp_qwen4(&path, &TinyGeometry::quantizable(), Layout::Merged)
-                        .unwrap();
-                    let gguf = crate::gguf::open(&path, &device).unwrap();
-                    let model =
-                        XwenModel::load(CheckpointSource::Gguf(gguf), ExpertRunner::Reference, 128)
-                            .unwrap();
-                    (model, dir)
-                }
-            }
-        };
+        let build = |kind: usize, tag: &str| three_fixtures(kind, tag, &device);
 
         for kind in 0..3usize {
             // (logits, taps, (folded, own launch)) of one fresh forward.

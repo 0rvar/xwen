@@ -59,6 +59,7 @@ const BF16_SOURCE: &str = include_str!("bf16.metal");
 /// attention libraries stay bfloat-free.
 const BF16_T_SOURCE: &str = include_str!("bf16_t.metal");
 const BF16_SPLIT_SOURCE: &str = include_str!("bf16_split.metal");
+const HC_UP_MIX_SOURCE: &str = include_str!("hc_up_mix.metal");
 /// Vendored f32-weight x f32-activation mat-vec kernel — the f32 twin of
 /// `f16.metal`'s decode gemv, dispatched for the MoE ROUTER projection at 1..8
 /// tokens (candle's mlx gemv gives that plane only 8 threadgroups). Separate
@@ -332,6 +333,13 @@ pub(crate) fn bf16_t_pipeline(device: &Device, name: &str) -> Result<ComputePipe
 /// first use, so a compile problem there reaches no other bf16 route.
 pub(crate) fn bf16_split_pipeline(device: &Device, name: &str) -> Result<ComputePipeline> {
     compiled_pipeline(device, BF16_SPLIT_SOURCE, "bf16_split", name)
+}
+
+/// Pipeline for an `hc_up_mix.metal` kernel (the hyper-connection up gemm
+/// with the mix folded into its store). Its own library, compiled lazily on
+/// first use, so a compile problem there reaches neither gemm it copies.
+pub(crate) fn hc_up_mix_pipeline(device: &Device, name: &str) -> Result<ComputePipeline> {
+    compiled_pipeline(device, HC_UP_MIX_SOURCE, "hc_up_mix", name)
 }
 
 /// Pipeline for an `f32.metal` kernel (vendored f32-weight MoE router gemv).

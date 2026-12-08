@@ -361,8 +361,9 @@ fn observed_arm(
     }
 }
 
-/// The `hc_write_norm` provenance label for `(folded, own launch)` counts.
-fn hc_write_norm_label((fused, classic): (u64, u64)) -> String {
+/// The provenance label of a prefill fold for `(folded, separate launches)`
+/// counts: `fused`, `classic`, `mixed f/t` for f folded of t, or `none`.
+fn fold_label((fused, classic): (u64, u64)) -> String {
     match (fused, classic) {
         (0, 0) => "none".to_string(),
         (_, 0) => "fused".to_string(),
@@ -537,7 +538,17 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
         // 80 per chunk on Qwen4-35B-A3B), and a chunk under
         // XWEN_HC_SPLIT_MAX_N rows (32) folds nothing, so a short last chunk
         // lowers f. Bit-identical either way.
-        "hc_write_norm": hc_write_norm_label(xwen::ops::hc_write_norm_counts()),
+        "hc_write_norm": fold_label(xwen::ops::hc_write_norm_counts()),
+        // How the mix-and-collapse of this dump's multi-row gate reads ran,
+        // OBSERVED from the launch counts: "fused" when every one ran inside
+        // the up projection's gemm (ops::hc_up_mix), "classic" when every one
+        // did not (XWEN_HC_UP_MIX_CLASSIC, an up projection on another route,
+        // the fused decode gate inside its row window, the candle chain under
+        // XWEN_HC_CLASSIC), "mixed f/t" for f folded of t, "none" when the
+        // dump ran no multi-row read. A chunk of at most
+        // XWEN_DENSE_MM_MIN_SEQ rows (32) has no up gemm to fold into, so a
+        // short last chunk lowers f. Bit-identical either way.
+        "hc_up_mix": fold_label(xwen::ops::hc_up_mix_counts()),
         // The MoE shared expert's DECODE route: "fused" for the pair that folds
         // the gate gemv, the up gemv, the SwiGLU activation, the
         // ffn_gate_inp_shexp logit and the down gemv into one dispatch plus a
@@ -685,6 +696,8 @@ fn hc_provenance(model: &XwenModel) -> HcProvenance {
                 "bf16_gemv": r[2],
                 "bf16_gemm": r[3],
                 "bf16_split": r[4],
+                "gemm_mix": r[5],
+                "bf16_split_mix": r[6],
             })
         };
         json!({
@@ -696,9 +709,11 @@ fn hc_provenance(model: &XwenModel) -> HcProvenance {
         })
     };
     // Observed: a prefill matmul of this process ran the split-activation gemm.
+    // The up-and-mix on a BF16 plane is that gemm's arithmetic.
     let split_ran = {
         let r = xwen::qwen4exp::hc::HcMatmul::Bf16Split as usize;
-        prefill.down[r] + prefill.up[r] > 0
+        let folded = xwen::qwen4exp::hc::HcMatmul::Bf16SplitMix as usize;
+        prefill.down[r] + prefill.up[r] + prefill.up[folded] > 0
     };
     HcProvenance {
         gate_decode: decode.gate_label(),

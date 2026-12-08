@@ -147,8 +147,9 @@ pub struct ProvenanceField {
 /// to the candle chain it replaces, and the reference oracle's blocks never
 /// take the second), and `hc_write_norm` (2026-12-08, the write-back folded
 /// into the next gate's norm on the `qwen4exp` checkpoints, which the parity
-/// gate's checkpoints have no carrier for). They were added without a version
-/// bump: a dump
+/// gate's checkpoints have no carrier for), and `hc_up_mix` (same day, the
+/// mix folded into the up projection's gemm, likewise). They were added
+/// without a version bump: a dump
 /// lacking them is not stale for anything the gate grades. The router arms are
 /// bit-identical, and the row-group gather takes only q8_0 expert rows of at
 /// most 512 inputs, which neither gate checkpoint has and which the strict

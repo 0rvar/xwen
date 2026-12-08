@@ -79,6 +79,53 @@ pub fn hc_mix(up: &Tensor, normed: &Tensor, hc_count: usize, hidden: usize) -> R
     dispatch::run_hc_mix(up, normed, hc_count, hidden)
 }
 
+/// The up projection's prefill gemm and [`hc_mix`] of its output as one
+/// dispatch, the projection's `[n, hc_count · hidden]` output never being
+/// written to device memory: `low` is the bottleneck activation `[n,
+/// low_rank]`, `normed` the normed carrier, the result `[n, hidden]`.
+/// Bit-identical to the pair for the weight form given: `matmul_dense_q` for
+/// a Q8_0 plane and `matmul_bf16_split` for a BF16 tensor, each followed by
+/// `hc_mix` (`up_mix_matches_the_gemm_and_the_mix_bitwise`). The kernel takes
+/// any row count; where the pair would have been those two kernels is the
+/// caller's to know.
+pub fn hc_up_mix(
+    up: HcGateWeight<'_>,
+    low: &Tensor,
+    normed: &Tensor,
+    hc_count: usize,
+    hidden: usize,
+) -> Result<Tensor> {
+    dispatch::run_hc_up_mix(up, low, normed, hc_count, hidden)
+}
+
+/// Whether [`hc_up_mix`] covers an up projection `[hc_count · hidden,
+/// low_rank]` stored as `dtype`: Q8_0 or BF16, `hidden` a multiple of 64 and
+/// `low_rank` of 32.
+pub fn hc_up_mix_supported(
+    dtype: GgmlDType,
+    hc_count: usize,
+    hidden: usize,
+    low_rank: usize,
+) -> bool {
+    dispatch::hc_up_mix_supported(dtype, hc_count, hidden, low_rank)
+}
+
+/// Whether `device` can launch [`hc_up_mix`] for an up projection stored as
+/// `dtype`: the pipeline compiles, allows its threads, and hands each thread
+/// no more of the tile than the kernel has accumulator slots for. False on
+/// anything the launcher would refuse, so the caller keeps the separate gemm
+/// and mix instead of failing a forward.
+pub fn hc_up_mix_pipelines_ok(device: &candle_core::Device, dtype: GgmlDType) -> bool {
+    dispatch::hc_up_mix_pipelines_ok(device, dtype)
+}
+
+/// Whether `up` binds as [`hc_up_mix`] reads it, next to an operand on
+/// `like`'s device: the right dtype, inside its buffer, on the alignment the
+/// kernel's weight pointer needs.
+pub fn hc_up_mix_weight_binds(up: &HcGateWeight<'_>, like: &Tensor) -> bool {
+    dispatch::hc_up_mix_weight_binds(up, like)
+}
+
 /// Whether the FUSED DECODE GATE covers this gate's geometry and bottleneck
 /// dtype — the two kernels that swallow the norm, the head, both q8_0
 /// projections and all the glue between them into three dispatches per gate.
@@ -459,6 +506,296 @@ mod tests {
         assert!(hc_write_norm_pipelines_ok(&dev, 2048, false));
         assert!(!hc_write_norm_pipelines_ok(&dev, 40, true));
         assert!(!hc_write_norm_pipelines_ok(&Device::Cpu, HIDDEN, true));
+    }
+
+    /// `kernel_hc_mix`'s accumulation, held to the rounding its source pins:
+    /// `acc = fma(sigmoid(u), normed, acc)`, one fused multiply-add per stream
+    /// with the product never rounded on its own, in stream order from zero,
+    /// then one multiply by `1 / hc_count`. The sigmoid's own bits are the
+    /// device's `exp`, which a host cannot reproduce, so they are MEASURED:
+    /// one stream against a carrier of ones returns `sigmoid(u)` itself. From
+    /// those the host forms the sum both ways, and the inputs are chosen so
+    /// the two differ on a large share of the elements; the kernel must be the
+    /// fused one on all of them. Stream order is held by a carrier whose sum
+    /// depends on it: `[1, 2^-24, -1, 2^-24]` under a sigmoid of exactly one
+    /// is `2^-24` in order and `2^-23` with the small terms paired. The fused
+    /// up-and-mix repeats the statement and is held to this kernel's bits by
+    /// its own test.
+    #[test]
+    fn mix_accumulates_by_fused_multiply_add_in_stream_order() {
+        let dev = metal_device().unwrap();
+        let (n, hc_count, hidden) = (64usize, 4usize, 96usize);
+        let width = hc_count * hidden;
+        let up_v = pseudo_random(n * width, 0xF1, -6.0, 6.0);
+        let normed_v = pseudo_random(n * width, 0xF2, -3.0, 3.0);
+        let up = t2(up_v.clone(), n, width, &dev);
+        let normed = t2(normed_v.clone(), n, width, &dev);
+
+        let ones = t2(vec![1.0f32; n * width], n, width, &dev);
+        let sig = flat(&hc_mix(&up, &ones, 1, width).unwrap());
+        assert_eq!(sig.len(), n * width);
+        assert!(sig.iter().all(|s| *s > 0.0 && *s < 1.0));
+
+        let got = flat(&hc_mix(&up, &normed, hc_count, hidden).unwrap());
+        let inv_hc = (1.0 / hc_count as f64) as f32;
+        let (mut plain, mut fused) = (Vec::new(), Vec::new());
+        for r in 0..n {
+            for j in 0..hidden {
+                let (mut a, mut f) = (0.0f32, 0.0f32);
+                for s in 0..hc_count {
+                    let i = r * width + s * hidden + j;
+                    let product = sig[i] * normed_v[i];
+                    a += product;
+                    f = sig[i].mul_add(normed_v[i], f);
+                }
+                plain.push((a * inv_hc).to_bits());
+                fused.push((f * inv_hc).to_bits());
+            }
+        }
+        let differ = plain.iter().zip(&fused).filter(|(a, b)| a != b).count();
+        assert!(
+            differ * 10 > plain.len(),
+            "the two roundings differ on only {differ} of {} elements",
+            plain.len()
+        );
+        let got: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+        let as_plain = got.iter().zip(&plain).filter(|(a, b)| a == b).count();
+        let as_fused = got.iter().zip(&fused).filter(|(a, b)| a == b).count();
+        assert_eq!(
+            as_fused,
+            got.len(),
+            "the kernel matches the fused sum on {as_fused} and the uncontracted one on \
+             {as_plain} of {} elements",
+            got.len()
+        );
+
+        let (up, normed) = order_probe(8, 96, &dev);
+        let got = flat(&hc_mix(&up, &normed, 4, 96).unwrap());
+        assert_eq!(got.len(), 8 * 96);
+        assert!(
+            got.iter().all(|v| v.to_bits() == ORDER_PROBE_SUM.to_bits()),
+            "the streams are not summed in order: {:e} for {ORDER_PROBE_SUM:e}",
+            got[0]
+        );
+    }
+
+    /// What four streams of `[1, 2^-24, -1, 2^-24]` mix to under a sigmoid of
+    /// exactly one when they are added in order from zero: `1 + 2^-24` rounds
+    /// to one, so the first small term is lost and the sum is `2^-24`, a
+    /// quarter of which is `2^-26`. Any other association gives `2^-25`.
+    const ORDER_PROBE_SUM: f32 = 1.4901161e-8;
+
+    /// Logits of 64, whose sigmoid is exactly one in f32, and the carrier of
+    /// [`ORDER_PROBE_SUM`], for four streams of `hidden` at `n` rows.
+    fn order_probe(n: usize, hidden: usize, dev: &Device) -> (Tensor, Tensor) {
+        let width = 4 * hidden;
+        let small = 2.0f32.powi(-24);
+        let mut normed = Vec::with_capacity(n * width);
+        for _ in 0..n {
+            for value in [1.0, small, -1.0, small] {
+                normed.extend(std::iter::repeat_n(value, hidden));
+            }
+        }
+        assert_eq!(ORDER_PROBE_SUM, 2.0f32.powi(-26));
+        (
+            t2(vec![64.0f32; n * width], n, width, dev),
+            t2(normed, n, width, dev),
+        )
+    }
+
+    /// The fused up-and-mix against the two launches it replaces, bit for
+    /// bit, for both weight forms: the dense Q8_0 gemm and the
+    /// split-activation bf16 gemm, each followed by `hc_mix`. At both shipped
+    /// geometries (four streams of 2048 over a 256-wide bottleneck, four of
+    /// 2560 over 320) at a full prefill chunk, a ragged one whose last token
+    /// tile is partial, and a handful of rows (more than eight, below which
+    /// the bf16 reference is a gemv and not this gemm), and at a small three-stream
+    /// geometry. The logits span the sigmoid's whole range and the normed
+    /// carrier is live: the result moves when one stream of it does.
+    #[test]
+    fn up_mix_matches_the_gemm_and_the_mix_bitwise() {
+        let dev = metal_device().unwrap();
+        for &(n, hc_count, hidden, low_rank) in &[
+            (2048usize, HC, Q4_HIDDEN, Q4_LOW_RANK),
+            (1803, HC, Q4_HIDDEN, Q4_LOW_RANK),
+            (300, HC, HIDDEN, LOW_RANK),
+            (129, 3, 128, 64),
+            (9, HC, Q4_HIDDEN, Q4_LOW_RANK),
+            (10, HC, 64, 32),
+        ] {
+            let width = hc_count * hidden;
+            let seed = (n + hidden) as u64;
+            let low = t2(
+                pseudo_random(n * low_rank, 0xE1 + seed, -0.3, 2.5),
+                n,
+                low_rank,
+                &dev,
+            );
+            let normed = t2(
+                pseudo_random(n * width, 0xE2 + seed, -3.0, 3.0),
+                n,
+                width,
+                &dev,
+            );
+            let up_v = pseudo_random(width * low_rank, 0xE3 + seed, -0.5, 0.5);
+            let (plane, _, _) = build_q8_plane(&dev, width, low_rank, &up_v);
+            let up_bf = Tensor::from_vec(up_v, (width, low_rank), &Device::Cpu)
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap()
+                .to_device(&dev)
+                .unwrap();
+            assert!(hc_up_mix_supported(
+                GgmlDType::Q8_0,
+                hc_count,
+                hidden,
+                low_rank
+            ));
+            assert!(hc_up_mix_supported(
+                GgmlDType::BF16,
+                hc_count,
+                hidden,
+                low_rank
+            ));
+
+            let what = format!("n={n} hc={hc_count} hidden={hidden} low_rank={low_rank}");
+            let bits = |t: &Tensor| -> Vec<u32> { flat(t).iter().map(|v| v.to_bits()).collect() };
+            // One stream of the normed carrier moved, for the liveness check.
+            let moved = {
+                let mut v = flat(&normed);
+                let s = hc_count - 1;
+                for r in 0..n {
+                    for j in 0..hidden {
+                        v[r * width + s * hidden + j] += 0.5;
+                    }
+                }
+                t2(v, n, width, &dev)
+            };
+
+            let q8_up = crate::ops::matmul_dense_q(&plane, &low).unwrap();
+            let want = hc_mix(&q8_up, &normed, hc_count, hidden).unwrap();
+            let got = hc_up_mix(HcGateWeight::Q8(&plane), &low, &normed, hc_count, hidden).unwrap();
+            assert_f32_bits_eq(&got, &want, &format!("q8_0 {what}"));
+            let logits = flat(&q8_up);
+            if n >= 9 {
+                assert!(
+                    logits.iter().any(|v| *v > 4.0) && logits.iter().any(|v| *v < -4.0),
+                    "{what}: the logits do not span the sigmoid"
+                );
+            }
+            let other =
+                hc_up_mix(HcGateWeight::Q8(&plane), &low, &moved, hc_count, hidden).unwrap();
+            assert_ne!(bits(&got), bits(&other), "q8_0 {what}: normed is not read");
+
+            let bf_up = crate::ops::matmul_bf16_split(&up_bf, &low).unwrap();
+            let want = hc_mix(&bf_up, &normed, hc_count, hidden).unwrap();
+            let got =
+                hc_up_mix(HcGateWeight::Bf16(&up_bf), &low, &normed, hc_count, hidden).unwrap();
+            assert_f32_bits_eq(&got, &want, &format!("bf16 {what}"));
+            let other =
+                hc_up_mix(HcGateWeight::Bf16(&up_bf), &low, &moved, hc_count, hidden).unwrap();
+            assert_ne!(bits(&got), bits(&other), "bf16 {what}: normed is not read");
+        }
+
+        // Stream order in the fold, on the carrier the mix's own test uses:
+        // a bottleneck of ones under weights of one half is a logit of 128 on
+        // every column, a sigmoid of exactly one.
+        let (n, hidden, low_rank) = (40usize, Q4_HIDDEN, Q4_LOW_RANK);
+        let width = HC * hidden;
+        let (_, normed) = order_probe(n, hidden, &dev);
+        let low = t2(vec![1.0f32; n * low_rank], n, low_rank, &dev);
+        let up_v = vec![0.5f32; width * low_rank];
+        let (plane, _, _) = build_q8_plane(&dev, width, low_rank, &up_v);
+        let up_bf = Tensor::from_vec(up_v, (width, low_rank), &Device::Cpu)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap()
+            .to_device(&dev)
+            .unwrap();
+        for (label, weight) in [
+            ("q8_0", HcGateWeight::Q8(&plane)),
+            ("bf16", HcGateWeight::Bf16(&up_bf)),
+        ] {
+            let got = flat(&hc_up_mix(weight, &low, &normed, HC, hidden).unwrap());
+            assert_eq!(got.len(), n * hidden);
+            assert!(
+                got.iter().all(|v| v.to_bits() == ORDER_PROBE_SUM.to_bits()),
+                "{label}: the fold does not sum the streams in order: {:e}",
+                got[0]
+            );
+        }
+
+        // The kernels hold one accumulator slot per element of a thread's
+        // share of the tile, and the admission reads that share off the device.
+        for dtype in [GgmlDType::Q8_0, GgmlDType::BF16] {
+            let capacity = crate::ops::dispatch::hc_up_mix_capacity(&dev, dtype).unwrap();
+            assert!(
+                (1..=crate::ops::dispatch::HC_UP_MIX_CAP).contains(&capacity),
+                "{dtype:?}: {capacity} elements a thread"
+            );
+        }
+        assert!(hc_up_mix_pipelines_ok(&dev, GgmlDType::Q8_0));
+        assert!(hc_up_mix_pipelines_ok(&dev, GgmlDType::BF16));
+        assert!(!hc_up_mix_pipelines_ok(&dev, GgmlDType::Q4K));
+        assert!(!hc_up_mix_pipelines_ok(&Device::Cpu, GgmlDType::Q8_0));
+        // A tile must not straddle two streams, and K walks in 32s.
+        assert!(!hc_up_mix_supported(GgmlDType::Q8_0, 4, 96, 256));
+        assert!(!hc_up_mix_supported(GgmlDType::BF16, 4, 2048, 48));
+        assert!(!hc_up_mix_supported(GgmlDType::Q4K, 4, 2048, 256));
+        assert!(!hc_up_mix_supported(GgmlDType::BF16, 0, 2048, 256));
+    }
+
+    /// The fused up-and-mix kernels carry COPIES of the two gemms' K loops,
+    /// and the read is bit-identical to the separate one only while the copies
+    /// are their originals. The loops are marked in all three sources; with
+    /// comments and indentation dropped, and the dense gemm's template
+    /// parameters set to their Q8_0 instantiation, the marked text is equal.
+    /// A change to either gemm's loop fails here until the copy follows it.
+    #[test]
+    fn the_up_mix_k_loops_are_their_originals() {
+        fn marked(source: &str, tag: &str) -> Vec<String> {
+            let begin = format!("// hc_up_mix copy begin: {tag}");
+            let start = source
+                .find(&begin)
+                .unwrap_or_else(|| panic!("no '{begin}' marker"));
+            let rest = &source[start + begin.len()..];
+            let end = rest
+                .find("// hc_up_mix copy end")
+                .unwrap_or_else(|| panic!("'{begin}' is not closed"));
+            rest[..end]
+                .lines()
+                .map(|line| line.split("//").next().unwrap().trim().to_string())
+                .filter(|line| !line.is_empty())
+                .collect()
+        }
+        let copy = include_str!("hc_up_mix.metal");
+        assert_eq!(copy.matches("// hc_up_mix copy begin: ").count(), 2);
+
+        let dense: Vec<String> = marked(include_str!("dense_mm.metal"), "dense_mm q8_0")
+            .into_iter()
+            .map(|line| {
+                line.replace("block_q *", "block_q8_0 *")
+                    .replace("S0_4x4", "half4x4")
+                    .replace("dequantize_func", "dequantize_q8_0")
+            })
+            .collect();
+        assert!(
+            dense.len() > 20,
+            "the dense K loop is {} lines",
+            dense.len()
+        );
+        assert!(dense.iter().any(|l| l.contains("mm.run(")));
+        assert_eq!(marked(copy, "dense_mm q8_0"), dense);
+
+        let split = marked(include_str!("bf16_split.metal"), "bf16_split");
+        assert!(
+            split.len() > 40,
+            "the split K loop is {} lines",
+            split.len()
+        );
+        assert!(split.iter().any(|l| l.contains(".run(")));
+        assert_eq!(marked(copy, "bf16_split"), split);
+        assert_ne!(dense, split);
     }
 
     /// The routing rule a caller folds on: from the split launch's ceiling up,
