@@ -374,6 +374,7 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
     let (router_counting, router_network, q8_rows, q8_classic) = xwen::ops::decode_route_counts();
     let (router_tokens, router_sorted) = xwen::ops::router_arm_stats();
     let (attn_tensor, attn_steel) = xwen::ops::attn_prefill_route_counts();
+    let ((qg_fused, qg_chain), (shexp_fused, shexp_chain)) = xwen::ops::prefill_fold_counts();
     Ok(json!({
         "schema_version": xwen::parity_schema::PROVENANCE_SCHEMA_VERSION,
         "moe_impl": moe_impl,
@@ -580,6 +581,21 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
         // changes the projection weights and not this route, so a dump under
         // it still reads "tensor".
         "attn_prefill": observed_arm(attn_tensor, attn_steel, "tensor", "steel"),
+        // How a multi-row forward split the double-width attn_q projection
+        // into q and the output gate, OBSERVED: "fused" for the one-pass
+        // ops::qg_split, "classic" for candle's two strided copies and the
+        // gate's permute (XWEN_ATTN_QG_SPLIT_CLASSIC, XWEN_ATTN_GLUE_CLASSIC),
+        // "none" when no such forward ran. Bit-identical either way.
+        "attn_qg_split": observed_arm(qg_fused, qg_chain, "fused", "classic"),
+        // The tail of the classic MoE chain on a gated shared expert,
+        // routed + sigmoid(gate) * shared, OBSERVED: "fused" for the one-pass
+        // ops::gated_residual_rows, "classic" for candle's broadcast multiply
+        // and add (XWEN_MOE_SHEXP_ADD_CLASSIC, XWEN_MOE_GLUE_CLASSIC), "none"
+        // when no block ran that tail: every block took the fused epilogue,
+        // the shared expert is ungated (Flint), the file has no MoE (the dense
+        // checkpoints) or the experts are the reference oracle. Bit-identical
+        // either way.
+        "moe_shexp_add": observed_arm(shexp_fused, shexp_chain, "fused", "classic"),
         // The launch counts the two labels above are derived from.
         "decode_routes": json!({
             // Zero unless XWEN_MOE_ROUTER_ARM_STATS is set: tokens routed on

@@ -151,3 +151,37 @@ kernel void NAME(                                                     \
 PERMUTE_CAST(kernel_permute_cast_f32_f32, float, float)
 PERMUTE_CAST(kernel_permute_cast_f32_f16, float, half)
 PERMUTE_CAST(kernel_permute_cast_f16_f32, half, float)
+
+// Matches dispatch.rs QgSplitArgs (#[repr(C)]).
+typedef struct {
+    int32_t seq;
+    int32_t n_head;
+    int32_t head_dim;
+} qg_split_args;
+
+// The two halves of the double-width `attn_q` projection in one pass. src is
+// [seq, n_head, 2, head_dim] contiguous, q first and the output gate second
+// WITHIN each head. q lands as [seq, n_head, head_dim], the layout the QK-norm
+// reads; gate lands already transposed, [n_head, seq, head_dim], the layout
+// the attention output it multiplies is in. A pure copy, so it is the two
+// strided `contiguous()` passes plus the gate's permute bit for bit. One
+// thread per element of one half.
+kernel void kernel_qg_split(
+        constant qg_split_args & args [[buffer(0)]],
+        device const float * src      [[buffer(1)]],
+        device       float * q        [[buffer(2)]],
+        device       float * gate     [[buffer(3)]],
+        uint tid [[thread_position_in_grid]]) {
+    const int n = args.seq * args.n_head * args.head_dim;
+    /* Unsigned guard — see kernel_attn_gate. */
+    if (tid >= (uint) n) {
+        return;
+    }
+    const int d  = (int) tid % args.head_dim;
+    const int sh = (int) tid / args.head_dim; // s * n_head + h
+    const int h  = sh % args.n_head;
+    const int s  = sh / args.n_head;
+    const int base = sh * 2 * args.head_dim + d;
+    q[tid] = src[base];
+    gate[(h * args.seq + s) * args.head_dim + d] = src[base + args.head_dim];
+}

@@ -13,6 +13,15 @@ pub fn gated_residual(h: &Tensor, y: &Tensor, gate: &Tensor) -> Result<Tensor> {
     dispatch::run_gated_residual(h, y, gate)
 }
 
+/// [`gated_residual`] with one gate value per ROW: `h + gate[row] * y`, the
+/// gate holding one f32 for each row of `h` (every dim but the last). The MoE
+/// block's tail, `routed + sigmoid(gate) * shared`, in one pass where candle
+/// runs a broadcast multiply and an add; bit for bit the same
+/// (`rows_match_candle_bitwise`). Metal only.
+pub fn gated_residual_rows(h: &Tensor, y: &Tensor, gate: &Tensor) -> Result<Tensor> {
+    dispatch::run_gated_residual_rows(h, y, gate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -36,6 +45,60 @@ mod tests {
     /// the residual add.
     fn candle_chain(h: &Tensor, y: &Tensor, gate: &Tensor) -> Tensor {
         (h + gate.broadcast_mul(y).unwrap()).unwrap()
+    }
+
+    /// The per-row form against the chain the MoE tail ran, `h +
+    /// y.broadcast_mul(gate)` with `gate` one value per row, bit for bit: at
+    /// a prefill chunk of the 35B-class models (2048 tokens by 2048), at a
+    /// ragged one and at a single row. The second assertion is what says the
+    /// gate is indexed by row: the per-channel kernel on the same operands,
+    /// where the shapes allow it, is a different answer.
+    #[test]
+    fn rows_match_candle_bitwise() {
+        let dev = metal_device().unwrap();
+        for &(t, c) in &[(2048usize, 2048usize), (1803, 2048), (7, 5), (1, 3), (6, 6)] {
+            let n = t * c;
+            let to_dev = |v: Vec<f32>, shape: (usize, usize)| {
+                Tensor::from_vec(v, shape, &Device::Cpu)
+                    .unwrap()
+                    .to_device(&dev)
+                    .unwrap()
+            };
+            let h = to_dev(rand(0x11 + t as u64, n, -30.0, 30.0), (t, c));
+            let y = to_dev(rand(0x12 + t as u64, n, -30.0, 30.0), (t, c));
+            let gate = to_dev(rand(0x13 + c as u64, t, 0.0, 1.0), (t, 1));
+            let got = gated_residual_rows(&h, &y, &gate).unwrap();
+            assert_eq!(got.dims(), h.dims());
+            let want = (&h + y.broadcast_mul(&gate).unwrap()).unwrap();
+            let bits = |t: &Tensor| -> Vec<u32> {
+                t.flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect()
+            };
+            assert_eq!(bits(&got), bits(&want), "{t} x {c}");
+            if t == c && t > 1 {
+                let by_channel = gated_residual(&h, &y, &gate).unwrap();
+                assert_ne!(
+                    bits(&got),
+                    bits(&by_channel),
+                    "{t} x {c}: row and channel gates agree"
+                );
+            }
+        }
+        // No rows is refused, on both forms, not launched as an empty grid.
+        let empty = Tensor::zeros((0, 3), DType::F32, &dev).unwrap();
+        let no_gate = Tensor::zeros((0, 1), DType::F32, &dev).unwrap();
+        assert!(gated_residual_rows(&empty, &empty, &no_gate).is_err());
+        let gate3 = Tensor::zeros(3, DType::F32, &dev).unwrap();
+        assert!(gated_residual(&empty, &empty, &gate3).is_err());
+        // A gate with the wrong count is refused, not broadcast.
+        let h = Tensor::zeros((4, 3), DType::F32, &dev).unwrap();
+        let gate = Tensor::zeros((3, 1), DType::F32, &dev).unwrap();
+        assert!(gated_residual_rows(&h, &h, &gate).is_err());
     }
 
     /// The kernel reproduces the chain bit for bit at the production shape

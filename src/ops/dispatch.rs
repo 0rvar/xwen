@@ -3818,6 +3818,96 @@ pub(crate) fn run_attn_gate(attn: &Tensor, gate: &Tensor) -> Result<Tensor> {
     Ok(output_tensor(dst, mdev, n, (n_head, seq, head_dim)))
 }
 
+/// Matches the Metal `qg_split_args` struct (src/ops/attn_glue.metal).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QgSplitArgs {
+    seq: i32,
+    n_head: i32,
+    head_dim: i32,
+}
+
+/// The double-width `attn_q` output split into its two halves in one pass,
+/// against `kernel_qg_split` (attn_glue.metal). `qg` is `[seq, n_head * 2 *
+/// head_dim]` f32 contiguous, q first and the gate second within each head.
+/// Returns `(q [seq, n_head, head_dim], gate [n_head, seq, head_dim])`: the
+/// gate comes back already transposed.
+/// Whether `kernel_qg_split` can index a `[seq, n_head * 2 * head_dim]`
+/// source: its indices are 32-bit and the source is twice the output count.
+pub(crate) fn qg_split_fits(seq: usize, n_head: usize, head_dim: usize) -> bool {
+    seq.checked_mul(n_head)
+        .and_then(|v| v.checked_mul(head_dim))
+        .and_then(|v| v.checked_mul(2))
+        .is_some_and(|v| v > 0 && v <= i32::MAX as usize)
+}
+
+pub(crate) fn run_qg_split(
+    qg: &Tensor,
+    n_head: usize,
+    head_dim: usize,
+) -> Result<(Tensor, Tensor)> {
+    let cdev = qg.device().clone();
+    let Device::Metal(mdev) = &cdev else {
+        bail!("qg_split requires qg on a Metal device");
+    };
+    if qg.dtype() != DType::F32 {
+        bail!("qg must be f32, got {:?}", qg.dtype());
+    }
+    if !qg.is_contiguous() {
+        bail!("qg must be contiguous");
+    }
+    let (seq, width) = qg
+        .dims2()
+        .map_err(|e| anyhow::anyhow!("qg must be rank-2 [seq, n_head * 2 * head_dim]: {e}"))?;
+    let want_width = n_head.checked_mul(2).and_then(|v| v.checked_mul(head_dim));
+    if n_head == 0 || head_dim == 0 || want_width != Some(width) {
+        bail!("qg is {width} wide, expected n_head * 2 * head_dim = {n_head} * 2 * {head_dim}");
+    }
+    if seq == 0 {
+        bail!("qg has no rows");
+    }
+    let n = checked_elems(&[seq, n_head, head_dim], "qg_split")?;
+    if !qg_split_fits(seq, n_head, head_dim) {
+        bail!("qg_split: {seq} x {n_head} x 2 x {head_dim} elements exceed the kernel's index");
+    }
+
+    let pipeline = pipelines::attn_glue_pipeline(mdev.device(), "kernel_qg_split")?;
+    let q = mdev.new_buffer(n, DType::F32, "qg_split_q")?;
+    let gate = mdev.new_buffer(n, DType::F32, "qg_split_gate")?;
+
+    let (guard, layout) = qg.storage_and_layout();
+    let Storage::Metal(storage) = &*guard else {
+        bail!("qg is not on a Metal device");
+    };
+    let args = QgSplitArgs {
+        seq: seq as i32,
+        n_head: n_head as i32,
+        head_dim: head_dim as i32,
+    };
+    {
+        let cmd = mdev.command_encoder()?;
+        let ep = &cmd;
+        let encoder = ep.encoder();
+        let encoder: &ComputeCommandEncoder = encoder.as_ref();
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_bytes(0, &args);
+        encoder.set_input_buffer(
+            1,
+            Some(storage.buffer()),
+            layout.start_offset() * DType::F32.size_in_bytes(),
+        );
+        encoder.set_output_buffer(2, Some(&q), 0);
+        encoder.set_output_buffer(3, Some(&gate), 0);
+        dispatch_linear(encoder, &pipeline, n);
+    }
+    drop(guard);
+
+    Ok((
+        output_tensor(q, mdev, n, (seq, n_head, head_dim)),
+        output_tensor(gate, mdev, n, (n_head, seq, head_dim)),
+    ))
+}
+
 /// Fused transpose(0,1)+contiguous with optional dtype conversion, against the
 /// `kernel_permute_cast_*` family (attn_glue.metal): `x` `[d0, d1, d2]`
 /// contiguous becomes `[d1, d0, d2]` contiguous in ONE pass, converting per
@@ -4120,6 +4210,16 @@ pub(crate) fn run_rope_pair(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Te
 /// and `y` same-shape f32 contiguous. One pass, bit-identical to candle's
 /// `broadcast_mul` then `add` (gated_residual.rs tests).
 pub(crate) fn run_gated_residual(h: &Tensor, y: &Tensor, gate: &Tensor) -> Result<Tensor> {
+    run_gated_residual_by(h, y, gate, false)
+}
+
+/// `run_gated_residual` with one gate value per ROW of `h` (every dim but
+/// the last) instead of one per channel: `kernel_gated_residual_rows`.
+pub(crate) fn run_gated_residual_rows(h: &Tensor, y: &Tensor, gate: &Tensor) -> Result<Tensor> {
+    run_gated_residual_by(h, y, gate, true)
+}
+
+fn run_gated_residual_by(h: &Tensor, y: &Tensor, gate: &Tensor, by_row: bool) -> Result<Tensor> {
     let cdev = h.device().clone();
     let Device::Metal(mdev) = &cdev else {
         bail!("gated_residual requires h on a Metal device");
@@ -4146,17 +4246,33 @@ pub(crate) fn run_gated_residual(h: &Tensor, y: &Tensor, gate: &Tensor) -> Resul
     if channels == 0 {
         bail!("h has an empty last dim");
     }
-    if gate.elem_count() != channels {
+    let shape = h.shape().clone();
+    let n = checked_elems(shape.dims(), "gated_residual")?;
+    if n == 0 {
+        bail!("h has no elements");
+    }
+    glue_index_fits_i32(n)?;
+    if by_row {
+        if gate.elem_count() != n / channels {
+            bail!(
+                "gate has {} elements, expected one per row of h ({})",
+                gate.elem_count(),
+                n / channels
+            );
+        }
+    } else if gate.elem_count() != channels {
         bail!(
             "gate has {} elements, expected one per channel of h's last dim ({channels})",
             gate.elem_count()
         );
     }
-    let shape = h.shape().clone();
-    let n = checked_elems(shape.dims(), "gated_residual")?;
-    glue_index_fits_i32(n)?;
 
-    let pipeline = pipelines::gated_residual_pipeline(mdev.device(), "kernel_gated_residual")?;
+    let kernel = if by_row {
+        "kernel_gated_residual_rows"
+    } else {
+        "kernel_gated_residual"
+    };
+    let pipeline = pipelines::gated_residual_pipeline(mdev.device(), kernel)?;
     let dst = mdev.new_buffer(n, DType::F32, "gated_residual")?;
 
     let (h_guard, h_layout) = h.storage_and_layout();

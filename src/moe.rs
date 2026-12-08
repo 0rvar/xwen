@@ -35,6 +35,13 @@ pub trait ExpertFfn: Send {
     fn project(&self, _x: &Tensor, _ids: &Tensor) -> Result<Option<Tensor>> {
         Ok(None)
     }
+
+    /// True for the frozen correctness oracle alone. A block holding it keeps
+    /// candle's chain for everything around the experts too, so a comparison
+    /// of the oracle with production shares no xwen kernel on that path.
+    fn is_reference(&self) -> bool {
+        false
+    }
 }
 
 /// How a router turns its logits into expert scores before the top-k.
@@ -278,6 +285,27 @@ impl MoeBlock {
         }
 
         let routed = self.experts.forward(x_normed, &ids, &weights)?;
+        // The gated shared expert's scale and the add in one pass on Metal
+        // (ops::gated_residual_rows), bit-identical to the broadcast multiply
+        // and the add below it. Never for the reference oracle, which stays on
+        // candle, and closed by the glue switch as well as its own.
+        if self.shared.is_gated() && routed.device().is_metal() && !self.experts.is_reference() {
+            let out = self.shared.swiglu_out(x_normed)?;
+            let gate = sigmoid(&self.shared.gate_logits(x_normed)?)?; // [seq, 1]
+            let fold = !crate::ops::moe_shexp_add_classic()
+                && !crate::ops::moe_glue_classic()
+                && [&routed, &out, &gate]
+                    .iter()
+                    .all(|t| t.dtype() == DType::F32 && t.is_contiguous())
+                && out.dims() == routed.dims()
+                && routed.elem_count() > 0;
+            crate::ops::count_shexp_add(fold);
+            return if fold {
+                crate::ops::gated_residual_rows(&routed, &out, &gate)
+            } else {
+                Ok((routed + out.broadcast_mul(&gate)?)?)
+            };
+        }
         let shared = self.shared.forward(x_normed)?;
         Ok((routed + shared)?)
     }
@@ -462,6 +490,10 @@ fn ensure_stacks_cover_router(
 }
 
 impl ExpertFfn for ReferenceExperts {
+    fn is_reference(&self) -> bool {
+        true
+    }
+
     fn forward(&self, x: &Tensor, ids: &Tensor, weights: &Tensor) -> Result<Tensor> {
         let (seq, hidden) = x.dims2()?;
         let top_k = ids.dim(1)?;
@@ -1236,6 +1268,76 @@ mod tests {
                 det_tensor(&[seq, top_k, self.hidden], 0x5EED, 1.0).to_device(x.device())?,
             ))
         }
+    }
+
+    /// A routed side that hands out NO uncombined projection, as the prefill
+    /// expert kernels do when they stage the activation as f16, so
+    /// `MoeBlock::forward` takes its classic tail: `routed + shared`.
+    struct NoProjectExperts {
+        reference: bool,
+    }
+
+    impl ExpertFfn for NoProjectExperts {
+        fn forward(&self, x: &Tensor, _ids: &Tensor, _w: &Tensor) -> Result<Tensor> {
+            Ok(det_tensor(x.dims(), 0xA11CE, 3.0).to_device(x.device())?)
+        }
+
+        fn is_reference(&self) -> bool {
+            self.reference
+        }
+    }
+
+    /// The classic tail on a gated shared expert, `routed + sigmoid(gate) *
+    /// shared`, is one pass on Metal and reproduces candle's broadcast
+    /// multiply and add bit for bit, at one row, at a ragged count and at a
+    /// prefill-sized one. The route is read from this thread's launch
+    /// counters, exactly one launch per forward, so a block that silently kept
+    /// the candle pair fails here. A block holding the reference oracle counts
+    /// nothing: it never takes the fold and its chain is not a route.
+    #[test]
+    fn the_classic_tail_folds_the_shared_expert_bitwise() {
+        let device = crate::gguf::metal_device().unwrap();
+        let (mut block, _dir) = shexp_block("classic_tail_fold", &device);
+        block.experts = Box::new(NoProjectExperts { reference: false });
+        assert!(block.shared.is_gated());
+        let closed = crate::ops::moe_shexp_add_classic() || crate::ops::moe_glue_classic();
+        let routed = |x: &Tensor| {
+            det_tensor(x.dims(), 0xA11CE, 3.0)
+                .to_device(&device)
+                .unwrap()
+        };
+        for n in [1usize, 7, 300] {
+            let x = shexp_input(&block, n, 0x9009 + n as u64, &device);
+            let (_, before) = crate::ops::prefill_fold_counts_local();
+            let got = block.forward(&x).unwrap();
+            let (_, after) = crate::ops::prefill_fold_counts_local();
+            let want = if closed {
+                (before.0, before.1 + 1)
+            } else {
+                (before.0 + 1, before.1)
+            };
+            assert_eq!(after, want, "n = {n}: one tail, on the expected route");
+            let want = (routed(&x) + block.shared.forward(&x).unwrap()).unwrap();
+            assert_eq!(bits(&got), bits(&want), "n = {n}");
+            // The shared term is live: without it the sum is the routed stub.
+            assert_ne!(
+                bits(&got),
+                bits(&routed(&x)),
+                "n = {n}: the shared expert added nothing"
+            );
+        }
+
+        block.experts = Box::new(NoProjectExperts { reference: true });
+        let x = shexp_input(&block, 7, 0x9010, &device);
+        let before = crate::ops::prefill_fold_counts_local();
+        let got = block.forward(&x).unwrap();
+        assert_eq!(
+            crate::ops::prefill_fold_counts_local(),
+            before,
+            "the oracle took a fold route"
+        );
+        let want = (routed(&x) + block.shared.forward(&x).unwrap()).unwrap();
+        assert_eq!(bits(&got), bits(&want));
     }
 
     /// An `MoeBlock` whose shared expert is the tiny GGUF's real one — three

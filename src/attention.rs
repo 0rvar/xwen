@@ -458,18 +458,37 @@ impl AttnBlock {
         // One projection, two outputs: `attn_q` is [n_head, 2, head_dim] per
         // token with q first and the gate second WITHIN each head, so the split
         // is a stride away — not a halving of the whole row.
-        let qg = self
-            .qg_proj
-            .forward(x_normed)?
-            .reshape((seq, self.n_head, 2, self.head_dim))?;
-        let q = qg
-            .narrow(2, 0, 1)?
-            .contiguous()?
-            .reshape((seq, self.n_head, self.head_dim))?;
-        let gate = qg
-            .narrow(2, 1, 1)?
-            .contiguous()?
-            .reshape((seq, self.n_head, self.head_dim))?;
+        let qg = self.qg_proj.forward(x_normed)?;
+        // At prefill on Metal the two halves come out of one pass, the gate
+        // already in the transposed layout it is applied in (ops::qg_split,
+        // a copy, so bit-identical to the chain below). Its conditions are
+        // fused_glue's, below, plus its own switch and an operand the kernel
+        // binds.
+        let split = seq > 1
+            && matches!(x_normed.device(), Device::Metal(_))
+            && !crate::ops::attn_glue_classic()
+            && !crate::ops::attn_qg_split_classic()
+            && crate::ops::qg_split_fits(seq, self.n_head, self.head_dim)
+            && qg.dtype() == DType::F32
+            && qg.is_contiguous();
+        if seq > 1 && matches!(x_normed.device(), Device::Metal(_)) {
+            crate::ops::count_qg_split(split);
+        }
+        let (q, gate, gate_transposed) = if split {
+            let (q, gate) = crate::ops::qg_split(&qg, self.n_head, self.head_dim)?;
+            (q, gate, true)
+        } else {
+            let qg = qg.reshape((seq, self.n_head, 2, self.head_dim))?;
+            let q = qg
+                .narrow(2, 0, 1)?
+                .contiguous()?
+                .reshape((seq, self.n_head, self.head_dim))?;
+            let gate =
+                qg.narrow(2, 1, 1)?
+                    .contiguous()?
+                    .reshape((seq, self.n_head, self.head_dim))?;
+            (q, gate, false)
+        };
         let k = self
             .k_proj
             .forward(x_normed)?
@@ -739,7 +758,9 @@ impl AttnBlock {
         // than broadcasting one scalar per head. It comes from the SAME
         // projection as q (interleaved per head) and applies after attention,
         // before o_proj.
-        let gate = if seq == 1 {
+        let gate = if gate_transposed {
+            gate
+        } else if seq == 1 {
             gate.reshape((self.n_head, 1, self.head_dim))?
         } else if fused_glue {
             crate::ops::permute_01(&gate)?
@@ -1736,6 +1757,32 @@ mod tests {
         let w = raw_weights(n_head, n_kv, hd, hidden, dev);
         let block = build_block(&w, &cfg, 0, rope, dev, AttnWeights::DequantF32);
         (block, cfg, w)
+    }
+
+    /// A multi-row forward on Metal splits the double-width `attn_q` output in
+    /// one pass: read from this thread's launch counters, exactly one launch,
+    /// so a block that silently kept the strided copies fails here.
+    /// What the split computes is held bitwise by the ops test and against the
+    /// naive forward by `metal_sdpa_matches_cpu_reference`.
+    #[test]
+    fn a_prefill_forward_splits_qg_in_one_pass() {
+        let dev = metal_device().unwrap();
+        let (block, cfg, _) = qsa_block(&dev);
+        let mut cache = LayerCache::new(&cfg, 0, 128, &dev).unwrap();
+        let x = dense(64, cfg.hidden, 191, &dev);
+        let mask = block.prefill_mask(&cache, 64, 0).unwrap();
+        let (before, _) = crate::ops::prefill_fold_counts_local();
+        block
+            .forward(&x, &mut cache, 0, mask.as_ref(), None)
+            .unwrap();
+        let (after, _) = crate::ops::prefill_fold_counts_local();
+        let closed = crate::ops::attn_qg_split_classic() || crate::ops::attn_glue_classic();
+        let want = if closed {
+            (before.0, before.1 + 1)
+        } else {
+            (before.0 + 1, before.1)
+        };
+        assert_eq!(after, want, "one split, on the expected route");
     }
 
     /// `QsaSelection::Dense` is not an approximation of the unoverlaid path —

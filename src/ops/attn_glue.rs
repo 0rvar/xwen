@@ -33,6 +33,26 @@ pub fn permute_01(x: &Tensor) -> Result<Tensor> {
     dispatch::run_permute_cast(x, DType::F32)
 }
 
+/// The double-width `attn_q` projection split into q and the output gate in
+/// one pass. `qg` is `[seq, n_head * 2 * head_dim]` f32 contiguous, laid out
+/// `[q_h, gate_h]` per head. Returns `(q [seq, n_head, head_dim], gate
+/// [n_head, seq, head_dim])`, the gate already in the transposed layout the
+/// attention output has. It replaces two strided `narrow(..).contiguous()`
+/// copies and the gate's [`permute_01`], and being a copy it is those three
+/// bit for bit.
+///
+/// A caller asks [`qg_split_fits`] first and keeps the copies for a shape the
+/// kernel cannot index.
+pub fn qg_split(qg: &Tensor, n_head: usize, head_dim: usize) -> Result<(Tensor, Tensor)> {
+    dispatch::run_qg_split(qg, n_head, head_dim)
+}
+
+/// Whether [`qg_split`] takes a source of `seq` rows: its 32-bit index must
+/// reach `seq * n_head * 2 * head_dim` elements.
+pub fn qg_split_fits(seq: usize, n_head: usize, head_dim: usize) -> bool {
+    dispatch::qg_split_fits(seq, n_head, head_dim)
+}
+
 /// Fused `transpose(0,1)+contiguous+to_dtype(F16)`: same permutation with the
 /// f32→f16 conversion (round-to-nearest-even, candle's cast scalar) folded into
 /// the single pass — one memory pass where the candle chain takes two.
@@ -86,6 +106,78 @@ pub fn rope_neox(
 mod tests {
     use super::*;
     use crate::gguf::metal_device;
+    use candle_core::Device;
+
+    /// `qg_split` against the chain it replaces, bit for bit: the two strided
+    /// `narrow(..).contiguous()` copies of the `[seq, n_head, 2, head_dim]`
+    /// view, and `permute_01` of the gate half. At a full prefill chunk of the
+    /// 35B-class attention (2048 rows, 16 heads of 256), at its ragged tail,
+    /// at one row and on small odd shapes. Every source element is distinct,
+    /// so a swapped half, a wrong head stride or an untransposed gate all fail.
+    #[test]
+    fn qg_split_matches_the_strided_copies_bitwise() {
+        let dev = metal_device().unwrap();
+        for &(seq, n_head, hd) in &[
+            (2048usize, 16usize, 256usize),
+            (1803, 16, 256),
+            (1, 16, 256),
+            (5, 3, 4),
+            (2, 1, 1),
+        ] {
+            let n = seq * n_head * 2 * hd;
+            let v: Vec<f32> = (0..n).map(|i| i as f32 * 0.5 - 7.0).collect();
+            let qg = Tensor::from_vec(v, (seq, n_head * 2 * hd), &Device::Cpu)
+                .unwrap()
+                .to_device(&dev)
+                .unwrap();
+            let (q, gate) = qg_split(&qg, n_head, hd).unwrap();
+            assert_eq!(q.dims(), [seq, n_head, hd]);
+            assert_eq!(gate.dims(), [n_head, seq, hd]);
+
+            let view = qg.reshape((seq, n_head, 2, hd)).unwrap();
+            let half = |i: usize| {
+                view.narrow(2, i, 1)
+                    .unwrap()
+                    .contiguous()
+                    .unwrap()
+                    .reshape((seq, n_head, hd))
+                    .unwrap()
+            };
+            let want_q = half(0);
+            let want_gate = half(1).transpose(0, 1).unwrap().contiguous().unwrap();
+            let bits = |t: &Tensor| -> Vec<u32> {
+                t.flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect()
+            };
+            assert_eq!(bits(&q), bits(&want_q), "q at {seq} x {n_head} x {hd}");
+            assert_eq!(
+                bits(&gate),
+                bits(&want_gate),
+                "gate at {seq} x {n_head} x {hd}"
+            );
+            if n > 2 {
+                assert_ne!(bits(&q), bits(&gate), "the two halves are different data");
+            }
+        }
+        // The routing predicate: the largest source the 32-bit index
+        // reaches, and the first one past it, which the launcher refuses and
+        // a caller therefore never sends.
+        assert!(qg_split_fits(2048, 16, 256));
+        assert!(qg_split_fits(131071, 16, 256));
+        assert!(!qg_split_fits(262144, 16, 256));
+        assert!(qg_split_fits((i32::MAX as usize) / 2, 1, 1));
+        assert!(!qg_split_fits((i32::MAX as usize) / 2 + 1, 1, 1));
+        assert!(!qg_split_fits(0, 16, 256));
+        assert!(!qg_split_fits(usize::MAX, 16, 256));
+        // A width that is not n_head * 2 * head_dim is refused.
+        let bad = Tensor::zeros((4, 30), DType::F32, &dev).unwrap();
+        assert!(qg_split(&bad, 2, 8).is_err());
+    }
 
     /// Deterministic pseudo-random f32s in [lo, hi] (xorshift, no deps).
     fn rand(seed: u64, n: usize, lo: f32, hi: f32) -> Vec<f32> {

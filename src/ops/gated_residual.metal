@@ -12,6 +12,10 @@
 // with FP contraction pinned OFF so the two never fuse into an fma. The
 // gated_residual.rs test compares the two bitwise on production shapes.
 //
+// kernel_gated_residual_rows is the same arithmetic with one gate value per
+// ROW instead of per channel: the MoE block's tail, routed + gate[t] * shared,
+// where the gate is the shared expert's one sigmoid per token.
+//
 // Own library, no Metal-4 dependency.
 
 #include <metal_stdlib>
@@ -43,5 +47,22 @@ kernel void kernel_gated_residual(
     }
     const uint c = tid % (uint) args.channels;
     const float gy = gate[c] * y[tid];
+    dst[tid] = h[tid] + gy;
+}
+
+// h, y, dst: n contiguous f32 elements, rows of `channels`. gate: one
+// contiguous f32 per row. One thread per element.
+kernel void kernel_gated_residual_rows(
+        constant gated_residual_args & args [[buffer(0)]],
+        device const float * h             [[buffer(1)]],
+        device const float * y             [[buffer(2)]],
+        device const float * gate          [[buffer(3)]],
+        device       float * dst           [[buffer(4)]],
+        uint tid [[thread_position_in_grid]]) {
+    if (tid >= (uint) args.n) {
+        return;
+    }
+    const uint r = tid / (uint) args.channels;
+    const float gy = gate[r] * y[tid];
     dst[tid] = h[tid] + gy;
 }

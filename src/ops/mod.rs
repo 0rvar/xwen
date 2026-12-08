@@ -30,7 +30,9 @@ pub mod rope_pair;
 pub mod silu_mul;
 
 pub use attn_decode::attn_decode;
-pub use attn_glue::{attn_gate, cast_f16, cast_f32, permute_01, permute_01_f16, rope_neox};
+pub use attn_glue::{
+    attn_gate, cast_f16, cast_f32, permute_01, permute_01_f16, qg_split, qg_split_fits, rope_neox,
+};
 pub use bf16::{MATMUL_BF16_GEMV_MAX_ROWS, matmul_bf16, matmul_bf16_shape_ok, matmul_bf16_split};
 pub use channel_l2_norm::channel_l2_norm;
 pub use combine::combine;
@@ -49,7 +51,7 @@ pub use f32_mv::{matmul_f32, matmul_f32_supported};
 pub use flash::{flash_attn, flash_attn_bidirectional, flash_attn_sinks};
 pub use flash_t::{FlashTGeometry, flash_attn_tensor, flash_attn_tensor_with};
 pub use flash_tc::{flash_attn_causal_tensor, flash_attn_tiles_tensor};
-pub use gated_residual::gated_residual;
+pub use gated_residual::{gated_residual, gated_residual_rows};
 pub use group_norm::{group_norm, group_norm_apply, group_norm_fold};
 pub use hc::{
     HcGateWeight, hc_gate_down, hc_gate_fused_supported, hc_gate_pipelines_ok, hc_gate_up_mix,
@@ -1116,6 +1118,79 @@ pub fn attn_glue_classic() -> bool {
 pub fn attn_tensor_classic() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var_os("XWEN_ATTN_TENSOR_CLASSIC").is_some())
+}
+
+/// `XWEN_ATTN_QG_SPLIT_CLASSIC=1` returns the prefill split of the
+/// double-width `attn_q` projection to the candle chain: two strided
+/// `narrow(..).contiguous()` copies and the gate's `permute_01`. Unset, a
+/// multi-row forward on the fused-glue path runs `ops::qg_split`, one pass
+/// that writes q and the already-transposed gate. A copy either way, so the
+/// two are bit-identical; `XWEN_ATTN_GLUE_CLASSIC` closes it too, with every
+/// other glue site. Decode is untouched: one row splits by reshape.
+///
+/// PRESENCE-BASED and cached, like the sibling switches.
+pub fn attn_qg_split_classic() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_ATTN_QG_SPLIT_CLASSIC").is_some())
+}
+
+/// `XWEN_MOE_SHEXP_ADD_CLASSIC=1` returns the MoE block's classic tail,
+/// `routed + sigmoid(gate) * shared`, to candle's broadcast multiply and add.
+/// Unset, a gated shared expert on Metal runs `ops::gated_residual_rows`, one
+/// pass with the multiply and the add each rounded once, bit-identical to the
+/// pair. It is the tail of the path the fused epilogue does not cover (a
+/// prefill whose expert runner hands over no uncombined projection); the
+/// fused epilogue and the fused decode pair are other switches.
+///
+/// PRESENCE-BASED and cached, like the sibling switches.
+pub fn moe_shexp_add_classic() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_MOE_SHEXP_ADD_CLASSIC").is_some())
+}
+
+/// Launch counts of the two prefill folds, each as (fused, candle chain):
+/// index 0 the `attn_q` split, index 1 the MoE shared-expert tail.
+static PREFILL_FOLDS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+/// One multi-row `attn_q` split on a Metal device, by the route it took.
+pub(crate) fn count_qg_split(fused: bool) {
+    count_prefill_fold(0, fused);
+}
+
+fn count_prefill_fold(which: usize, fused: bool) {
+    PREFILL_FOLDS[which][usize::from(!fused)].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    PREFILL_FOLDS_LOCAL.with(|l| {
+        let mut v = l.get();
+        v[which][usize::from(!fused)] += 1;
+        l.set(v);
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static PREFILL_FOLDS_LOCAL: std::cell::Cell<[[u64; 2]; 2]> = const { std::cell::Cell::new([[0; 2]; 2]) };
+}
+
+/// [`prefill_fold_counts`] for the calling thread alone, so a test can assert
+/// exact deltas while other tests run blocks on theirs.
+#[cfg(test)]
+pub(crate) fn prefill_fold_counts_local() -> ((u64, u64), (u64, u64)) {
+    let v = PREFILL_FOLDS_LOCAL.with(|l| l.get());
+    ((v[0][0], v[0][1]), (v[1][0], v[1][1]))
+}
+
+/// One gated shared-expert tail of the classic MoE chain on a Metal device,
+/// by the route it took.
+pub(crate) fn count_shexp_add(fused: bool) {
+    count_prefill_fold(1, fused);
+}
+
+/// What this process has run so far, for a dump's provenance:
+/// `((qg_split fused, candle), (shexp tail fused, candle))`.
+pub fn prefill_fold_counts() -> ((u64, u64), (u64, u64)) {
+    let v = |i: usize, j: usize| PREFILL_FOLDS[i][j].load(Ordering::Relaxed);
+    ((v(0, 0), v(0, 1)), (v(1, 0), v(1, 1)))
 }
 
 static ATTN_PREFILL_TENSOR: AtomicU64 = AtomicU64::new(0);
