@@ -361,6 +361,16 @@ fn observed_arm(
     }
 }
 
+/// The `hc_write_norm` provenance label for `(folded, own launch)` counts.
+fn hc_write_norm_label((fused, classic): (u64, u64)) -> String {
+    match (fused, classic) {
+        (0, 0) => "none".to_string(),
+        (_, 0) => "fused".to_string(),
+        (0, _) => "classic".to_string(),
+        _ => format!("mixed {fused}/{}", fused + classic),
+    }
+}
+
 fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value> {
     let attn_dtype = match model.attn_dtype() {
         DType::F32 => "f32",
@@ -517,6 +527,17 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
         // Raw read and bottleneck-matmul counts per route and phase, which the
         // three labels above and `hc_gemm` are derived from.
         "hc_routes": hc.routes,
+        // How the multi-row hyper-connection write-backs of this dump ran,
+        // OBSERVED from the launch counts: "fused" when every one ran inside
+        // the next gate's norm (ops::hc_write_norm), "classic" when every one
+        // was its own launch (XWEN_HC_WRITE_NORM_CLASSIC, XWEN_HC_CLASSIC),
+        // "mixed f/t" for f folded of t, "none" when no multi-row forward ran
+        // or the graph has no carrier. Mixed is the default's reading on a
+        // file with a PLE layer, the write ahead of one never folding (79 of
+        // 80 per chunk on Qwen4-35B-A3B), and a chunk under
+        // XWEN_HC_SPLIT_MAX_N rows (32) folds nothing, so a short last chunk
+        // lowers f. Bit-identical either way.
+        "hc_write_norm": hc_write_norm_label(xwen::ops::hc_write_norm_counts()),
         // The MoE shared expert's DECODE route: "fused" for the pair that folds
         // the gate gemv, the up gemv, the SwiGLU activation, the
         // ffn_gate_inp_shexp logit and the down gemv into one dispatch plus a

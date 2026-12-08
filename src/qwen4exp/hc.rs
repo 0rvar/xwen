@@ -228,6 +228,10 @@ pub struct HcRead {
     /// Whether this device can launch the fused gate's two kernels for this
     /// gate's weights, asked once.
     gate_launches: OnceLock<bool>,
+    /// Whether this device can launch the fused write-and-norm for this gate
+    /// (`ops::hc_write_norm_pipelines_ok`), asked once; a gate it cannot
+    /// keeps the write-back and the norm as two launches.
+    write_norm_launches: OnceLock<bool>,
     /// `[hc_count, hc_count * hidden]`; absent on the tail mixer.
     inject: Option<QLinear>,
     /// The same injection head as a dense f32 `[hc_count, hc_count * hidden]`
@@ -749,6 +753,7 @@ impl HcRead {
             down_split: false,
             up_split: false,
             gate_launches: OnceLock::new(),
+            write_norm_launches: OnceLock::new(),
             inject,
             inject_dense,
             eps,
@@ -929,6 +934,13 @@ impl HcRead {
                 self.eps as f32,
             )
         })?;
+        Ok((self.bottleneck_mix(&normed, rows)?, inject))
+    }
+
+    /// The split read path after the grouped norm: the bottleneck's two
+    /// matmuls around the activation, then the mix-and-collapse against the
+    /// normed carrier.
+    fn bottleneck_mix(&self, normed: &Tensor, rows: usize) -> Result<Tensor> {
         // The bottleneck's two matmuls take the vendored dense gemm at prefill
         // (`QLinear::forward_gemm`, above `dense_mm_min_seq()`), each arm
         // separately revocable by `XWEN_HC_GEMM_QMATMUL` because their shapes
@@ -946,7 +958,7 @@ impl HcRead {
                     &self.down,
                     &self.down_bf16,
                     self.down_split,
-                    &normed,
+                    normed,
                     rows,
                     arms.down_on_qmatmul(),
                 )
@@ -969,10 +981,80 @@ impl HcRead {
             })
         })?;
         count_route(rows, 3 + HC_MATMUL_ROUTES + up_route as usize);
-        let mixed = crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
-            crate::ops::hc_mix(&up, &normed, self.hc_count, self.hidden)
+        crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
+            crate::ops::hc_mix(&up, normed, self.hc_count, self.hidden)
+        })
+    }
+
+    /// Whether [`write_read`](Self::write_read) runs the write-back and this
+    /// gate's norm as one dispatch for these operands. It does wherever the
+    /// read would start with the single-threadgroup norm: more than one row
+    /// and at least `XWEN_HC_SPLIT_MAX_N` of them, outside the fused decode
+    /// gate's row window, on the vendored kernels, with operands the kernel
+    /// can bind and a pipeline this device launches. Anywhere else, and under
+    /// `XWEN_HC_WRITE_NORM_CLASSIC`, it is the two calls.
+    pub fn folds_write(&self, stream: &Tensor, block_out: &Tensor, strength: &Tensor) -> bool {
+        let Ok(rows) = stream.dim(0) else {
+            return false;
+        };
+        !crate::ops::hc_write_norm_classic()
+            && crate::ops::hc_write_norm_rows_ok(rows)
+            && stream.dtype() == DType::F32
+            && self.fused(stream)
+            && self.gate_weights(rows).is_none()
+            && Self::bindable(block_out, stream)
+            && Self::bindable(strength, stream)
+            && block_out.dims() == [rows, self.hidden]
+            && strength.dims() == [rows, self.hc_count]
+            && *self.write_norm_launches.get_or_init(|| {
+                crate::ops::hc_write_norm_pipelines_ok(
+                    self.norm_w.device(),
+                    self.hidden,
+                    self.inject_dense.is_some(),
+                )
+            })
+    }
+
+    /// [`hc_write`] of a block's output and then this gate's
+    /// [`read`](Self::read) of the carrier it leaves: `(carrier, mixed,
+    /// inject)`. At prefill the write-back and the grouped norm run as one
+    /// dispatch (`ops::hc_write_norm`), the carrier being formed in the norm's
+    /// own threadgroup and never read back, which is every value the two calls
+    /// return bit for bit. Where [`folds_write`](Self::folds_write) says no it
+    /// is the two calls.
+    ///
+    /// The operands are taken by value and released as soon as the write is
+    /// encoded, so the old carrier's buffer is free for the bottleneck's
+    /// intermediates, as it is when the write is its own launch.
+    pub fn write_read(
+        &self,
+        stream: Tensor,
+        block_out: Tensor,
+        strength: Tensor,
+    ) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        if !self.folds_write(&stream, &block_out, &strength) {
+            let written = hc_write(&stream, &block_out, &strength)?;
+            drop((stream, block_out, strength));
+            let (mixed, inject) = self.read(&written)?;
+            return Ok((written, mixed, inject));
+        }
+        let rows = stream.dim(0)?;
+        crate::ops::count_hc_write_norm(true);
+        count_route(rows, 1);
+        let (written, normed, inject) = crate::ops::dup(crate::ops::DupStage::Hc, rows, || {
+            crate::ops::hc_write_norm(
+                &stream,
+                &block_out,
+                &strength,
+                &self.norm_w,
+                self.inject_dense.as_ref(),
+                self.hc_count,
+                self.hidden,
+                self.eps as f32,
+            )
         })?;
-        Ok((mixed, inject))
+        drop((stream, block_out, strength));
+        Ok((written, self.bottleneck_mix(&normed, rows)?, inject))
     }
 
     /// [`read`](Self::read) for the tail mixer, where there is no injection head
@@ -996,6 +1078,10 @@ impl HcRead {
 ///
 /// A free function rather than a method: the write consumes the injection
 /// weights the read produced, and takes nothing else from the gate.
+///
+/// A multi-row call is counted as a write-back launched on its own
+/// (`ops::hc_write_norm_counts`), which is every one
+/// [`HcRead::write_read`] did not fold into a norm.
 pub fn hc_write(stream: &Tensor, block_out: &Tensor, inject: &Tensor) -> Result<Tensor> {
     let (n, width) = stream.dims2()?;
     let (n_out, hidden) = block_out.dims2()?;
@@ -1010,6 +1096,9 @@ pub fn hc_write(stream: &Tensor, block_out: &Tensor, inject: &Tensor) -> Result<
          count ({hc_count}) is {}",
         hc_count * hidden
     );
+    if n > 1 {
+        crate::ops::count_hc_write_norm(false);
+    }
     // One pass, out of place, bit-identical to the chain below. The kernel
     // takes contiguous f32 operands only; anything else keeps the chain rather
     // than failing.
@@ -2370,6 +2459,109 @@ mod tests {
         let (fine, _, _) = plane(low_rank, width, 4525, 0.06);
         assert!(HcRead::weight_floor_loss(&tiny).unwrap() > 1e-3);
         assert!(HcRead::weight_floor_loss(&fine).unwrap() < HcRead::SPLIT_WEIGHT_FLOOR_MAX);
+    }
+
+    /// A write-back followed by a gate's read is that pair of calls bit for
+    /// bit, on every output, whichever route it takes: one dispatch for the
+    /// write and the norm from the split launch's ceiling up, the two calls
+    /// below it, at one row and inside the fused decode gate's window. The
+    /// route is read from this thread's launch counter and held to
+    /// `folds_write`, so a gate that silently kept two launches at prefill
+    /// fails here; the row counts are taken from the configured ceiling, so
+    /// the test means the same under any `XWEN_HC_SPLIT_MAX_N`. Both arms of
+    /// the kill switch run. A gate with a head and the tail mixer's shape,
+    /// without one.
+    #[test]
+    fn a_write_then_read_is_the_two_calls_bitwise() {
+        let dev = dev();
+        let (hc_count, hidden, low_rank) = (4usize, 2048usize, 256usize);
+        let width = hc_count * hidden;
+        let norm_w: Vec<f32> = seeded(width, 5121).iter().map(|v| 1.0 + 0.1 * v).collect();
+        let down: Vec<f32> = seeded(low_rank * width, 5323)
+            .iter()
+            .map(|v| 0.06 * v)
+            .collect();
+        let up: Vec<f32> = seeded(width * low_rank, 5424)
+            .iter()
+            .map(|v| 0.1 * v)
+            .collect();
+        let (down_bf, down_f, _) = bf16_rounded(&dev, down, low_rank, width);
+        let (up_bf, up_f, _) = bf16_rounded(&dev, up, width, low_rank);
+        let inject_v: Vec<f32> = seeded(hc_count * width, 5222)
+            .iter()
+            .map(|v| 0.04 * v)
+            .collect();
+        let inject_t = tensor2(&inject_v, hc_count, width, &dev);
+        for head in [Some(&inject_t), None] {
+            let gate = HcRead::from_tensors(
+                hc_count,
+                hidden,
+                low_rank,
+                1e-6,
+                Tensor::from_slice(&norm_w, width, &dev).unwrap(),
+                &down_f,
+                &up_f,
+                head,
+            )
+            .unwrap()
+            .with_bf16_planes(Some(down_bf.clone()), Some(up_bf.clone()));
+            let floor = crate::ops::hc_split_max_n().max(2);
+            let prefill = floor.max(crate::ops::hc_gate_fused_max_n() + 1);
+            for (n, classic) in [
+                1usize,
+                2,
+                floor - 1,
+                floor,
+                floor + 1,
+                prefill,
+                prefill + 168,
+            ]
+            .into_iter()
+            .flat_map(|n| [(n, false), (n, true)])
+            {
+                crate::ops::force_hc_write_norm_classic(Some(classic));
+                let t = |len: usize, cols: usize, seed: u64, scale: f32| {
+                    let v: Vec<f32> = seeded(len, seed).iter().map(|v| scale * v).collect();
+                    tensor2(&v, len / cols, cols, &dev)
+                };
+                let stream = t(n * width, width, 5525 + n as u64, 4.0);
+                let block_out = t(n * hidden, hidden, 5626 + n as u64, 2.0);
+                let strength = t(n * hc_count, hc_count, 5727 + n as u64, 1.0);
+
+                let folds = gate.folds_write(&stream, &block_out, &strength);
+                let before = crate::ops::hc_write_norm_counts_local();
+                let (written, mixed, inject) = gate
+                    .write_read(stream.clone(), block_out.clone(), strength.clone())
+                    .unwrap();
+                let after = crate::ops::hc_write_norm_counts_local();
+                let want_counts = match (n > 1, folds) {
+                    (false, _) => before,
+                    (true, true) => (before.0 + 1, before.1),
+                    (true, false) => (before.0, before.1 + 1),
+                };
+                assert_eq!(after, want_counts, "n = {n}: the route counter");
+                assert!(!(folds && (classic || n == 1 || n < floor)), "n = {n}");
+                if n >= prefill && !classic && !crate::ops::hc_classic() {
+                    assert!(
+                        folds,
+                        "n = {n}: a prefill-sized batch must take the fused launch"
+                    );
+                }
+                crate::ops::force_hc_write_norm_classic(None);
+
+                let want_written = hc_write(&stream, &block_out, &strength).unwrap();
+                let (want_mixed, want_inject) = gate.read(&want_written).unwrap();
+                assert_eq!(bits(&written), bits(&want_written), "n = {n}: carrier");
+                assert_eq!(bits(&mixed), bits(&want_mixed), "n = {n}: mixed");
+                assert_eq!(inject.is_some(), head.is_some());
+                if let (Some(got), Some(want)) = (&inject, &want_inject) {
+                    assert_eq!(bits(got), bits(want), "n = {n}: inject");
+                }
+                // The write-back is live: the gate did not read the old carrier.
+                let (stale, _) = gate.read(&stream).unwrap();
+                assert_ne!(bits(&mixed), bits(&stale), "n = {n}: read the old carrier");
+            }
+        }
     }
 
     /// The route table, over every setting of the switches in one run: the

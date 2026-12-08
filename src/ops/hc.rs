@@ -174,6 +174,48 @@ pub fn hc_write(stream: &Tensor, block_out: &Tensor, inject: &Tensor) -> Result<
     dispatch::run_hc_write(stream, block_out, inject)
 }
 
+/// Whether a gate read of `n` rows starts with the single-threadgroup norm
+/// [`hc_write_norm`] is, so a write-back before it can fold in: `n` at or
+/// above `hc_split_max_n()`, and more than one row. A routing rule; the
+/// kernel itself takes any row count.
+pub fn hc_write_norm_rows_ok(n: usize) -> bool {
+    dispatch::hc_write_norm_rows_ok(n)
+}
+
+/// Whether `device` can launch [`hc_write_norm`] at this stream width, with
+/// or without an injection head. False on anything the launcher would refuse,
+/// so the caller keeps the two launches instead of failing a forward.
+pub fn hc_write_norm_pipelines_ok(
+    device: &candle_core::Device,
+    hidden: usize,
+    with_inject: bool,
+) -> bool {
+    dispatch::hc_write_norm_pipelines_ok(device, hidden, with_inject)
+}
+
+/// [`hc_write`] and then [`hc_norm`] of what it wrote, as one dispatch: the
+/// prefill chain's write-back is read by the next gate's norm and by nothing
+/// before it, so the carrier is formed in the norm's threadgroup, stored, and
+/// normed without a second trip through memory. `stream`, `block_out` and
+/// `strength` are [`hc_write`]'s operands, the rest [`hc_norm`]'s. Returns
+/// `(written carrier, normed, inject)`, each bit-identical to the two calls
+/// (`write_norm_matches_the_two_launches_bitwise`).
+#[allow(clippy::too_many_arguments)]
+pub fn hc_write_norm(
+    stream: &Tensor,
+    block_out: &Tensor,
+    strength: &Tensor,
+    norm_w: &Tensor,
+    inject_w: Option<&Tensor>,
+    hc_count: usize,
+    hidden: usize,
+    eps: f32,
+) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+    dispatch::run_hc_write_norm(
+        stream, block_out, strength, norm_w, inject_w, hc_count, hidden, eps,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +364,112 @@ mod tests {
             assert_eq!(fused.dims(), &[n, width]);
             let want = candle_write(&stream, &block_out, &inject);
             assert_f32_bits_eq(&fused, &want, &format!("hc_write n={n} hidden={hidden}"));
+        }
+    }
+
+    /// The fused write-and-norm against the two launches it replaces, every
+    /// output bit for bit: the carrier against `hc_write`, and the normed
+    /// carrier and the injection strengths against the single-threadgroup norm
+    /// of that carrier. At both shipped geometries (four streams of 2560 and
+    /// of 2048) over a full prefill chunk and a ragged one, at a small
+    /// geometry, at one row and a handful (the kernel has no row floor; the
+    /// floor is the caller's routing rule), and with and without a head.
+    /// The write-back is live in every case: the carrier it leaves differs
+    /// from the one it read, and so does the norm.
+    #[test]
+    fn write_norm_matches_the_two_launches_bitwise() {
+        let dev = metal_device().unwrap();
+        for &(n, hc_count, hidden) in &[
+            (2048usize, HC, 2048usize),
+            (1803, HC, 2048),
+            (300, HC, HIDDEN),
+            (32, HC, HIDDEN),
+            (37, 3, 96),
+            (5, HC, HIDDEN),
+            (1, HC, 2048),
+        ] {
+            let width = hc_count * hidden;
+            let seed = (n + hidden) as u64;
+            let stream = t2(
+                pseudo_random(n * width, 0xD1 + seed, -3.0, 3.0),
+                n,
+                width,
+                &dev,
+            );
+            let block_out = t2(
+                pseudo_random(n * hidden, 0xD2 + seed, -3.0, 3.0),
+                n,
+                hidden,
+                &dev,
+            );
+            let strength = t2(
+                pseudo_random(n * hc_count, 0xD3 + seed, 0.0, 2.0),
+                n,
+                hc_count,
+                &dev,
+            );
+            let norm_w =
+                Tensor::from_vec(pseudo_random(width, 0xD4, 0.9, 1.1), width, &Device::Cpu)
+                    .unwrap()
+                    .to_device(&dev)
+                    .unwrap();
+            let inject_w = t2(
+                pseudo_random(hc_count * width, 0xD5, -0.02, 0.02),
+                hc_count,
+                width,
+                &dev,
+            );
+            for head in [Some(&inject_w), None] {
+                let what = format!(
+                    "n={n} hc={hc_count} hidden={hidden} head={}",
+                    head.is_some()
+                );
+                let (written, normed, inject) = hc_write_norm(
+                    &stream, &block_out, &strength, &norm_w, head, hc_count, hidden, EPS,
+                )
+                .unwrap();
+                let want_written = hc_write(&stream, &block_out, &strength).unwrap();
+                let (want_normed, want_inject) =
+                    hc_norm_arm(false, &want_written, &norm_w, head, hc_count, hidden);
+                assert_f32_bits_eq(&written, &want_written, &format!("carrier {what}"));
+                assert_f32_bits_eq(&normed, &want_normed, &format!("normed {what}"));
+                assert_eq!(inject.is_some(), head.is_some());
+                if let (Some(got), Some(want)) = (&inject, &want_inject) {
+                    assert_eq!(got.dims(), &[n, hc_count]);
+                    assert_f32_bits_eq(got, want, &format!("inject {what}"));
+                }
+                let (stale, _) = hc_norm_arm(false, &stream, &norm_w, head, hc_count, hidden);
+                let bits = |t: &Tensor| -> Vec<u32> {
+                    t.flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect()
+                };
+                assert_ne!(
+                    bits(&normed),
+                    bits(&stale),
+                    "{what}: the norm read the old carrier"
+                );
+            }
+        }
+        assert!(hc_write_norm_pipelines_ok(&dev, HIDDEN, true));
+        assert!(hc_write_norm_pipelines_ok(&dev, 2048, false));
+        assert!(!hc_write_norm_pipelines_ok(&dev, 40, true));
+        assert!(!hc_write_norm_pipelines_ok(&Device::Cpu, HIDDEN, true));
+    }
+
+    /// The routing rule a caller folds on: from the split launch's ceiling up,
+    /// and never one row, whatever `XWEN_HC_SPLIT_MAX_N` is set to.
+    #[test]
+    fn the_write_norm_row_rule_follows_the_split_ceiling() {
+        let floor = crate::ops::hc_split_max_n();
+        assert!(!hc_write_norm_rows_ok(0));
+        assert!(!hc_write_norm_rows_ok(1));
+        for n in [2usize, 8, 31, 32, 33, 512, 2048] {
+            assert_eq!(hc_write_norm_rows_ok(n), n >= floor, "n={n} floor={floor}");
         }
     }
 

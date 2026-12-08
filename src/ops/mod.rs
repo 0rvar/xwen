@@ -55,7 +55,8 @@ pub use gated_residual::{gated_residual, gated_residual_rows};
 pub use group_norm::{group_norm, group_norm_apply, group_norm_fold};
 pub use hc::{
     HcGateWeight, hc_gate_down, hc_gate_fused_supported, hc_gate_pipelines_ok, hc_gate_up_mix,
-    hc_mix, hc_norm, hc_norm_supported, hc_silu_quarter, hc_write,
+    hc_mix, hc_norm, hc_norm_supported, hc_silu_quarter, hc_write, hc_write_norm,
+    hc_write_norm_pipelines_ok, hc_write_norm_rows_ok,
 };
 pub use mm_id::mul_mm_id;
 pub use moe_glue::{
@@ -1146,6 +1147,71 @@ pub fn attn_qg_split_classic() -> bool {
 pub fn moe_shexp_add_classic() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var_os("XWEN_MOE_SHEXP_ADD_CLASSIC").is_some())
+}
+
+/// `XWEN_HC_WRITE_NORM_CLASSIC=1` keeps a hyper-connection write-back and the
+/// next gate's norm as two launches at prefill, as they were before the fused
+/// write-and-norm.
+///
+/// The default folds the pair into one dispatch (`ops::hc_write_norm`)
+/// wherever the next gate reads the carrier on the split path with the
+/// single-threadgroup norm (more than one row, and at least
+/// `XWEN_HC_SPLIT_MAX_N`), which removes one read of the carrier per gate. The carrier, the normed carrier and the
+/// injection strengths are bit-identical either way. `XWEN_HC_CLASSIC` closes
+/// it too, with every other hc kernel.
+///
+/// PRESENCE-BASED and cached, like the sibling switches.
+pub fn hc_write_norm_classic() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = HC_WRITE_NORM_CLASSIC_FORCED.with(|f| f.get()) {
+        return forced;
+    }
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_HC_WRITE_NORM_CLASSIC").is_some())
+}
+
+/// Forces [`hc_write_norm_classic`] on the calling thread, so one test
+/// process can run both arms; `None` hands it back to the environment.
+#[cfg(test)]
+pub(crate) fn force_hc_write_norm_classic(forced: Option<bool>) {
+    HC_WRITE_NORM_CLASSIC_FORCED.with(|f| f.set(forced));
+}
+
+/// Launch counts of multi-row carrier write-backs, as (folded into the next
+/// gate's norm, launched on their own).
+static HC_WRITE_NORM: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+thread_local! {
+    static HC_WRITE_NORM_LOCAL: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static HC_WRITE_NORM_CLASSIC_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// One multi-row carrier write-back, by the route it took.
+pub(crate) fn count_hc_write_norm(fused: bool) {
+    HC_WRITE_NORM[usize::from(!fused)].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    HC_WRITE_NORM_LOCAL.with(|l| {
+        let (f, c) = l.get();
+        l.set(if fused { (f + 1, c) } else { (f, c + 1) });
+    });
+}
+
+/// What this process has run so far, for a dump's provenance: `(write-backs
+/// folded into the next gate's norm, write-backs launched on their own)`,
+/// multi-row forwards only. Every write-back of the stack is in one of the
+/// two, the one ahead of a PLE layer included, which never folds.
+pub fn hc_write_norm_counts() -> (u64, u64) {
+    (
+        HC_WRITE_NORM[0].load(Ordering::Relaxed),
+        HC_WRITE_NORM[1].load(Ordering::Relaxed),
+    )
+}
+
+/// [`hc_write_norm_counts`] for the calling thread alone.
+#[cfg(test)]
+pub(crate) fn hc_write_norm_counts_local() -> (u64, u64) {
+    HC_WRITE_NORM_LOCAL.with(|l| l.get())
 }
 
 /// Launch counts of the two prefill folds, each as (fused, candle chain):

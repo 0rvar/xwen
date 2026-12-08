@@ -663,7 +663,34 @@ pub fn run_stack_hc(
         None
     };
 
-    for il in 0..model.layers.len() {
+    // A write-back onto the carrier and the read of the gate that takes the
+    // carrier next: `(mixed, inject)`, with `stream` left holding the written
+    // carrier. One dispatch for the write and that gate's norm where the gate
+    // folds them (`HcRead::write_read`, prefill), and otherwise two launches,
+    // each in its own profile stage. `stream` is the current carrier at every
+    // statement outside this macro; nothing is deferred.
+    macro_rules! write_read {
+        ($gate:expr, $write_stage:expr, $read_stage:expr, $out:expr, $strength:expr) => {{
+            let gate: &super::hc::HcRead = $gate;
+            if gate.folds_write(&stream, &$out, &$strength) {
+                let (written, x, inject) =
+                    stage!($read_stage, gate.write_read(stream, $out, $strength)?);
+                stream = written;
+                (x, inject)
+            } else {
+                stream = stage!($write_stage, hc_write(&stream, &$out, &$strength)?);
+                stage!($read_stage, gate.read(&stream)?)
+            }
+        }};
+    }
+
+    // The attention gate's read for the layer about to run, when the layer
+    // before it made that read together with its FFN write-back.
+    let mut read_ahead: Option<(Tensor, Option<Tensor>)> = None;
+    // The tail mixer's output, read the same way by the last layer.
+    let mut tail: Option<Tensor> = None;
+    let n_layers = model.layers.len();
+    for il in 0..n_layers {
         // Disjoint field borrows: the blocks are read, the caches and the
         // qwen4exp state are written, and the profiler is a third field again.
         let layer = &model.layers[il];
@@ -679,6 +706,12 @@ pub fn run_stack_hc(
         // both halves of the hybrid: the host-side n-gram hash and the device
         // work that follows it.
         if let (Some(ple), Some(state)) = (p.ple.as_ref(), p.ple_state.as_mut()) {
+            // The addend lands between the write-back and the gate, so the
+            // layer before a PLE layer never reads ahead.
+            ensure!(
+                read_ahead.is_none(),
+                "layer {il}'s attention gate was read before its PLE addend landed"
+            );
             stream = stage!(Stage::Ple, {
                 let addend = ple.forward(&token_ids, &stream, state)?;
                 (&stream + &addend)?
@@ -686,7 +719,10 @@ pub fn run_stack_hc(
         }
 
         // --- attention half.
-        let (x, inject) = stage!(Stage::AttnNorm, p.hc_attn.read(&stream)?);
+        let (x, inject) = match read_ahead.take() {
+            Some(read) => read,
+            None => stage!(Stage::AttnNorm, p.hc_attn.read(&stream)?),
+        };
         let inject = inject.context("the hc_attn gate has no injection head")?;
         tap!("hc_mixed_attn", il, x);
 
@@ -712,10 +748,8 @@ pub fn run_stack_hc(
             ),
         };
         tap!("attn_o_proj", il, out);
-        stream = stage!(Stage::ResidualAttn, hc_write(&stream, &out, &inject)?);
-
-        // --- FFN half.
-        let (x, inject) = stage!(Stage::FfnNorm, p.hc_ffn.read(&stream)?);
+        // --- FFN half, its gate reading the attention write-back.
+        let (x, inject) = write_read!(&p.hc_ffn, Stage::ResidualAttn, Stage::FfnNorm, out, inject);
         let inject = inject.context("the hc_ffn gate has no injection head")?;
         tap!("hc_mixed_ffn", il, x);
 
@@ -727,7 +761,31 @@ pub fn run_stack_hc(
             ),
         };
         tap!("ffn_out", il, out);
-        stream = stage!(Stage::ResidualFfn, hc_write(&stream, &out, &inject)?);
+        // The FFN write-back, together with the read of whichever gate takes
+        // the carrier next: the next layer's attention gate, or the tail
+        // mixer after the last layer. A PLE layer's addend comes between the
+        // two, so ahead of one the write stands alone.
+        if il + 1 == n_layers {
+            let (h, strengths) = write_read!(
+                &parts.output_hc,
+                Stage::ResidualFfn,
+                Stage::FinalNorm,
+                out,
+                inject
+            );
+            ensure!(strengths.is_none(), "the tail mixer has an injection head");
+            tail = Some(h);
+        } else if parts.layers[il + 1].ple.is_some() && parts.layers[il + 1].ple_state.is_some() {
+            stream = stage!(Stage::ResidualFfn, hc_write(&stream, &out, &inject)?);
+        } else {
+            read_ahead = Some(write_read!(
+                &parts.layers[il + 1].hc_attn,
+                Stage::ResidualFfn,
+                Stage::AttnNorm,
+                out,
+                inject
+            ));
+        }
         // Deliberately NOT named `l_out`: the trunk's `l_out` is a
         // `hidden`-wide residual and this is the `hc_count * hidden` carrier, so
         // sharing the name would hand the parity harness two tensors of
@@ -742,15 +800,21 @@ pub fn run_stack_hc(
         taps.push(("h_nextn".to_string(), stream.clone()));
     }
 
-    // The tail mixer replaces `output_norm`: same read path, no injection head.
-    crate::stack_profile::stage_begin(&mut model.profile, &model.device)?;
-    let h = model
-        .qwen4exp
-        .as_ref()
-        .context("run_stack_hc on a model with no qwen4exp parts")?
-        .output_hc
-        .mix(&stream)?; // [seq, hidden]
-    crate::stack_profile::stage_end(&mut model.profile, &model.device, Stage::FinalNorm)?;
+    // The tail mixer replaces `output_norm`: same read path, no injection
+    // head. [seq, hidden]. The last layer read it with its write-back; a
+    // stack with no layers reads the seed.
+    let h = match tail {
+        Some(h) => h,
+        None => stage!(
+            Stage::FinalNorm,
+            model
+                .qwen4exp
+                .as_ref()
+                .context("run_stack_hc on a model with no qwen4exp parts")?
+                .output_hc
+                .mix(&stream)?
+        ),
+    };
 
     // The lm head's input, and therefore what `post_norm_hidden` means here:
     // there is no `output_norm` on this architecture, the tail mixer is it.
@@ -1627,6 +1691,180 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+    /// The carrier write-backs of a prefill, held to the wiring and not only to
+    /// the logits. On each fixture, over 48 tokens (a PLE separator among
+    /// them, and above the 32-row split ceiling so the folds really run):
+    ///
+    /// * every write-back is counted, and the counts are the graph's: one
+    ///   attention write per layer folded into the FFN gate's norm, one FFN
+    ///   write per layer folded into the next attention gate's norm or the
+    ///   tail mixer's, and the write ahead of a PLE layer standing alone;
+    /// * a tapped forward takes the same route as an untapped one and returns
+    ///   the same bits;
+    /// * the kill switch's two-launch arm returns the same bits on the logits
+    ///   and on every tap, with no fold counted;
+    /// * each `hc_carrier` tap is the carrier recomputed on the host from the
+    ///   tapped block outputs, `x + out * strength` twice per layer, with the
+    ///   strengths read off a second model's gates and the PLE addend from its
+    ///   PLE layer. A write that landed late, twice, or on the wrong carrier
+    ///   fails here whatever the logits say.
+    #[test]
+    fn carrier_write_backs_fold_into_the_next_gate_and_leave_the_same_carrier() {
+        use crate::qwen4exp::tiny_gguf::{Layout, write_tiny_qwen4exp_qwen4};
+        let Some(device) = device_or_skip("carrier_write_backs_fold_into_the_next_gate") else {
+            return;
+        };
+        let tokens: Vec<u32> = (0..48u32)
+            .map(|i| if i % 13 == 6 { 3 } else { (i * 53 + 7) % 251 })
+            .collect();
+        let rows = tokens.len();
+        let bits = |t: &Tensor| -> Vec<u32> { host(t).iter().map(|v| v.to_bits()).collect() };
+
+        let build = |kind: usize, tag: &str| -> (XwenModel, PathBuf) {
+            match kind {
+                0 => tiny_model_of(Fixture::Exact, tag, &device, 128),
+                1 => tiny_model_of(Fixture::Mixed, tag, &device, 128),
+                _ => {
+                    let dir = fixture_dir(tag);
+                    let path = dir.join("tiny-qwen4.gguf");
+                    write_tiny_qwen4exp_qwen4(&path, &TinyGeometry::quantizable(), Layout::Merged)
+                        .unwrap();
+                    let gguf = crate::gguf::open(&path, &device).unwrap();
+                    let model =
+                        XwenModel::load(CheckpointSource::Gguf(gguf), ExpertRunner::Reference, 128)
+                            .unwrap();
+                    (model, dir)
+                }
+            }
+        };
+
+        for kind in 0..3usize {
+            // (logits, taps, (folded, own launch)) of one fresh forward.
+            let run = |classic: bool, taps: bool, tag: &str| {
+                let (mut model, dir) = build(kind, &format!("wb{kind}_{tag}"));
+                model.set_tap_capture(taps);
+                crate::ops::force_hc_write_norm_classic(Some(classic));
+                let before = crate::ops::hc_write_norm_counts_local();
+                let logits = model.forward(&ids(&device, &tokens), 0).unwrap();
+                let after = crate::ops::hc_write_norm_counts_local();
+                crate::ops::force_hc_write_norm_classic(None);
+                let taps = model.take_taps();
+                let _ = std::fs::remove_dir_all(&dir);
+                (
+                    bits(&logits),
+                    taps,
+                    (after.0 - before.0, after.1 - before.1),
+                )
+            };
+            let (plain, _, plain_counts) = run(false, false, "plain");
+            let (tapped, taps, tapped_counts) = run(false, true, "tapped");
+            let (classic, classic_taps, classic_counts) = run(true, true, "classic");
+
+            let (mut aux, aux_dir) = build(kind, &format!("wb{kind}_aux"));
+            let parts = aux.qwen4exp.as_ref().unwrap();
+            let (n_layer, hc_count) = (parts.layers.len(), parts.hc_count);
+            let hidden = parts.output_hc.hidden;
+            let ple_layers: Vec<usize> = (0..n_layer)
+                .filter(|&il| parts.layers[il].ple.is_some())
+                .collect();
+            assert!(
+                ple_layers.iter().any(|&il| il > 0),
+                "fixture {kind} has no PLE layer behind a write-back"
+            );
+            let alone = ple_layers.iter().filter(|&&il| il > 0).count() as u64;
+            let writes = 2 * n_layer as u64;
+
+            // The route. Whether a 48-row read folds at all is the process's
+            // configuration; under the defaults it does.
+            let folds = !crate::ops::hc_classic()
+                && crate::ops::hc_write_norm_rows_ok(rows)
+                && rows > crate::ops::hc_gate_fused_max_n();
+            if std::env::var_os("XWEN_HC_SPLIT_MAX_N").is_none()
+                && std::env::var_os("XWEN_HC_CLASSIC").is_none()
+                && std::env::var_os("XWEN_HC_GATE_FUSED_MAX_N").is_none()
+            {
+                assert!(folds, "a {rows}-row prefill folds under the defaults");
+            }
+            let want = if folds {
+                (writes - alone, alone)
+            } else {
+                (0, writes)
+            };
+            assert_eq!(plain_counts, want, "fixture {kind}: untapped route");
+            assert_eq!(tapped_counts, want, "fixture {kind}: tapped route");
+            assert_eq!(classic_counts, (0, writes), "fixture {kind}: kill switch");
+
+            assert_eq!(plain, tapped, "fixture {kind}: taps changed the logits");
+            assert_eq!(plain, classic, "fixture {kind}: fused against two launches");
+            assert_eq!(taps.len(), classic_taps.len());
+            for ((name, got), (classic_name, want)) in taps.iter().zip(&classic_taps) {
+                assert_eq!(name, classic_name);
+                assert_eq!(bits(got), bits(want), "fixture {kind}: tap {name}");
+            }
+
+            // The carrier, recomputed.
+            let tap = |name: String| -> &Tensor {
+                &taps
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .unwrap_or_else(|| panic!("no tap {name}"))
+                    .1
+            };
+            let width = hc_count * hidden;
+            let host_write = |carrier: &Tensor, out: &Tensor, strength: &Tensor| -> Tensor {
+                let (x, o, st) = (host(carrier), host(out), host(strength));
+                assert_eq!(o.len(), rows * hidden);
+                assert_eq!(st.len(), rows * hc_count);
+                let mut y = vec![0f32; rows * width];
+                for r in 0..rows {
+                    for s in 0..hc_count {
+                        for j in 0..hidden {
+                            let scaled = o[r * hidden + j] * st[r * hc_count + s];
+                            y[r * width + s * hidden + j] = x[r * width + s * hidden + j] + scaled;
+                        }
+                    }
+                }
+                Tensor::from_vec(y, (rows, width), &Device::Cpu)
+                    .unwrap()
+                    .to_device(&device)
+                    .unwrap()
+            };
+            let embedded = aux.embed_tokens(&ids(&device, &tokens)).unwrap();
+            let mut carrier = seed_stream(&embedded, hc_count).unwrap();
+            let parts = aux.qwen4exp.as_mut().unwrap();
+            let mut moved = 0usize;
+            for il in 0..n_layer {
+                let p = &mut parts.layers[il];
+                if let (Some(ple), Some(state)) = (p.ple.as_ref(), p.ple_state.as_mut()) {
+                    let addend = ple.forward(&tokens, &carrier, state).unwrap();
+                    carrier = (&carrier + &addend).unwrap();
+                }
+                let (_, strength) = p.hc_attn.read(&carrier).unwrap();
+                let mid = host_write(
+                    &carrier,
+                    tap(format!("attn_o_proj-{il}")),
+                    &strength.unwrap(),
+                );
+                let (_, strength) = p.hc_ffn.read(&mid).unwrap();
+                let next = host_write(&mid, tap(format!("ffn_out-{il}")), &strength.unwrap());
+                assert_eq!(
+                    bits(&next),
+                    bits(tap(format!("hc_carrier-{il}"))),
+                    "fixture {kind}: the carrier after layer {il}"
+                );
+                moved += usize::from(bits(&next) != bits(&carrier));
+                carrier = next;
+            }
+            assert_eq!(moved, n_layer, "fixture {kind}: a layer wrote nothing");
+            assert_eq!(
+                bits(&carrier),
+                bits(tap("h_nextn".to_string())),
+                "fixture {kind}: the pre-tail carrier"
+            );
+            let _ = std::fs::remove_dir_all(&aux_dir);
+        }
+    }
+
     /// The hoisted causal mask is built only for a forward some full-attention
     /// layer can read: below the indexer's budget, where selection IS the causal
     /// prefix, or on a layer carrying no indexer at all. Above budget every QSA

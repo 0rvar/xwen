@@ -145,7 +145,10 @@ pub struct ProvenanceField {
 /// day, the one-pass `attn_q` split and shared-expert tail; the 35B-A3B gate
 /// checkpoint takes both at prefill and the 27B the first, each bit-identical
 /// to the candle chain it replaces, and the reference oracle's blocks never
-/// take the second). They were added without a version bump: a dump
+/// take the second), and `hc_write_norm` (2026-12-08, the write-back folded
+/// into the next gate's norm on the `qwen4exp` checkpoints, which the parity
+/// gate's checkpoints have no carrier for). They were added without a version
+/// bump: a dump
 /// lacking them is not stale for anything the gate grades. The router arms are
 /// bit-identical, and the row-group gather takes only q8_0 expert rows of at
 /// most 512 inputs, which neither gate checkpoint has and which the strict

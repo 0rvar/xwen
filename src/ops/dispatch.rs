@@ -7791,6 +7791,100 @@ pub(crate) fn run_hc_norm_with(
     eps: f32,
     split: Option<bool>,
 ) -> Result<(Tensor, Option<Tensor>)> {
+    let (normed, inject, _) =
+        run_hc_norm_inner(stream, norm_w, inject_w, hc_count, hidden, eps, split, None)?;
+    Ok((normed, inject))
+}
+
+/// Whether a read of `n` rows starts with the single-threadgroup norm, the
+/// launch [`run_hc_write_norm`] is: the row count [`run_hc_norm`] picks it
+/// from (`hc_split_max_n()`), and never one row, so a one-token step keeps its
+/// own path whatever that knob is set to. A routing rule, not a bound of the
+/// kernel, which takes any row count.
+pub(crate) fn hc_write_norm_rows_ok(n: usize) -> bool {
+    n > 1 && n >= crate::ops::hc_split_max_n()
+}
+
+/// Whether THIS device can launch the fused write-and-norm for a geometry
+/// [`hc_norm_supported`] admits: the pipeline compiles, is allowed the norm's
+/// thread count, and simdgroups execute at the width its folds are written
+/// for. [`run_hc_write_norm`] hard-errors on each, so a caller asks first and
+/// keeps the two launches when the answer is no.
+pub(crate) fn hc_write_norm_pipelines_ok(
+    device: &Device,
+    hidden: usize,
+    with_inject: bool,
+) -> bool {
+    let Device::Metal(mdev) = device else {
+        return false;
+    };
+    let Some(threads) = hc_norm_threads(hidden) else {
+        return false;
+    };
+    let kernel = if with_inject {
+        "kernel_hc_write_norm_inject"
+    } else {
+        "kernel_hc_write_norm"
+    };
+    let Ok(pipeline) = pipelines::hc_pipeline(mdev.device(), kernel) else {
+        return false;
+    };
+    pipeline.max_total_threads_per_threadgroup() >= threads
+        && check_delta_simd_width(&pipeline, kernel).is_ok()
+}
+
+/// [`run_hc_write`] and [`run_hc_norm`] on its output as ONE dispatch
+/// (`kernel_hc_write_norm[_inject]`): the carrier `stream + block_out *
+/// strength` is formed in the norm's own threadgroup, stored, and normed
+/// without being read back. Returns `(written carrier, normed, inject)`, each
+/// bit-identical to what the two launches return. Operands as the two
+/// launchers take them, at any row count.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_hc_write_norm(
+    stream: &Tensor,
+    block_out: &Tensor,
+    strength: &Tensor,
+    norm_w: &Tensor,
+    inject_w: Option<&Tensor>,
+    hc_count: usize,
+    hidden: usize,
+    eps: f32,
+) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+    let (n, _) = stream
+        .dims2()
+        .map_err(|e| anyhow::anyhow!("the carrier must be rank-2 [n, hc_count * hidden]: {e}"))?;
+    check_f32(block_out, &[n, hidden], "block output")?;
+    check_f32(strength, &[n, hc_count], "injection")?;
+    for (name, t) in [("block output", block_out), ("injection", strength)] {
+        if !stream.device().same_device(t.device()) {
+            bail!("the {name} must live on the same Metal device as the carrier");
+        }
+    }
+    let (normed, inject, written) = run_hc_norm_inner(
+        stream,
+        norm_w,
+        inject_w,
+        hc_count,
+        hidden,
+        eps,
+        Some(false),
+        Some((block_out, strength)),
+    )?;
+    let written = written.ok_or_else(|| anyhow::anyhow!("hc_write_norm produced no carrier"))?;
+    Ok((written, normed, inject))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hc_norm_inner(
+    stream: &Tensor,
+    norm_w: &Tensor,
+    inject_w: Option<&Tensor>,
+    hc_count: usize,
+    hidden: usize,
+    eps: f32,
+    split: Option<bool>,
+    write: Option<(&Tensor, &Tensor)>,
+) -> Result<(Tensor, Option<Tensor>, Option<Tensor>)> {
     let cdev = stream.device().clone();
     let Device::Metal(mdev) = &cdev else {
         bail!("hc_norm requires the carrier on a Metal device");
@@ -7839,11 +7933,16 @@ pub(crate) fn run_hc_norm_with(
     // The split arm runs the injection head as its own launch where the single
     // arm folds it into the norm's second pass, so which kernels are needed
     // depends on both switches.
-    let kernels: &[&str] = match (split, inject_w.is_some()) {
-        (true, true) => &["kernel_hc_norm_split", "kernel_hc_inject"],
-        (true, false) => &["kernel_hc_norm_split"],
-        (false, true) => &["kernel_hc_norm_inject"],
-        (false, false) => &["kernel_hc_norm"],
+    if split && write.is_some() {
+        bail!("the fused write-and-norm has no split launch");
+    }
+    let kernels: &[&str] = match (split, inject_w.is_some(), write.is_some()) {
+        (true, true, _) => &["kernel_hc_norm_split", "kernel_hc_inject"],
+        (true, false, _) => &["kernel_hc_norm_split"],
+        (false, true, false) => &["kernel_hc_norm_inject"],
+        (false, false, false) => &["kernel_hc_norm"],
+        (false, true, true) => &["kernel_hc_write_norm_inject"],
+        (false, false, true) => &["kernel_hc_write_norm"],
     };
     let mut pipes = Vec::with_capacity(kernels.len());
     for kernel in kernels {
@@ -7878,6 +7977,11 @@ pub(crate) fn run_hc_norm_with(
         bail!("the hc norm weight is not on a Metal device");
     };
     let inj_parts = inject_w.map(|t| t.storage_and_layout());
+    let write_parts = write.map(|(b, st)| (b.storage_and_layout(), st.storage_and_layout()));
+    let written = match write {
+        Some(_) => Some(mdev.new_buffer(n_normed, DType::F32, "hc_write")?),
+        None => None,
+    };
 
     let args = HcNormArgs {
         hc_count: hc_count as i32,
@@ -7936,16 +8040,30 @@ pub(crate) fn run_hc_norm_with(
             encoder.set_input_buffer(3, Some(inj_buf), inj_off);
             encoder.set_output_buffer(4, Some(&normed), 0);
             encoder.set_output_buffer(5, Some(&inject), 0);
+            if let (Some(((b_guard, b_layout), (s_guard, s_layout))), Some(written)) =
+                (&write_parts, &written)
+            {
+                let (Storage::Metal(b_storage), Storage::Metal(s_storage)) =
+                    (&**b_guard, &**s_guard)
+                else {
+                    bail!("the block output and the injection must be on a Metal device");
+                };
+                encoder.set_input_buffer(6, Some(b_storage.buffer()), f32_off(b_layout));
+                encoder.set_input_buffer(7, Some(s_storage.buffer()), f32_off(s_layout));
+                encoder.set_output_buffer(8, Some(written), 0);
+            }
             encoder.dispatch_thread_groups(mtl_size(n, 1, 1), tg);
         }
     }
     drop(x_guard);
     drop(w_guard);
     drop(inj_parts);
+    drop(write_parts);
 
     let normed = output_tensor(normed, mdev, n_normed, (n, width));
     let inject = inject_w.map(|_| output_tensor(inject, mdev, n_inject, (n, hc_count)));
-    Ok((normed, inject))
+    let written = written.map(|b| output_tensor(b, mdev, n_normed, (n, width)));
+    Ok((normed, inject, written))
 }
 
 /// The bottleneck activation `silu(x / hc_count)` against

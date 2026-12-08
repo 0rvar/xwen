@@ -89,13 +89,19 @@ pub enum Stage {
     /// A gated-DeltaNet layer's whole mixer call (conv, scan, gated norm,
     /// ssm_out).
     MixerDelta,
-    /// The post-mixer residual add.
+    /// The post-mixer residual add. On the `qwen4exp` carrier this is the
+    /// attention write-back, and it records only where that write is its own
+    /// launch: at prefill it runs inside the FFN gate's norm and is booked to
+    /// `FfnNorm` (`HcRead::write_read`).
     ResidualAttn,
     /// Per-layer pre-FFN RMSNorm (`post_attention_norm`).
     FfnNorm,
     /// The FFN itself — dense SwiGLU or the MoE block.
     Ffn,
-    /// The post-FFN residual add.
+    /// The post-FFN residual add. On the `qwen4exp` carrier, the FFN
+    /// write-back where it is its own launch (ahead of a PLE layer, at decode,
+    /// under `XWEN_HC_WRITE_NORM_CLASSIC`); folded, it is booked to the next
+    /// gate's stage, `AttnNorm` or `FinalNorm`.
     ResidualFfn,
     /// The final `output_norm`.
     FinalNorm,

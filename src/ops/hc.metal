@@ -24,6 +24,12 @@
 //                           n * hc_count grid, for batches too small to fill
 //                           the machine one-threadgroup-per-token (bottom of
 //                           this file; bit-identical, not merely equivalent).
+//                           kernel_hc_write_norm and
+//                           kernel_hc_write_norm_inject are the same body
+//                           again with kernel_hc_write folded in front: the
+//                           written carrier is formed in the norm's
+//                           threadgroup, stored and normed, bit-identical to
+//                           the two launches.
 //   kernel_hc_silu_quarter  silu(d / hc_count) on the bottleneck activation.
 //   kernel_hc_mix           sigmoid(up_out) * normed, meaned over streams.
 //   kernel_hc_write         stream + block_out (x) inject, out of place.
@@ -71,6 +77,16 @@ typedef struct {
     float inv_hc; // 1 / hc_count, as candle's affine multiplier
 } hc_norm_args;
 
+// The carrier element a write-back leaves: `x + block_out * strength`, with
+// kernel_hc_write's two roundings (no fma, no reassociation), so the fused
+// write-and-norm below produces that kernel's carrier bit for bit.
+static inline float hc_written(float x, float block_out, float strength) {
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+    const float scaled = block_out * strength;
+    return x + scaled;
+}
+
 // Grouped RMS norm over one carrier row, optionally plus the injection head.
 //
 // Statistics are per stream — the streams sit decades apart in scale and one
@@ -89,9 +105,16 @@ typedef struct {
 // values are still in registers, so the head costs one extra read of its own
 // [hc_count, width] weight and no extra pass over the carrier.
 //
+// With WRITE the row normed is not `x` but the carrier a write-back leaves,
+// `x[s*hidden+j] + block_out[j] * strength[s]`, and that carrier is stored to
+// `written` on the way past: kernel_hc_write and this norm in one pass, for
+// the prefill chain where the one's output is the other's only input. The
+// carrier is formed twice per element, once per pass, from operands that are
+// still in cache, and never read back from the device.
+//
 // `partial` and `scales` are passed in rather than declared here: MSL allows
 // threadgroup variables only at a kernel function's own scope.
-template <bool HAS_INJECT>
+template <bool HAS_INJECT, bool WRITE>
 static inline void hc_norm_body(
         constant hc_norm_args & args,
         device const float * x,
@@ -99,6 +122,9 @@ static inline void hc_norm_body(
         device const float * inj,
         device       float * normed,
         device       float * inject,
+        device const float * block_out, // [n, hidden], WRITE only
+        device const float * strength,  // [n, hc_count], WRITE only
+        device       float * written,   // [n, width], WRITE only
         threadgroup  float * partial, // [32], one slot per simdgroup
         threadgroup  float * scales,  // [HC_MAX_STREAMS]
         uint tgid,
@@ -112,9 +138,13 @@ static inline void hc_norm_body(
     // Per-stream sum of squares -> the stream's 1/sqrt(mean + eps).
     for (int s = 0; s < args.hc_count; ++s) {
         const size_t base = row + (size_t) s * (size_t) args.hidden;
+        const float st = WRITE ? strength[(size_t) tgid * (size_t) args.hc_count + (size_t) s] : 0.0f;
         float acc = 0.0f;
         for (int j = (int) tid; j < args.hidden; j += (int) tcount) {
-            const float v = x[base + (size_t) j];
+            float v = x[base + (size_t) j];
+            if (WRITE) {
+                v = hc_written(v, block_out[(size_t) tgid * (size_t) args.hidden + (size_t) j], st);
+            }
             acc += v * v;
         }
         const float lane_sum = simd_sum(acc);
@@ -152,9 +182,15 @@ static inline void hc_norm_body(
     for (int s = 0; s < args.hc_count; ++s) {
         const float scale = scales[s];
         const size_t off = (size_t) s * (size_t) args.hidden;
+        const float st = WRITE ? strength[(size_t) tgid * (size_t) args.hc_count + (size_t) s] : 0.0f;
         for (int j = (int) tid; j < args.hidden; j += (int) tcount) {
             const size_t i = off + (size_t) j;
-            const float n = x[row + i] * scale * w[i];
+            float v = x[row + i];
+            if (WRITE) {
+                v = hc_written(v, block_out[(size_t) tgid * (size_t) args.hidden + (size_t) j], st);
+                written[row + i] = v;
+            }
+            const float n = v * scale * w[i];
             normed[row + i] = n;
             if (HAS_INJECT) {
                 for (int o = 0; o < HC_MAX_STREAMS; ++o) {
@@ -211,8 +247,8 @@ kernel void kernel_hc_norm(
         uint tcount [[threads_per_threadgroup]]) {
     threadgroup float partial[32];
     threadgroup float scales[HC_MAX_STREAMS];
-    hc_norm_body<false>(args, x, w, inj, normed, inject, partial, scales, tgid, tid, sgid, lane,
-                        sgcount, tcount);
+    hc_norm_body<false, false>(args, x, w, inj, normed, inject, x, x, normed, partial, scales, tgid,
+                               tid, sgid, lane, sgcount, tcount);
 }
 
 // The injection-head sibling (a block gate rather than the tail mixer).
@@ -232,8 +268,56 @@ kernel void kernel_hc_norm_inject(
         uint tcount [[threads_per_threadgroup]]) {
     threadgroup float partial[32];
     threadgroup float scales[HC_MAX_STREAMS];
-    hc_norm_body<true>(args, x, w, inj, normed, inject, partial, scales, tgid, tid, sgid, lane,
-                       sgcount, tcount);
+    hc_norm_body<true, false>(args, x, w, inj, normed, inject, x, x, normed, partial, scales, tgid,
+                              tid, sgid, lane, sgcount, tcount);
+}
+
+// kernel_hc_write followed by kernel_hc_norm on its output, in one pass: the
+// tail mixer's read of the last block's write-back.
+kernel void kernel_hc_write_norm(
+        constant hc_norm_args & args    [[buffer(0)]],
+        device const float * x          [[buffer(1)]],
+        device const float * w          [[buffer(2)]],
+        device const float * inj        [[buffer(3)]],
+        device       float * normed     [[buffer(4)]],
+        device       float * inject     [[buffer(5)]],
+        device const float * block_out  [[buffer(6)]],
+        device const float * strength   [[buffer(7)]],
+        device       float * written    [[buffer(8)]],
+        uint tgid   [[threadgroup_position_in_grid]],
+        uint tid    [[thread_position_in_threadgroup]],
+        uint sgid   [[simdgroup_index_in_threadgroup]],
+        uint lane   [[thread_index_in_simdgroup]],
+        uint sgcount [[simdgroups_per_threadgroup]],
+        uint tcount [[threads_per_threadgroup]]) {
+    threadgroup float partial[32];
+    threadgroup float scales[HC_MAX_STREAMS];
+    hc_norm_body<false, true>(args, x, w, inj, normed, inject, block_out, strength, written,
+                              partial, scales, tgid, tid, sgid, lane, sgcount, tcount);
+}
+
+// kernel_hc_write followed by kernel_hc_norm_inject on its output: a block
+// gate's read of the previous block's write-back.
+kernel void kernel_hc_write_norm_inject(
+        constant hc_norm_args & args    [[buffer(0)]],
+        device const float * x          [[buffer(1)]],
+        device const float * w          [[buffer(2)]],
+        device const float * inj        [[buffer(3)]],
+        device       float * normed     [[buffer(4)]],
+        device       float * inject     [[buffer(5)]],
+        device const float * block_out  [[buffer(6)]],
+        device const float * strength   [[buffer(7)]],
+        device       float * written    [[buffer(8)]],
+        uint tgid   [[threadgroup_position_in_grid]],
+        uint tid    [[thread_position_in_threadgroup]],
+        uint sgid   [[simdgroup_index_in_threadgroup]],
+        uint lane   [[thread_index_in_simdgroup]],
+        uint sgcount [[simdgroups_per_threadgroup]],
+        uint tcount [[threads_per_threadgroup]]) {
+    threadgroup float partial[32];
+    threadgroup float scales[HC_MAX_STREAMS];
+    hc_norm_body<true, true>(args, x, w, inj, normed, inject, block_out, strength, written,
+                             partial, scales, tgid, tid, sgid, lane, sgcount, tcount);
 }
 
 // Matches dispatch.rs HcSiluArgs (#[repr(C)]).
