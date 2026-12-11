@@ -539,6 +539,12 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
         // XWEN_HC_SPLIT_MAX_N rows (32) folds nothing, so a short last chunk
         // lowers f. Bit-identical either way.
         "hc_write_norm": fold_label(xwen::ops::hc_write_norm_counts()),
+        // How the QSA layers of this dump's armed verify spans ran, OBSERVED:
+        // "fused" when every one ran row by row on the one-token path
+        // (ops::verify_attn_rows), "classic" on the multi-row route
+        // (XWEN_VERIFY_ATTN_CLASSIC, or a span past 8 rows), "none" when the
+        // dump armed no checkpoint, which is every dump this tool writes today.
+        "verify_attn": fold_label(xwen::ops::verify_attn_counts()),
         // How the mix-and-collapse of this dump's multi-row gate reads ran,
         // OBSERVED from the launch counts: "fused" when every one ran inside
         // the up projection's gemm (ops::hc_up_mix), "classic" when every one

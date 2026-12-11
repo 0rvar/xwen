@@ -252,6 +252,11 @@ impl Qwen4ExpParts {
         self.hc_count * self.hidden
     }
 
+    /// Whether a checkpoint is pending for exactly the span `[pos, pos + seq)`.
+    pub fn armed_for(&self, pos: usize, seq: usize) -> bool {
+        span_is_armed(self.pending.as_ref().map(|c| (c.len0, c.span)), pos, seq)
+    }
+
     /// Arm a rollback over the next `span` tokens starting at cache length
     /// `len0`, alongside `LayerCache::checkpoint`.
     pub fn checkpoint(&mut self, len0: usize, span: usize) -> Result<()> {
@@ -631,7 +636,17 @@ pub fn run_stack_hc(
     // sdpa copy, 1.75 GiB together at a 2048-token chunk 92k tokens in — and
     // they stay resident across every layer of the forward, so a forward where
     // no layer can consume them is worth not allocating.
-    let full_mask = if seq > 1 {
+    // Whether this forward is the verify span a `kv_checkpoint` armed, and
+    // whether its QSA layers take the one-token path row by row
+    // (`ops::verify_attn_rows`). Nothing but a verify round forwards the exact
+    // span of a pending checkpoint, so a prefill chunk never reads true here.
+    let armed_span = seq > 1
+        && model
+            .qwen4exp
+            .as_ref()
+            .is_some_and(|parts| parts.armed_for(pos, seq));
+    let verify_rows = verify_rows_route(armed_span, seq, crate::ops::verify_attn_rows());
+    let full_mask = if seq > 1 && !verify_rows {
         let parts = model
             .qwen4exp
             .as_ref()
@@ -727,7 +742,31 @@ pub fn run_stack_hc(
         tap!("hc_mixed_attn", il, x);
 
         let out = match &layer.mixer {
+            // A short verify span: each row through the layer's one-token
+            // path, in order, so row `i` selects and attends over exactly the
+            // keys a decode step at `pos + i` would.
+            Mixer::Full(block) if verify_rows => {
+                crate::ops::count_verify_attn(true);
+                let mut rows = Vec::with_capacity(seq);
+                for i in 0..seq {
+                    let xi = x.narrow(0, i, 1)?.contiguous()?;
+                    let qsa = match (p.indexer.as_ref(), p.indexer_cache.as_mut()) {
+                        (Some(idx), Some(cache)) => {
+                            Some(stage!(Stage::QsaSelect, idx.select(&xi, cache, pos + i)?))
+                        }
+                        _ => None,
+                    };
+                    rows.push(stage!(
+                        Stage::MixerFullAttn,
+                        block.forward(&xi, cache, pos + i, None, qsa.as_ref())?
+                    ));
+                }
+                Tensor::cat(&rows, 0)?
+            }
             Mixer::Full(block) => {
+                if armed_span {
+                    crate::ops::count_verify_attn(false);
+                }
                 // Selection first: it appends this chunk's raw indexer keys, so
                 // it must run at the same `pos` the K/V append below does.
                 let qsa = match (p.indexer.as_ref(), p.indexer_cache.as_mut()) {
@@ -829,9 +868,47 @@ pub fn run_stack_hc(
     Ok((h, taps, Vec::new()))
 }
 
+/// Whether a forward of `seq` rows at `pos` is the span a pending checkpoint
+/// `(len0, span)` was armed for. Exact on both ends: a prefill chunk that
+/// merely starts where a checkpoint did is not a verify round.
+fn span_is_armed(pending: Option<(usize, usize)>, pos: usize, seq: usize) -> bool {
+    pending == Some((pos, seq))
+}
+
+/// Whether a forward's QSA layers run row by row on the one-token path: only
+/// an armed span of 2 to [`crate::ops::VERIFY_ATTN_ROWS_MAX`] rows, and only
+/// with the route open. One row is a decode step already, and a longer span
+/// is cheaper per row on the multi-row route.
+fn verify_rows_route(armed_span: bool, seq: usize, open: bool) -> bool {
+    open && armed_span && (2..=crate::ops::VERIFY_ATTN_ROWS_MAX).contains(&seq)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The row-by-row verify route opens for nothing but a short span forwarded
+    /// under the checkpoint armed for exactly it, so no prefill chunk and no
+    /// decode step can change route.
+    #[test]
+    fn only_a_short_armed_span_takes_the_row_route() {
+        let max = crate::ops::VERIFY_ATTN_ROWS_MAX;
+        // The span a checkpoint names, and nothing that only overlaps it.
+        assert!(span_is_armed(Some((600, 3)), 600, 3));
+        assert!(!span_is_armed(None, 600, 3));
+        assert!(!span_is_armed(Some((600, 3)), 600, 2));
+        assert!(!span_is_armed(Some((600, 3)), 600, 2048));
+        assert!(!span_is_armed(Some((600, 3)), 601, 3));
+        assert!(!span_is_armed(Some((600, 3)), 0, 3));
+
+        for seq in 0..=2 * max {
+            let want = (2..=max).contains(&seq);
+            assert_eq!(verify_rows_route(true, seq, true), want, "{seq} rows");
+            // Not armed, or the route closed: never, at any width.
+            assert!(!verify_rows_route(false, seq, true), "{seq} rows unarmed");
+            assert!(!verify_rows_route(true, seq, false), "{seq} rows closed");
+        }
+    }
     use crate::checkpoint::CheckpointSource;
     use crate::gguf::metal_device;
     use crate::ops::ExpertRunner;

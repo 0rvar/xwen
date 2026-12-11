@@ -1118,6 +1118,43 @@ pub fn attn_glue_classic() -> bool {
     *V.get_or_init(|| std::env::var_os("XWEN_ATTN_GLUE_CLASSIC").is_some())
 }
 
+/// The longest armed verify span whose QSA layers run row by row on the
+/// one-token attention path ([`verify_attn_rows`]).
+pub const VERIFY_ATTN_ROWS_MAX: usize = 8;
+
+/// `XWEN_VERIFY_ATTN_CLASSIC=1` keeps a short verify span's QSA layers on the
+/// multi-row prefill attention route, as every multi-row forward ran them
+/// before.
+///
+/// The default runs a span of 2 to [`VERIFY_ATTN_ROWS_MAX`] rows forwarded
+/// under an armed `kv_checkpoint` one row at a time through the layer's own
+/// one-token path: the decode selection, the decode projections and the
+/// decode attention kernel. Only a verify round is ever in that state, so no
+/// prefill chunk and no decode step changes route. The rows are not bitwise
+/// the multi-row route's (other kernels, and above the indexer's budget a
+/// gather where that route masks); given the same input they are bitwise a
+/// decode step's.
+pub fn verify_attn_rows() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_VERIFY_ATTN_CLASSIC").is_none())
+}
+
+static VERIFY_ATTN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn count_verify_attn(rows: bool) {
+    VERIFY_ATTN[usize::from(!rows)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// What this process has run so far, for a dump's provenance: `(QSA layer
+/// forwards of an armed span run row by row, ones run on the multi-row
+/// route)`. Both are zero in a process that never armed a checkpoint.
+pub fn verify_attn_counts() -> (u64, u64) {
+    (
+        VERIFY_ATTN[0].load(Ordering::Relaxed),
+        VERIFY_ATTN[1].load(Ordering::Relaxed),
+    )
+}
+
 /// `XWEN_ATTN_TENSOR_CLASSIC=1` keeps a full-attention prefill chunk on
 /// candle's steel attention. Unset, a block that asks for it (the
 /// `qwen4exp` checkpoints, head_dim 256) runs the chunk on
