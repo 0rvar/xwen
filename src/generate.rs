@@ -3013,6 +3013,7 @@ impl Generator {
             ));
         }
 
+        let mut backlog = SyncBacklog::new();
         while !cancelled && decoded < max_new {
             if should_stop() {
                 cancelled = true;
@@ -3021,7 +3022,8 @@ impl Generator {
 
             // Speculation needs the head's cache to describe exactly the tokens
             // the target's does, and a head cache position to write into.
-            let spec_live = drafter_span_rows(head.committed_len(), draft_ctx, n_past, 1) == 1;
+            let spec_live =
+                drafter_span_rows(head.committed_len() + backlog.len(), draft_ctx, n_past, 1) == 1;
             note_draft_horizon(drafter_horizon_logged, spec_live, n_past, draft_ctx);
             let round_kind = pause.next_kind();
             let serial = think.needs_serial_rounds(draft_max);
@@ -3038,6 +3040,10 @@ impl Generator {
             let mut drafts: Vec<u32> = Vec::new();
             let drafter_ran = want_draft && n_draft > 0;
             if drafter_ran {
+                // The chain starts from the head's carry at `n_past - 1`, so
+                // whatever the plain steps since the last chain left owing is
+                // synced first, in one head forward.
+                backlog.flush(model, head, n_past)?;
                 stats.draft_rounds += 1;
                 drafts =
                     mtp_draft_chain(model, head, id_last, n_past, n_draft, params.draft_p_min)?;
@@ -3069,7 +3075,13 @@ impl Generator {
                 let step_logits = model.forward(&input, n_past)?;
                 let hidden = head.take_target_hidden(model)?; // [1, width]
                 if spec_live {
-                    mtp_sync_capped(model, head, &[id_last], &hidden, n_past)?;
+                    // Owed, not synced: nothing reads the head until the next
+                    // chain, and a paused stretch of plain steps costs one
+                    // batched head forward there instead of one per step.
+                    backlog.push(id_last, hidden);
+                    if backlog.is_full() {
+                        backlog.flush(model, head, n_past + 1)?;
+                    }
                 }
                 let banned = if decoded < min_think && section.in_thinking {
                     &ban_floor
@@ -3207,8 +3219,8 @@ impl Generator {
                 mtp_sync_capped(model, head, &synced, &hidden.narrow(0, 0, keep)?, n_past)?;
                 n_past += keep;
             } else {
-                // The plain step's single position is already in the cache and
-                // the head already holds its row.
+                // The plain step's single position is already in the cache,
+                // and its head row is synced or owed in the backlog.
                 n_past += 1;
             }
             // Assigned only now: the sync above needs the token this round
@@ -3259,6 +3271,11 @@ impl Generator {
             }
         }
 
+        // The head leaves this loop describing every token the target holds,
+        // as every caller outside it assumes (`spec_ready_at`, the prefill
+        // sync, a rewind). An error exit above skips this and leaves the head
+        // short, which the next sync refuses and a reset repairs.
+        backlog.flush(model, head, n_past)?;
         device.synchronize()?;
         Ok(finish(
             decoded,
@@ -4161,6 +4178,100 @@ fn mtp_sync_capped<H: ChainHead + ?Sized>(
     head.chain_sync(&embed, &hiddens, pos)
 }
 
+/// The head rows plain steps owe: tokens the target has committed and the
+/// hidden it produced at each, not yet synced into the chain head.
+///
+/// A plain step has no use for the head, and a head sync of one row costs
+/// about as much per row as five do together, so the rows wait here until a
+/// chain is about to read the head and go in as one batched forward. The
+/// backlog is contiguous and ends at the target's cache length, which is what
+/// lets a flush name its start position from where it ends.
+struct SyncBacklog {
+    tokens: Vec<u32>,
+    hiddens: Vec<Tensor>,
+    max: usize,
+}
+
+impl SyncBacklog {
+    /// The most rows held before a flush is forced: a pause that never ends
+    /// still syncs in chunks of this, so the head never falls further behind
+    /// than one small forward and holds no more than this many hidden rows.
+    const MAX_ROWS: usize = 32;
+
+    fn new() -> Self {
+        // XWEN_MTP_SYNC_EAGER syncs every plain step as it happens, the form
+        // this replaced: one row a flush.
+        let max = if std::env::var_os("XWEN_MTP_SYNC_EAGER").is_some() {
+            1
+        } else {
+            Self::MAX_ROWS
+        };
+        Self {
+            tokens: Vec::new(),
+            hiddens: Vec::new(),
+            max,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    fn is_full(&self) -> bool {
+        self.tokens.len() >= self.max
+    }
+
+    /// `token` at the position the backlog ends at, with the target's hidden
+    /// there, `[1, width]`.
+    fn push(&mut self, token: u32, hidden: Tensor) {
+        self.tokens.push(token);
+        self.hiddens.push(hidden);
+    }
+
+    /// Sync everything owed. `end` is the position after the last owed row,
+    /// the target's cache length when the last of them was forwarded.
+    fn flush<H: ChainHead + ?Sized>(
+        &mut self,
+        model: &XwenModel,
+        head: &mut H,
+        end: usize,
+    ) -> Result<()> {
+        self.flush_with(end, |tokens, hiddens, start| {
+            mtp_sync_capped(model, head, tokens, hiddens, start)
+        })
+    }
+
+    /// [`SyncBacklog::flush`] with the sync as a parameter: the tokens owed,
+    /// their hiddens as one `[rows, width]` tensor in the same order, and the
+    /// position of the first.
+    fn flush_with(
+        &mut self,
+        end: usize,
+        sync: impl FnOnce(&[u32], &Tensor, usize) -> Result<()>,
+    ) -> Result<()> {
+        if self.tokens.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            end >= self.tokens.len(),
+            "mtp sync backlog: {} rows cannot end at position {end}",
+            self.tokens.len()
+        );
+        let hiddens = if self.hiddens.len() == 1 {
+            self.hiddens[0].clone()
+        } else {
+            Tensor::cat(&self.hiddens, 0)?
+        };
+        let start = end - self.tokens.len();
+        let synced = sync(&self.tokens, &hiddens, start);
+        // Cleared either way: after a failed sync the rows describe a head
+        // that is no longer where they start.
+        self.tokens.clear();
+        self.hiddens.clear();
+        synced
+    }
+}
+
 /// One MTP draft chain: step the head `n_max` times from the target's last
 /// committed state and return the leading run of proposals that cleared `p_min`.
 ///
@@ -4548,6 +4659,61 @@ fn draft_argmax_probs(logits: &Tensor) -> Result<(Vec<u32>, Vec<f32>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lazy head sync owes rows in order and pays them as one span that
+    /// ends where the target's cache does, so the head sees exactly the calls
+    /// a per-step sync would have made, concatenated.
+    #[test]
+    fn the_sync_backlog_pays_what_it_owes_as_one_span() {
+        let row = |v: f32| Tensor::new(&[[v, v + 0.5]], &Device::Cpu).unwrap();
+        let mut backlog = SyncBacklog {
+            tokens: Vec::new(),
+            hiddens: Vec::new(),
+            max: 3,
+        };
+        // Nothing owed: the sync is not called at all.
+        backlog
+            .flush_with(7, |_, _, _| panic!("an empty backlog synced"))
+            .unwrap();
+
+        // Plain steps at positions 10, 11 and 12.
+        for (i, token) in [40u32, 41, 42].into_iter().enumerate() {
+            assert!(!backlog.is_full());
+            backlog.push(token, row(i as f32));
+        }
+        assert!(backlog.is_full());
+        assert_eq!(backlog.len(), 3);
+        let mut seen = None;
+        backlog
+            .flush_with(13, |tokens, hiddens, start| {
+                seen = Some((tokens.to_vec(), hiddens.to_vec2::<f32>().unwrap(), start));
+                Ok(())
+            })
+            .unwrap();
+        let (tokens, hiddens, start) = seen.expect("the backlog synced");
+        assert_eq!(tokens, [40, 41, 42]);
+        assert_eq!(hiddens, [[0.0, 0.5], [1.0, 1.5], [2.0, 2.5]]);
+        assert_eq!(start, 10);
+        assert_eq!(backlog.len(), 0);
+
+        // One row goes through as it is, and a failed sync still clears: the
+        // rows no longer start where the head ends.
+        backlog.push(50, row(9.0));
+        let failed = backlog.flush_with(21, |tokens, hiddens, start| {
+            assert_eq!(
+                (tokens, hiddens.dims(), start),
+                (&[50u32][..], &[1usize, 2][..], 20)
+            );
+            anyhow::bail!("the head refused")
+        });
+        assert!(failed.is_err());
+        assert_eq!(backlog.len(), 0);
+
+        // More rows than positions before `end` is a caller's bug, not a sync.
+        backlog.push(60, row(0.0));
+        backlog.push(61, row(0.0));
+        assert!(backlog.flush_with(1, |_, _, _| Ok(())).is_err());
+    }
     use std::cell::Cell;
 
     /// EOG marker used by the tests: any token >= 900 "ends generation".
