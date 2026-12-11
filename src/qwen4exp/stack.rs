@@ -1185,6 +1185,152 @@ mod tests {
         }
     }
 
+    /// What a drafted round does to the caches: checkpoint, ONE batched forward
+    /// over the whole span, roll back to the accepted prefix. Probed with the
+    /// next two tokens' logits, which read every carried state.
+    fn probe_after_batched_verify(
+        fixture: Fixture,
+        device: &Device,
+        base: usize,
+        span: usize,
+        commit: usize,
+    ) -> Vec<f32> {
+        let (mut model, dir) = tiny_model_of(fixture, "verify_got", device, 128);
+        model.forward(&ids(device, &SEQ[..base]), 0).unwrap();
+        let ckpt = model.kv_checkpoint(span).unwrap();
+        model
+            .forward_all_logits(&ids(device, &SEQ[base..base + span]), base)
+            .unwrap();
+        model.kv_rollback(&ckpt, commit).unwrap();
+        assert_eq!(model.cache_len(), base + commit);
+        let out = probe(&mut model, device, base + commit);
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    /// The logits of the two tokens after `pos`, decoded one at a time.
+    fn probe(model: &mut XwenModel, device: &Device, pos: usize) -> Vec<f32> {
+        let mut out = host(
+            &model
+                .forward(&ids(device, &SEQ[pos..pos + 1]), pos)
+                .unwrap(),
+        );
+        out.extend(host(
+            &model
+                .forward(&ids(device, &SEQ[pos + 1..pos + 2]), pos + 1)
+                .unwrap(),
+        ));
+        out
+    }
+
+    /// A batched verify forward followed by a partial commit leaves every
+    /// state where a run that only ever saw the accepted tokens leaves it, for
+    /// every span a draft chain produces and every prefix of it.
+    ///
+    /// The rollback restores exactly what the span's own forward wrote, so
+    /// the two ends are bitwise: nothing kept is the run that never forwarded
+    /// the span, and everything kept is the run that forwarded it with no
+    /// checkpoint. In between the straight lines are a batch of the accepted
+    /// tokens alone and their one-token decode, and neither is bitwise, because
+    /// a row's rounding depends on how many rows its batch holds and a decode
+    /// step runs other kernels. Those are held to the chunking bound, which a
+    /// state rewound one token too far or too short misses by orders of
+    /// magnitude (asserted on the last line).
+    #[test]
+    fn a_batched_verify_rolls_back_to_every_accepted_prefix() {
+        let Some(device) = device_or_skip("a_batched_verify_rolls_back_to_every_accepted_prefix")
+        else {
+            return;
+        };
+        let base = 8usize;
+        for fixture in [Fixture::Exact, Fixture::Mixed] {
+            let what = fixture.label();
+            for span in 2..=5usize {
+                for commit in 0..=span {
+                    let got = probe_after_batched_verify(fixture, &device, base, span, commit);
+
+                    let (mut batch, dir_a) = tiny_model_of(fixture, "verify_batch", &device, 128);
+                    batch.forward(&ids(&device, &SEQ[..base]), 0).unwrap();
+                    if commit > 0 {
+                        batch
+                            .forward_all_logits(&ids(&device, &SEQ[base..base + commit]), base)
+                            .unwrap();
+                    }
+                    let want_batch = probe(&mut batch, &device, base + commit);
+                    let _ = std::fs::remove_dir_all(&dir_a);
+
+                    let (mut plain, dir_b) = tiny_model_of(fixture, "verify_plain", &device, 128);
+                    plain.forward(&ids(&device, &SEQ[..base]), 0).unwrap();
+                    for (i, &tok) in SEQ[base..base + commit].iter().enumerate() {
+                        plain.forward(&ids(&device, &[tok]), base + i).unwrap();
+                    }
+                    let want_plain = probe(&mut plain, &device, base + commit);
+                    let _ = std::fs::remove_dir_all(&dir_b);
+
+                    assert!(got.iter().all(|v| v.is_finite()));
+                    if commit == 0 {
+                        assert!(
+                            got == want_plain,
+                            "{what}: span {span}: a fully rejected span left a trace"
+                        );
+                    }
+                    if commit == span {
+                        assert!(
+                            got == want_batch,
+                            "{what}: span {span}: a fully accepted span differs from the \
+                             same forward with no checkpoint"
+                        );
+                    }
+                    for (line, want) in
+                        [("a batch", &want_batch), ("one-token decode", &want_plain)]
+                    {
+                        let e = rel_l2(&got, want);
+                        assert!(
+                            e < 2e-3,
+                            "{what}: span {span} commit {commit}: the probe after a rollback \
+                             is {e} from {line} of the accepted tokens"
+                        );
+                    }
+                    // The bracket: the same probe tokens over a state one token
+                    // short of the accepted prefix.
+                    if commit > 0 {
+                        let (mut shifted, dir_c) =
+                            tiny_model_of(fixture, "verify_short", &device, 128);
+                        shifted.forward(&ids(&device, &SEQ[..base]), 0).unwrap();
+                        for (i, &tok) in SEQ[base..base + commit - 1].iter().enumerate() {
+                            shifted.forward(&ids(&device, &[tok]), base + i).unwrap();
+                        }
+                        // Probed with the tokens the full prefix is probed with,
+                        // one position early.
+                        let mut wrong = host(
+                            &shifted
+                                .forward(
+                                    &ids(&device, &SEQ[base + commit..base + commit + 1]),
+                                    base + commit - 1,
+                                )
+                                .unwrap(),
+                        );
+                        wrong.extend(host(
+                            &shifted
+                                .forward(
+                                    &ids(&device, &SEQ[base + commit + 1..base + commit + 2]),
+                                    base + commit,
+                                )
+                                .unwrap(),
+                        ));
+                        let _ = std::fs::remove_dir_all(&dir_c);
+                        let far = rel_l2(&wrong, &want_plain);
+                        assert!(
+                            far > 2e-2,
+                            "{what}: span {span} commit {commit}: a prefix one token short \
+                             reads only {far} away, so the bound above proves nothing"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// One checkpoint answers one rollback, and only the rollback it was armed
     /// for. The qwen4exp parts are armed BESIDE the `KvCheckpoint` rather than
     /// inside it (D15), so nothing in the type system pairs them — a caller

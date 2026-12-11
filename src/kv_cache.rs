@@ -506,7 +506,10 @@ impl LayerCache {
                 armed,
                 ..
             } => {
-                let base = (materialize(conv)?, materialize(delta)?);
+                // Handles, not copies: a step never writes into the state it
+                // was handed, it installs a new tensor, so the checkpoint keeps
+                // the pre-verify state alive by holding it.
+                let base = (conv.clone(), delta.clone());
                 trail.clear();
                 *armed = Some(span);
                 Ok(LayerCheckpoint::Linear {
@@ -719,8 +722,12 @@ impl LayerCache {
                         (c, d)
                     }
                 };
-                *c = materialize(nc)?;
-                *d = materialize(nd)?;
+                // Installed by handle. A trail entry may be a view into the
+                // span's one state buffer and into its shifted conv stream, both
+                // of which then live until the next step replaces this state;
+                // every reader of the state honours a view's offset.
+                *c = nc.clone();
+                *d = nd.clone();
                 *len = len0 + commit;
                 trail.clear();
                 *armed = None;

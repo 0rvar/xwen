@@ -214,10 +214,9 @@ impl LinearAttnBlock {
     ///
     /// A multi-token chunk under an armed rollback trail keeps those eight
     /// scan-side dispatches (the scan writes one state plane per token instead
-    /// of one) but adds the trail's host-side copies: one `cat` for the
-    /// shifted stream plus one materialized conv window per token, so an armed
-    /// chunk of `seq` tokens costs roughly `8 + 1 + seq` dispatches. The conv
-    /// windows come from the same shifted stream the reference builds.
+    /// of one) and adds one `cat` for the shifted stream, nine dispatches at
+    /// any span. Each token's conv window is a view into that stream, the same
+    /// rows the reference records.
     fn forward_fused(&self, x_normed: &Tensor, cache: &mut LayerCache) -> Result<Tensor> {
         FUSED_FORWARDS.fetch_add(1, Ordering::Relaxed);
         let seq = x_normed.dim(0)?;
@@ -300,14 +299,15 @@ impl LinearAttnBlock {
             gdn_profile::step(&mut prof, dev, Step::Scan, bytes.scan(seq))?;
             // The conv window a rollback to token t restarts from is rows
             // t+1..t+1+tail of the carried-window-plus-chunk stream, exactly as
-            // the reference records it. The delta entries are views into the
-            // trail buffer: nothing mutates it, and `rollback` materializes the
-            // one entry it keeps.
+            // the reference records it. Both halves of an entry are views, the
+            // window into the stream and the state into the trail buffer:
+            // nothing mutates either, and `rollback` installs the entry it
+            // keeps by handle.
             let stream = Tensor::cat(&[&conv_state, &qkv], 0)?; // [tail + seq, conv_dim]
             let mut states = Vec::with_capacity(seq);
             for t in 0..seq {
                 states.push((
-                    materialize(&stream.narrow(0, t + 1, tail)?)?,
+                    stream.narrow(0, t + 1, tail)?,
                     trail.narrow(0, seq - 1 - t, 1)?.squeeze(0)?,
                 ));
             }

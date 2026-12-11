@@ -93,6 +93,14 @@ struct Args {
     /// How much of the logits block travels to the host.
     #[arg(long, value_enum, default_value_t = Readback::Full)]
     readback: Readback,
+    /// Span lengths to sweep instead of the default set, comma-separated.
+    #[arg(long, value_delimiter = ',')]
+    spans: Option<Vec<usize>>,
+    /// Time the plain one-token decode step first (`forward` plus a device
+    /// argmax read back), so a span's cost can be read in plain steps from one
+    /// process. Under `XWEN_STACK_PROFILE` its stages are dumped as `plain`.
+    #[arg(long)]
+    plain: bool,
 }
 
 /// One rep's four stage times, in milliseconds. A stage that did not run is 0.0.
@@ -148,8 +156,21 @@ fn main() -> Result<()> {
         .iter()
         .map(|t| t.as_u64().unwrap() as u32)
         .collect();
-    let max_span = SPANS[SPANS.len() - 1];
-    anyhow::ensure!(tokens.len() >= args.n_past + max_span, "fixture too short");
+    let spans: Vec<usize> = args.spans.clone().unwrap_or_else(|| SPANS.to_vec());
+    anyhow::ensure!(
+        !spans.is_empty() && spans.iter().all(|s| *s >= 1),
+        "--spans needs at least one span of at least 1"
+    );
+    let max_span = *spans.iter().max().unwrap();
+    anyhow::ensure!(!tokens.is_empty(), "fixture is empty");
+    // A context deeper than the fixture reads it again from the top: the cost
+    // of a verify round follows the cache length and the span, not the text.
+    let tokens: Vec<u32> = tokens
+        .iter()
+        .copied()
+        .cycle()
+        .take((args.n_past + max_span).max(tokens.len()))
+        .collect();
 
     eprintln!(
         "effective mm_id_min_seq = {} (default {})",
@@ -179,8 +200,43 @@ fn main() -> Result<()> {
     // those are rewound from this snapshot — outside the timed brackets.
     let base = model.take_cache_snapshot()?;
 
+    if args.plain {
+        let one = candle_core::Tensor::from_vec(
+            tokens[args.n_past..args.n_past + 1].to_vec(),
+            1,
+            &device,
+        )?;
+        let step = |model: &mut XwenModel| -> Result<f64> {
+            device.synchronize()?;
+            let start = Instant::now();
+            let logits = model.forward(&one, args.n_past)?;
+            let _id = logits
+                .argmax(candle_core::D::Minus1)?
+                .to_device(&Device::Cpu)?;
+            device.synchronize()?;
+            let t = ms(start);
+            model.restore_cache_snapshot(&base)?;
+            Ok(t)
+        };
+        for _ in 0..3 {
+            step(&mut model)?;
+        }
+        if xwen::ops::stack_profile() {
+            model.reset_stack_profile();
+        }
+        let mut times = Vec::with_capacity(args.reps);
+        for _ in 0..args.reps {
+            times.push(step(&mut model)?);
+        }
+        if xwen::ops::stack_profile() {
+            model.dump_stack_profile(&format!("plain/{}reps", args.reps));
+            model.reset_stack_profile();
+        }
+        println!("plain\t{:.2}", median(times.into_iter()));
+    }
+
     println!("span\tms/verify\ttok/s-equiv");
-    for span in SPANS {
+    for span in spans {
         if args.keep >= span {
             eprintln!(
                 "skipping span {span}: --keep {} needs keep < span",
