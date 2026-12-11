@@ -716,18 +716,24 @@ impl LayerCache {
                 // Commit 0 is the checkpoint's own state; commit n is the state
                 // after the nth accepted token, which the trail holds at n-1.
                 let (nc, nd) = match commit {
-                    0 => (conv, delta),
+                    // The checkpoint's own state, by handle: it was the layer's
+                    // state before the span and owns its storage.
+                    0 => (conv.clone(), delta.clone()),
+                    // A trail entry is copied out. It may be a view into the
+                    // span's one state buffer, `span` planes long, and into
+                    // its shifted conv stream; installed by handle it would
+                    // keep both resident until the next step, and the next
+                    // round's checkpoint would hold them through a second
+                    // trail.
+                    // One blit each into storage of the entry's own size, no
+                    // fill first: the bytes, signed zeros included.
                     n => {
                         let (c, d) = &trail[n - 1];
-                        (c, d)
+                        (c.force_contiguous()?, d.force_contiguous()?)
                     }
                 };
-                // Installed by handle. A trail entry may be a view into the
-                // span's one state buffer and into its shifted conv stream, both
-                // of which then live until the next step replaces this state;
-                // every reader of the state honours a view's offset.
-                *c = nc.clone();
-                *d = nd.clone();
+                *c = nc;
+                *d = nd;
                 *len = len0 + commit;
                 trail.clear();
                 *armed = None;

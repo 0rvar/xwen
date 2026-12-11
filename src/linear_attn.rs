@@ -301,8 +301,8 @@ impl LinearAttnBlock {
             // t+1..t+1+tail of the carried-window-plus-chunk stream, exactly as
             // the reference records it. Both halves of an entry are views, the
             // window into the stream and the state into the trail buffer:
-            // nothing mutates either, and `rollback` installs the entry it
-            // keeps by handle.
+            // nothing mutates either, and `rollback` copies out the one entry
+            // it keeps, so the buffers go when the trail is cleared.
             let stream = Tensor::cat(&[&conv_state, &qkv], 0)?; // [tail + seq, conv_dim]
             let mut states = Vec::with_capacity(seq);
             for t in 0..seq {
@@ -1299,8 +1299,19 @@ mod tests {
         let prefix = Tensor::from_vec(seeded_vec(2 * hidden, 0x501), (2, hidden), &metal).unwrap();
         let x = Tensor::from_vec(seeded_vec(span * hidden, 0x502), (span, hidden), &metal).unwrap();
 
+        let next = Tensor::from_vec(seeded_vec(hidden, 0x503), (1, hidden), &metal).unwrap();
+        // The bytes of the Metal buffer a tensor lives in, which for a view is
+        // the whole buffer it was cut from.
+        let buffer_bytes = |t: &Tensor| -> usize {
+            let (guard, _) = t.storage_and_layout();
+            let candle_core::Storage::Metal(storage) = &*guard else {
+                panic!("the state is not on the Metal device");
+            };
+            storage.buffer().length() as usize
+        };
+
         for commit in 0..=span {
-            let run = |fused: bool| -> (Vec<f32>, Vec<f32>) {
+            let run = |fused: bool| -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
                 let mut cache = cache_on(&cfg, &metal, 32);
                 block.forward(&prefix, &mut cache).unwrap();
                 let ckpt = cache.checkpoint(span).unwrap();
@@ -1312,16 +1323,45 @@ mod tests {
                 cache.rollback(&ckpt, 2, span, commit).unwrap();
                 assert_eq!(cache.len(), 2 + commit);
                 let (conv, delta) = cache.linear_state().unwrap();
-                (flat(&conv), flat(&delta))
+                // The kept state owns its storage: a view into the span's
+                // trail would hold all `span` planes for as long as it lives.
+                let plane = delta.elem_count() * 4;
+                assert!(
+                    buffer_bytes(&delta) < 2 * plane,
+                    "commit {commit}: the kept state sits in a {}-byte buffer, a plane is {plane}",
+                    buffer_bytes(&delta)
+                );
+                let kept = (flat(&conv), flat(&delta));
+                // The step after the rollback reads the kept state, on the
+                // path under test.
+                let out = if fused {
+                    block.forward(&next, &mut cache).unwrap()
+                } else {
+                    block.forward_classic(&next, &mut cache).unwrap()
+                };
+                let (_, stepped) = cache.linear_state().unwrap();
+                (kept.0, kept.1, flat(&out), flat(&stepped))
             };
-            let (fused_conv, fused_delta) = run(true);
-            let (ref_conv, ref_delta) = run(false);
+            let (fused_conv, fused_delta, fused_out, fused_next) = run(true);
+            let (ref_conv, ref_delta, ref_out, ref_next) = run(false);
             assert_eq!(fused_conv, ref_conv, "commit {commit}: conv window");
             assert_all_close(
                 &fused_delta,
                 &ref_delta,
                 2e-5,
                 &format!("commit {commit} delta state"),
+            );
+            assert_all_close(
+                &fused_out,
+                &ref_out,
+                2e-4,
+                &format!("commit {commit}: the step after the rollback"),
+            );
+            assert_all_close(
+                &fused_next,
+                &ref_next,
+                2e-5,
+                &format!("commit {commit}: the state after that step"),
             );
         }
     }
