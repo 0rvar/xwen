@@ -1241,6 +1241,8 @@ mod tests {
         let mut verify = vec![Vec::new(); max_k + 1];
         let mut chain = vec![Vec::new(); 5];
         let mut sync = vec![Vec::new(); max_k + 1];
+        let mut head_only = Vec::new();
+        let mut lm_only = Vec::new();
         let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
 
         for step in 0..steps {
@@ -1309,6 +1311,21 @@ mod tests {
                             chain[d].push(ms(t));
                             head.draft_rollback().unwrap();
                         }
+                        // One chain step in its two halves, each drained on its
+                        // own: the head layer, then the lm head with its argmax
+                        // and readback. What a draft head that scored a
+                        // shortlist instead of the vocabulary could save is the
+                        // second figure, less the shortlist's own cost.
+                        let embed = model.embed_ids(&r.ids[p..p + 1]).unwrap();
+                        let h = head.carry().clone();
+                        let t = Instant::now();
+                        let out = head.step(&embed, &h, p).unwrap();
+                        device.synchronize().unwrap();
+                        head_only.push(ms(t));
+                        head.draft_rollback().unwrap();
+                        let t = Instant::now();
+                        let _ = top(&model.lm_head_row(&out.head).unwrap());
+                        lm_only.push(ms(t));
                     }
                     // The plain step, which also moves the trajectory on.
                     _ => {
@@ -1348,6 +1365,15 @@ mod tests {
             let v = median(&mut chain[d]);
             println!(
                 "BENCH chain depth {d}: {v:.3} ms ({:.3} of a plain step)",
+                v / t1
+            );
+        }
+        for (what, v) in [
+            ("head layer alone", median(&mut head_only)),
+            ("lm head, argmax and readback alone", median(&mut lm_only)),
+        ] {
+            println!(
+                "BENCH chain step, {what}: {v:.3} ms ({:.3} of a plain step)",
                 v / t1
             );
         }
