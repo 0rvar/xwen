@@ -394,6 +394,54 @@ impl SampleControl<'_> {
     }
 }
 
+/// `XWEN_PICK_TRACE=<file>`: append one JSON line per greedy draw, the pick
+/// and the twenty largest logits it was taken from, after the controls.
+///
+/// For grading where two greedy runs part ways: a drafted run and a plain one
+/// draw once per committed token in the same order, so line `n` of each trace
+/// is the same position, and the margin the plain run held at the first line
+/// that differs says whether the fork was a near tie
+/// (scripts/spec-equivalence.ts). Greedy only: the values are already on the
+/// host there, so an unset variable costs one check per draw.
+fn trace_greedy_pick(values: &[f32], pick: u32) {
+    use std::io::Write;
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    let Some(file) = FILE.get_or_init(|| {
+        let path = std::env::var_os("XWEN_PICK_TRACE")?;
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(file) => Some(std::sync::Mutex::new(file)),
+            Err(err) => {
+                eprintln!("xwen: XWEN_PICK_TRACE: cannot open {path:?}: {err}");
+                None
+            }
+        }
+    }) else {
+        return;
+    };
+    let mut top: Vec<usize> = (0..values.len()).collect();
+    let n = top.len().min(20);
+    top.select_nth_unstable_by(n.saturating_sub(1), |a, b| {
+        values[*b].total_cmp(&values[*a])
+    });
+    top.truncate(n);
+    top.sort_by(|a, b| values[*b].total_cmp(&values[*a]));
+    let pairs: Vec<String> = top
+        .iter()
+        .map(|i| match values[*i] {
+            v if v.is_finite() => format!("[{i},{v}]"),
+            _ => format!("[{i},null]"),
+        })
+        .collect();
+    if let Ok(mut file) = file.lock() {
+        let _ = writeln!(file, "{{\"pick\":{pick},\"top\":[{}]}}", pairs.join(","));
+    }
+}
+
 impl Sampler {
     /// `encodable` is the number of ids that have text — the tokenizer's
     /// vocabulary size (`LagunaTokenizer::vocab_size`), not the model's logit
@@ -493,7 +541,9 @@ impl Sampler {
                 if !ctl.is_noop() {
                     apply_control(&mut values, ctl)?;
                 }
-                return argmax(&values);
+                let pick = argmax(&values)?;
+                trace_greedy_pick(&values, pick);
+                return Ok(pick);
             }
             Strategy::TopKThenTopP { k, p, temperature } => (k, p, temperature),
         };
