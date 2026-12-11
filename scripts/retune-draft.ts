@@ -129,6 +129,7 @@ const SHIPPED_P_MIN: Partial<Record<ModelSize, number>> = {
   "27b": 0.5,
   "35b": 0.3,
   "3.8-27b": 0.7,
+  "qwen4-35b": 0.5,
 };
 
 /**
@@ -141,7 +142,8 @@ const SHIPPED_P_MIN: Partial<Record<ModelSize, number>> = {
  * forward per step and compounds its own guesses, so depth costs linearly and
  * each further step is likelier to be wrong: 4 was fitted here on 2026-08-15
  * (llama.cpp's own default for this head is 3), and it is a real trade-off
- * rather than a ceiling — depths 5, 6 and 8 all measured worse.
+ * rather than a ceiling — depths 5, 6 and 8 all measured worse. qwen4-35b's
+ * head is the same shape and starts at llama.cpp's 3, not yet fitted.
  *
  * Which is why only a sweep that NAMES a depth grid varies it. The default is
  * each checkpoint's shipped depth and nothing else, so the ordinary p_min
@@ -151,6 +153,7 @@ const SHIPPED_DRAFT_MAX: Partial<Record<ModelSize, number>> = {
   "27b": 15,
   "35b": 15,
   "3.8-27b": 4,
+  "qwen4-35b": 3,
 };
 
 /** The shipped floor for a size this sweep is allowed to grade. Every caller is

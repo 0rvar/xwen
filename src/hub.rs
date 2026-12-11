@@ -367,6 +367,9 @@ struct Drafter {
     /// The drafting confidence floor this checkpoint decodes fastest at; see
     /// [`Model::draft_p_min_default`].
     p_min: f32,
+    /// How many tokens a round asks this drafter for; see
+    /// [`Model::draft_max_default`].
+    depth: usize,
 }
 
 /// The parts of a checkpoint's shape that decide what its caches cost, so a
@@ -461,6 +464,7 @@ const QWEN_27B: Checkpoint = Checkpoint {
         size: "3.5 GB",
         layers: 5,
         p_min: 0.5,
+        depth: 15,
     }),
     geometry: DENSE_27B_GEOMETRY,
     format: Format::Gguf,
@@ -478,6 +482,7 @@ const QWEN_35B_A3B: Checkpoint = Checkpoint {
         size: "0.8 GB",
         layers: 6,
         p_min: 0.3,
+        depth: 15,
     }),
     // 40 layers, full attention every fourth.
     geometry: CacheGeometry {
@@ -526,6 +531,7 @@ const QWEN_38_27B: Checkpoint = Checkpoint {
         // only the head's one is ever cached.
         layers: 1,
         p_min: 0.7,
+        depth: 4,
     }),
     geometry: DENSE_27B_GEOMETRY,
     format: Format::Gguf,
@@ -540,8 +546,9 @@ const QWEN_38_27B: Checkpoint = Checkpoint {
 /// reaches the device: the PLE n-gram table, `[128, 160003584]` at IQ4_NL,
 /// 11.5 GB, mapped and read a row at a time.
 ///
-/// No drafter is registered. The release ships an MTP block
-/// (`mtp-Qwen4-35B-A3B-*.gguf`), which this graph has no verify seam for yet.
+/// The drafter is the release's MTP block at Q8_0, one QSA and MoE layer over
+/// the trunk's carrier. It reuses the trunk's embedding and head, so of its
+/// 2.0 GB the duplicated `token_embd` is never read.
 const QWEN4_35B_A3B: Checkpoint = Checkpoint {
     repo: "ggml-org/Qwen4-35B-A3B-GGUF",
     files: &[
@@ -552,7 +559,17 @@ const QWEN4_35B_A3B: Checkpoint = Checkpoint {
     full_name: "Qwen4-35B-A3B",
     arch: Arch::Qwen4Exp,
     model_size: "49.00 GB",
-    drafter: None,
+    drafter: Some(Drafter {
+        kind: DrafterKind::Qwen4Mtp,
+        file: "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        size: "2.0 GB",
+        // The sidecar declares 41 blocks, the trunk's 40 plus the head, and
+        // only the head's one is cached.
+        layers: 1,
+        // llama.cpp's chain defaults, not fitted here yet.
+        p_min: 0.5,
+        depth: 3,
+    }),
     // 40 layers, full attention every fourth. The ssm keys mislead as they do
     // everywhere: `group_count` 16 is K-heads, `time_step_rank` 32 is V-heads,
     // `state_size` 128 is the head dim.
@@ -1417,13 +1434,15 @@ impl Model {
     /// Distinct from [`Model::drafter_kind`] being `None`, which only says the
     /// release ships no sidecar; a checkpoint like that could still be handed a
     /// drafter GGUF of someone's own, and `--draft <path>` is the flag for it.
-    /// This is about the TARGET side: qwen4exp has no verify seam wired yet
+    /// This is about the TARGET side: Flash-Next has no drafter for its graph
     /// (D6), so no sidecar of any kind could be attached to it, and a run that
     /// asked for one is told so instead of being handed a file that will not
-    /// load.
+    /// load. Qwen4-35B-A3B runs the same graph and does have one: the head is
+    /// loaded against its target's shapes, and nobody has loaded one against
+    /// Flash-Next's.
     pub const fn supports_drafting(self) -> bool {
         match self {
-            Model::Qwen27B | Model::Qwen35BA3B | Model::Qwen3827B => true,
+            Model::Qwen27B | Model::Qwen35BA3B | Model::Qwen3827B | Model::Qwen4_35BA3B => true,
             Model::Qwen35BA3BUncensored => false,
             Model::Qwen38FlashNext => false,
             // No drafter of any kind exists for the qwen3 graph, and no release
@@ -1434,8 +1453,7 @@ impl Model {
             | Model::ZImageTurbo
             | Model::QwenImage21Encoder
             | Model::QwenImage21
-            | Model::Flint
-            | Model::Qwen4_35BA3B => false,
+            | Model::Flint => false,
         }
     }
 
@@ -1468,14 +1486,16 @@ impl Model {
             Model::Qwen27B | Model::Qwen3827B => true,
             Model::Qwen35BA3B | Model::Qwen35BA3BUncensored => false,
             Model::Qwen38FlashNext => false,
+            // Off until its drafted arm reads at or above plain on code and on
+            // chat in one paired session.
+            Model::Qwen4_35BA3B => false,
             Model::Qwen34B
             | Model::Qwen34BInstruct2507
             | Model::ZImageTurboEncoder
             | Model::ZImageTurbo
             | Model::QwenImage21Encoder
             | Model::QwenImage21
-            | Model::Flint
-            | Model::Qwen4_35BA3B => false,
+            | Model::Flint => false,
         }
     }
 
@@ -1487,9 +1507,12 @@ impl Model {
     /// because the CLI and a config file spell it differently and a line that
     /// named the wrong one would be worse than no line.
     pub fn draft_default_off_message(self, opt_in: &str) -> String {
+        let why = match self {
+            Model::Qwen4_35BA3B => "its MTP head is not fitted against plain decode yet",
+            _ => "it read below plain on 2026-09-06",
+        };
         format!(
-            "drafting is off by default on {} (it read below plain on 2026-09-06); \
-             {opt_in} to enable",
+            "drafting is off by default on {} ({why}); {opt_in} to enable",
             self.full_name()
         )
     }
@@ -1769,15 +1792,17 @@ impl Model {
     /// paused) and drafting stops paying at all — the ceiling is real and the
     /// controller finds it.
     ///
+    /// Qwen4-35B-A3B's head starts at 3, llama.cpp's default for a chain, and is
+    /// not fitted: its verify forward costs more per row than the dense 27B's,
+    /// so the 3.8 arm's 4 does not transfer. That is why the depth is a field
+    /// of the checkpoint's drafter and not a property of the kind.
+    ///
     /// A default only. `--draft-max` and the serve config's `draft.max` override
     /// it, which is what lets a sweep explore depth without a rebuild — the
     /// reason this stopped being a constant inside the head.
     pub const fn draft_max_default(self) -> Option<usize> {
         match &self.checkpoint().drafter {
-            Some(drafter) => Some(match drafter.kind {
-                DrafterKind::Dflash => 15,
-                DrafterKind::Mtp => 4,
-            }),
+            Some(drafter) => Some(drafter.depth),
             None => None,
         }
     }
@@ -1865,7 +1890,8 @@ impl Model {
     ///
     /// 40 KiB/token on the 27B's five DFlash layers, 48 on the 35B-A3B's six,
     /// and 4 KiB on the 3.8's single-layer MTP head — an order of magnitude
-    /// cheaper to give context to than either block drafter.
+    /// cheaper to give context to than either block drafter. The Qwen4 head is
+    /// one trunk attention layer's worth, indexer keys included: 2688 B/token.
     pub const fn draft_kv_bytes_per_token(self) -> Option<usize> {
         let checkpoint = self.checkpoint();
         let g = &checkpoint.geometry;
@@ -1873,6 +1899,11 @@ impl Model {
             Some(drafter) => Some(match drafter.kind {
                 DrafterKind::Dflash => drafter.layers * 2 * 8 * 128 * 4,
                 DrafterKind::Mtp => drafter.layers * g.n_kv_head * g.head_dim * 2 * 2,
+                // The head's layer is a QSA layer, so it keeps the indexer's
+                // keys beside K and V exactly as a trunk attention layer does.
+                DrafterKind::Qwen4Mtp => {
+                    drafter.layers * self.kv_bytes_per_token() / g.full_attn_layers
+                }
             }),
             None => None,
         }
@@ -2156,6 +2187,15 @@ pub fn cached_drafter(model: Model) -> Option<PathBuf> {
 /// process finishes, its snapshot is our answer.
 pub fn ensure_file(repo: &str, file: &str) -> Result<PathBuf> {
     let cache = cache().context("cannot locate the Hugging Face cache (HOME is unset)")?;
+    let repo_dir = cache
+        .path()
+        .join(format!("models--{}", repo.replace('/', "--")));
+    let read_ref = || {
+        std::fs::read_to_string(repo_dir.join("refs/main"))
+            .ok()
+            .map(|commit| commit.trim().to_string())
+    };
+    let ref_before = read_ref();
     let mut builder = ApiBuilder::from_cache(cache).with_progress(true);
     if let Ok(endpoint) = std::env::var("HF_ENDPOINT") {
         builder = builder.with_endpoint(endpoint);
@@ -2166,7 +2206,34 @@ pub fn ensure_file(repo: &str, file: &str) -> Result<PathBuf> {
     let mut waiting = false;
     loop {
         match api.model(repo.to_string()).get(file) {
-            Ok(path) => return Ok(path),
+            Ok(path) => {
+                // A download writes `refs/main` to the commit it fetched at. When
+                // that is a newer commit than the one the cache was on, every
+                // file fetched earlier is still on disk and no longer findable,
+                // and the next lookup would download it again. Carry forward
+                // the ones the hub says are unchanged at the new commit.
+                let ref_after = read_ref();
+                if let (Some(old), Some(new)) = (ref_before.as_deref(), ref_after.as_deref())
+                    && old != new
+                {
+                    let handle = api.model(repo.to_string());
+                    let carried = carry_snapshot_forward(&repo_dir, old, new, |name| {
+                        let meta = api.metadata(&handle.url(name)).ok()?;
+                        (meta.commit_hash() == new).then(|| meta.etag().to_string())
+                    })
+                    .with_context(|| {
+                        format!("carrying {repo}'s cached files forward to its new revision")
+                    })?;
+                    if !carried.is_empty() {
+                        eprintln!(
+                            "xwen: {repo} moved to a new revision; {} cached file(s) are \
+                             unchanged there and were kept",
+                            carried.len()
+                        );
+                    }
+                }
+                return Ok(path);
+            }
             Err(hf_hub::api::sync::ApiError::LockAcquisition(_)) => {
                 if !waiting {
                     eprintln!("xwen: another process is downloading {repo}/{file}; waiting for it");
@@ -2184,6 +2251,74 @@ pub fn ensure_file(repo: &str, file: &str) -> Result<PathBuf> {
             }
         }
     }
+}
+
+/// Link into snapshot `new` every file of snapshot `old` that `new` lacks and
+/// that is the same blob at the new revision, and return their names.
+///
+/// `etag_at_new` answers with the blob name a file has at the new revision,
+/// or `None` when that cannot be established (the file is gone there, the
+/// request failed, or the branch moved again). Only a file whose answer equals
+/// the blob its old pointer links to is carried: a file that did change is left
+/// missing, so the next lookup downloads the new one, and nothing is ever
+/// linked on the strength of a name alone.
+///
+/// The hub cache stores each file once under `blobs/<etag>` and a snapshot is
+/// a directory of relative links to them, so carrying a file forward is one
+/// link and no copy.
+fn carry_snapshot_forward(
+    repo_dir: &Path,
+    old: &str,
+    new: &str,
+    etag_at_new: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<String>> {
+    let old_root = repo_dir.join("snapshots").join(old);
+    let new_root = repo_dir.join("snapshots").join(new);
+    let mut carried = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(rel_dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(old_root.join(&rel_dir)) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry?;
+            let rel = rel_dir.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(rel);
+                continue;
+            }
+            // A pointer is a link into `blobs/`. Anything else in a snapshot
+            // was not put there by a hub client and is not ours to move.
+            if !kind.is_symlink() {
+                continue;
+            }
+            let target = std::fs::read_link(entry.path())?;
+            let blob = repo_dir
+                .join("blobs")
+                .join(target.file_name().unwrap_or_default());
+            let destination = new_root.join(&rel);
+            if destination.symlink_metadata().is_ok() || !blob.is_file() {
+                continue;
+            }
+            let Some(name) = rel.to_str() else {
+                continue;
+            };
+            if etag_at_new(name).as_deref() != target.file_name().and_then(|n| n.to_str()) {
+                continue;
+            }
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // The same relative target is right in the new snapshot: both
+            // sit at the same depth under the repo directory.
+            std::os::unix::fs::symlink(&target, &destination)
+                .with_context(|| format!("linking {}", destination.display()))?;
+            carried.push(name.to_string());
+        }
+    }
+    carried.sort();
+    Ok(carried)
 }
 
 /// The target GGUF for `model`, downloaded on first use — every shard of it for
@@ -2613,9 +2748,23 @@ mod tests {
         assert_eq!(m.to_string(), "qwen4-35b");
         assert_eq!(m.repo(), "ggml-org/Qwen4-35B-A3B-GGUF");
         assert_eq!(m.trained_context(), 1_048_576);
-        assert!(m.servable() && !m.auto_fetch() && !m.supports_drafting());
-        assert!(!m.draft_default_on());
-        assert_eq!(m.drafter_kind(), None);
+        assert!(m.servable() && !m.auto_fetch());
+        // It drafts with its own MTP head, on request: the default is off
+        // until the drafted arm is measured at or above plain.
+        assert!(m.supports_drafting() && !m.draft_default_on());
+        assert_eq!(m.drafter_kind(), Some(DrafterKind::Qwen4Mtp));
+        assert_eq!(m.drafter_file(), Some("mtp-Qwen4-35B-A3B-Q8_0.gguf"));
+        assert_eq!(m.draft_max_default(), Some(3));
+        assert_eq!(m.draft_p_min_default(), Some(0.5));
+        // One QSA layer: K and V at f16 over 2 heads of 256, plus the indexer's
+        // 640 bytes of keys.
+        assert_eq!(m.draft_kv_bytes_per_token(), Some(2048 + 640));
+        assert!(
+            m.draft_default_off_message("pass --draft official")
+                .contains("not fitted")
+        );
+        // The graph's other checkpoint has no head loaded against it.
+        assert!(!Model::Qwen38FlashNext.supports_drafting());
         assert_ne!(Model::default(), m);
         assert_eq!(Arch::Qwen4Exp.model(), Some(Model::Qwen38FlashNext));
         // The 3.8 card: the penalty is for the non-thinking mode alone.
@@ -2833,7 +2982,7 @@ mod tests {
             let file = model.drafter_file().unwrap();
             let expected = match kind {
                 DrafterKind::Dflash => "dflash-",
-                DrafterKind::Mtp => "mtp-",
+                DrafterKind::Mtp | DrafterKind::Qwen4Mtp => "mtp-",
             };
             assert!(
                 file.starts_with(expected),
@@ -3797,6 +3946,91 @@ mod tests {
         std::os::unix::fs::symlink(Path::new("../../blobs/aa00"), snap.join(file)).unwrap();
         // Bare hash, no trailing newline: hf-hub reads this verbatim.
         std::fs::write(repo.join("refs/main"), commit).unwrap();
+    }
+
+    /// A fetch that moves `refs/main` must not orphan what was already
+    /// cached: the files the hub reports unchanged at the new commit are linked
+    /// into its snapshot, and nothing else is. Without this a 2 GB sidecar
+    /// fetched into a repo whose branch had moved cost a second download of
+    /// the 49 GB trunk beside it.
+    #[test]
+    fn a_moved_ref_carries_the_unchanged_files_forward() {
+        let root = scratch("carry");
+        let repo = repo_dir(&root, "owner/repo");
+        let blobs = repo.join("blobs");
+        let old = repo.join("snapshots/old1");
+        let new = repo.join("snapshots/new2");
+        for dir in [&blobs, &old.join("sub"), &new] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let pointer = |snap: &Path, file: &str, blob: &str, up: &str| {
+            std::fs::write(blobs.join(blob), blob.as_bytes()).unwrap();
+            std::os::unix::fs::symlink(format!("{up}blobs/{blob}"), snap.join(file)).unwrap();
+        };
+        pointer(&old, "trunk-1.gguf", "aa", "../../");
+        pointer(&old, "trunk-2.gguf", "bb", "../../");
+        pointer(&old, "changed.gguf", "cc", "../../");
+        pointer(&old, "gone.gguf", "dd", "../../");
+        pointer(&old, "sidecar.gguf", "ee", "../../");
+        pointer(&old.join("sub"), "nested.json", "ff", "../../../");
+        // A plain file in a snapshot is nobody's pointer and stays put.
+        std::fs::write(old.join("stray.txt"), b"x").unwrap();
+        // What the fetch itself just wrote: the new sidecar, a different blob.
+        pointer(&new, "sidecar.gguf", "e2", "../../");
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let carried = carry_snapshot_forward(&repo, "old1", "new2", |name| {
+            asked.borrow_mut().push(name.to_string());
+            match name {
+                "trunk-1.gguf" => Some("aa".into()),
+                "trunk-2.gguf" => Some("bb".into()),
+                "changed.gguf" => Some("c9".into()),
+                "sub/nested.json" => Some("ff".into()),
+                _ => None,
+            }
+        })
+        .unwrap();
+        assert_eq!(carried, ["sub/nested.json", "trunk-1.gguf", "trunk-2.gguf"]);
+        for (file, blob) in [
+            ("trunk-1.gguf", "aa"),
+            ("trunk-2.gguf", "bb"),
+            ("sub/nested.json", "ff"),
+            // Untouched: the fetch's own file is not replaced by the old one.
+            ("sidecar.gguf", "e2"),
+        ] {
+            assert_eq!(
+                std::fs::read(new.join(file)).unwrap(),
+                blob.as_bytes(),
+                "{file}"
+            );
+        }
+        // A file that changed, or that the hub could not vouch for, stays
+        // missing so the next lookup fetches the real one.
+        for file in ["changed.gguf", "gone.gguf", "stray.txt"] {
+            assert!(new.join(file).symlink_metadata().is_err(), "{file}");
+        }
+        // Nothing is asked about a file the new snapshot already has.
+        assert!(!asked.borrow().iter().any(|name| name == "sidecar.gguf"));
+
+        // A second pass finds nothing left to do, and asks nothing about what
+        // it already carried.
+        asked.borrow_mut().clear();
+        let again = carry_snapshot_forward(&repo, "old1", "new2", |name| {
+            asked.borrow_mut().push(name.to_string());
+            None
+        })
+        .unwrap();
+        assert!(again.is_empty());
+        let mut asked = asked.into_inner();
+        asked.sort();
+        assert_eq!(asked, ["changed.gguf", "gone.gguf"]);
+        // A snapshot that is not there is nothing to carry, not an error.
+        assert!(
+            carry_snapshot_forward(&repo, "nope", "new2", |_| None)
+                .unwrap()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

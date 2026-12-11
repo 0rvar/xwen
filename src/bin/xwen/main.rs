@@ -58,8 +58,8 @@ struct ModelArgs {
     /// `flash-next` (Qwen3.8-Flash-Next, EXPERIMENTAL and without a drafter),
     /// `27b`, `35b`, `35b-uncensored`, `3.8-27b`, `qwen3-4b` (hybrid thinking),
     /// `qwen3-4b-instruct-2507` (no thinking), `flint` (Recursive's Flint,
-    /// without a drafter) and `qwen4-35b` (Qwen4-35B-A3B at Q8_0, without a
-    /// drafter), plus `zimage-turbo-encoder` and
+    /// without a drafter) and `qwen4-35b` (Qwen4-35B-A3B at Q8_0, drafted by its
+    /// MTP head on `--draft official`), plus `zimage-turbo-encoder` and
     /// `qwen-image-2.1-encoder` (text encoders: `xwen encode-text` only) and
     /// `zimage-turbo` and `qwen-image-2.1` (diffusion pipelines: `xwen image`).
     /// Each checkpoint's full name works too. A named checkpoint is ensured in
@@ -286,7 +286,8 @@ struct DraftArgs {
     /// since 2026-09-06: its drafted arm now reads below plain at every length,
     /// the router gemv having lifted plain decode past what the drafting
     /// defaults were fitted against, so `--draft official` is what turns it on
-    /// there. See docs/decisions.md, "Speculative decoding".
+    /// there, and not on qwen4-35b, whose MTP head attaches on the same flag.
+    /// See docs/decisions.md, "Speculative decoding".
     #[arg(long)]
     no_draft: bool,
     /// Max draft tokens proposed per verify round. The default is per-model,
@@ -294,7 +295,7 @@ struct DraftArgs {
     /// checkpoints, whose sidecar proposes a whole block in one forward (and
     /// where this is clamped to block_size-1 anyway), and 4 on 3.8-27b, whose
     /// MTP head pays a forward per step (fitted 2026-08-15; depths 5, 6 and 8
-    /// all measured worse).
+    /// all measured worse), and 3 on qwen4-35b, llama.cpp's chain default.
     #[arg(long)]
     draft_max: Option<usize>,
     /// Discard a round's whole draft if fewer than this many are collected.
@@ -302,7 +303,7 @@ struct DraftArgs {
     draft_min: usize,
     /// Stop drafting at the first token whose full-vocab softmax prob is below
     /// this. Adaptive draft length; the default is per-model — 0.5 for 27b, 0.3
-    /// for 35b (both fitted 2026-08-08), 0.5 for 3.8-27b.
+    /// for 35b (both fitted 2026-08-08), 0.7 for 3.8-27b, 0.5 for qwen4-35b.
     #[arg(long)]
     draft_p_min: Option<f32>,
     /// Auto-pause speculation when its wall-clock cost per committed token
@@ -1764,7 +1765,7 @@ fn build_generator(
         // 4-48 KiB/token of cache for depths where drafting never pays (and
         // OOMs outright at 262k alongside the 68 GB target).
         let draft_ctx = draft.draft_ctx.min(max_ctx);
-        let drafter = load_drafter(&dgguf, &generator, &device, draft_ctx)
+        let drafter = load_drafter(&dgguf, &generator, runner, &device, draft_ctx)
             .with_context(|| format!("loading the drafter {}", path.display()))?;
         generator.attach_drafter(drafter, draft.params(size))?;
         eprintln!(
@@ -1790,6 +1791,7 @@ fn build_generator(
 fn load_drafter(
     gguf: &std::sync::Arc<xwen::gguf::GgufFile>,
     generator: &Generator,
+    runner: ExpertRunner,
     device: &candle_core::Device,
     draft_ctx: usize,
 ) -> Result<xwen::drafter::AttachedDrafter> {
@@ -1803,6 +1805,16 @@ fn load_drafter(
             device,
             draft_ctx,
         )?),
+        // Its experts run on the runner the target was loaded with.
+        xwen::drafter::DrafterKind::Qwen4Mtp => {
+            xwen::drafter::AttachedDrafter::Qwen4Mtp(xwen::qwen4exp::mtp::Qwen4MtpHead::load(
+                gguf,
+                generator.model_config(),
+                runner,
+                device,
+                draft_ctx,
+            )?)
+        }
     })
 }
 

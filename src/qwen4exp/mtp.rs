@@ -187,6 +187,30 @@ impl Qwen4MtpHead {
         self.max_ctx
     }
 
+    /// A sanity ceiling on chain depth, the Qwen 3.8 head's: there is no
+    /// structural bound, a step being one more forward of the same layer, and
+    /// what a round asks for is `--draft-max`.
+    pub fn max_chain_len(&self) -> usize {
+        16
+    }
+
+    /// Whether the sidecar behind `content` fits `target`, from its metadata
+    /// alone: the check [`Qwen4MtpHead::load`] opens with, for a caller that
+    /// wants the answer before anything is uploaded.
+    pub fn check_sidecar(
+        content: &candle_core::quantized::gguf_file::Content,
+        target: &XwenConfig,
+    ) -> Result<()> {
+        check_against_target(&XwenConfig::from_gguf(content)?, target)
+    }
+
+    /// Refuse a target this head was not loaded for. The load already checked
+    /// the one it was given; an attach asks again against the model it is
+    /// actually handed to.
+    pub fn check_against_target(&self, target: &XwenConfig) -> Result<()> {
+        check_against_target(&self.cfg, target)
+    }
+
     /// Width of the `h` input and of [`MtpStep::carrier`].
     pub fn carrier_width(&self) -> usize {
         self.hc_count * self.cfg.hidden
@@ -921,6 +945,239 @@ mod tests {
             assert!(g.cos_mean >= 0.99, "{name}: mean cosine {:.6}", g.cos_mean);
             assert!(g.kl_mean <= 0.02, "{name}: mean KL {:.6}", g.kl_mean);
         }
+    }
+
+    /// The trunk's side of a drafted round on the real checkpoint: checkpoint,
+    /// one batched forward over the span, roll back to an accepted prefix, for
+    /// every prefix of every span a chain produces. Probed with the logits of
+    /// the next three tokens, decoded one at a time.
+    ///
+    /// Nothing kept is bitwise the run that never forwarded the span. A kept
+    /// prefix is graded against one-token decode of the same tokens, which is
+    /// not bitwise by design (a batch and a decode step write the same state
+    /// through different kernels, and this checkpoint amplifies rounding): it
+    /// must pick the same tokens wherever plain decode's own margin is clear and
+    /// stay inside the bar, and a state one token short of the prefix must read
+    /// far outside it.
+    #[test]
+    #[ignore = "needs the cached checkpoint and an oracle dump"]
+    fn a_batched_verify_rolls_back_to_every_accepted_prefix_on_the_real_checkpoint() {
+        let device = Device::new_metal(0).expect("a Metal device");
+        let trunk = hub::cached_model(Model::Qwen4_35BA3B)
+            .expect("the Qwen4-35B-A3B checkpoint is not in the Hugging Face cache");
+        let mut model = crate::model::XwenModel::load(
+            crate::checkpoint::CheckpointSource::Gguf(crate::gguf::open(&trunk, &device).unwrap()),
+            ExpertRunner::Fused,
+            4096,
+        )
+        .unwrap();
+        let r = reference(TRAJECTORIES[0]);
+        let base = 200usize;
+        const PROBES: usize = 3;
+        let toks = |a: usize, b: usize| Tensor::new(&r.ids[a..b], &device).unwrap();
+        let probe = |model: &mut crate::model::XwenModel, first: usize, pos: usize| -> Vec<f32> {
+            let mut out = Vec::new();
+            for i in 0..PROBES {
+                out.extend(host(
+                    &model
+                        .forward(&toks(first + i, first + i + 1), pos + i)
+                        .unwrap(),
+                ));
+            }
+            out
+        };
+        // The prompt once; every case below starts from this snapshot.
+        model.forward(&toks(0, base), 0).unwrap();
+        let start = model.take_cache_snapshot().unwrap();
+
+        let (mut worst, mut nearest_wrong) = (1f64, 0f64);
+        for span in 2..=5usize {
+            for commit in 0..=span {
+                model.restore_cache_snapshot(&start).unwrap();
+                for p in base..base + commit {
+                    model.forward(&toks(p, p + 1), p).unwrap();
+                }
+                let want = probe(&mut model, base + commit, base + commit);
+
+                model.restore_cache_snapshot(&start).unwrap();
+                let ckpt = model.kv_checkpoint(span).unwrap();
+                model
+                    .forward_all_logits(&toks(base, base + span), base)
+                    .unwrap();
+                model.kv_rollback(&ckpt, commit).unwrap();
+                assert_eq!(model.cache_len(), base + commit);
+                let got = probe(&mut model, base + commit, base + commit);
+
+                if commit == 0 {
+                    assert!(
+                        got == want,
+                        "span {span}: a fully rejected span left a trace"
+                    );
+                }
+                let g = grade(&got, &want, r.vocab);
+                worst = worst.min(g.cos_min);
+                eprintln!("span {span} commit {commit}: {g:?}");
+                // Read on 2026-12-08: cosine 0.99976 at worst, max KL 5e-8, and a
+                // prefix one token short at cosine 0.59 or lower.
+                assert!(
+                    g.argmax_same == g.rows && g.cos_min >= 0.999 && g.kl_max <= 1e-4,
+                    "span {span} commit {commit}: {g:?}"
+                );
+
+                // The bracket: the accepted prefix one token short, probed with
+                // the same tokens one position early.
+                if commit > 0 {
+                    model.restore_cache_snapshot(&start).unwrap();
+                    for p in base..base + commit - 1 {
+                        model.forward(&toks(p, p + 1), p).unwrap();
+                    }
+                    let wrong = probe(&mut model, base + commit, base + commit - 1);
+                    let w = grade(&wrong, &want, r.vocab);
+                    nearest_wrong = nearest_wrong.max(w.cos_min);
+                    assert!(
+                        w.cos_min <= 0.95,
+                        "span {span} commit {commit}: a prefix one token short reads {w:?}"
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "lowest cosine after a rollback {worst:.6}; nearest wrong prefix {nearest_wrong:.3}"
+        );
+    }
+
+    /// What a verify row is against the plain step it stands in for: the two
+    /// arms of a greedy equivalence check, row by row. Spans are tiled over a
+    /// trajectory and fully committed, and every span is also decoded one
+    /// token at a time FROM THE SAME STATE, so a row is compared with the step
+    /// plain decode would have taken there and not with a run that parted ways
+    /// earlier.
+    ///
+    /// A row is not bitwise its plain step and is not meant to be: a batch and
+    /// a decode step are different kernels, and on this checkpoint a near-tie
+    /// in a top-8 router moves a top-five logit by tenths. What this holds is
+    /// that it is rounding and nothing positional: the typical row within a
+    /// few hundredths of a logit, a late row of a span no worse than its first,
+    /// and no argmax overturned where plain decode's margin was outside the
+    /// replay gate's band.
+    ///
+    /// The drift it prints is the other half of why a drafted run is not
+    /// token-identical to a plain one here: the same rows against a run that
+    /// decoded plainly from the prompt on. Every batch leaves state a rounding
+    /// away from what decode steps would have left, and the difference
+    /// compounds.
+    #[test]
+    #[ignore = "needs the cached checkpoint and an oracle dump"]
+    fn verify_rows_are_plain_steps_to_rounding_on_the_real_checkpoint() {
+        let device = Device::new_metal(0).expect("a Metal device");
+        let trunk = hub::cached_model(Model::Qwen4_35BA3B)
+            .expect("the Qwen4-35B-A3B checkpoint is not in the Hugging Face cache");
+        let mut model = crate::model::XwenModel::load(
+            crate::checkpoint::CheckpointSource::Gguf(crate::gguf::open(&trunk, &device).unwrap()),
+            ExpertRunner::Fused,
+            4096,
+        )
+        .unwrap();
+        const BAND: f32 = 0.5;
+        let top5 = |row: &[f32]| -> Vec<usize> {
+            let mut idx: Vec<usize> = (0..row.len()).collect();
+            idx.sort_by(|a, b| row[*b].total_cmp(&row[*a]));
+            idx.truncate(5);
+            idx
+        };
+        let delta = |got: &[f32], want: &[f32]| -> f32 {
+            top5(want)
+                .iter()
+                .map(|&t| (got[t] - want[t]).abs())
+                .fold(0f32, f32::max)
+        };
+        let (mut flips, mut clear_flips) = (0usize, 0usize);
+        let mut local: Vec<(usize, f32)> = Vec::new();
+        let mut drift: Vec<f32> = Vec::new();
+        for name in TRAJECTORIES {
+            let r = reference(name);
+            let base = 64usize;
+            let n = (r.ids.len() - base).min(240) / 60 * 60;
+            let toks = |a: usize, b: usize| Tensor::new(&r.ids[a..b], &device).unwrap();
+            model.reset_cache().unwrap();
+            model.forward(&toks(0, base), 0).unwrap();
+            let start = model.take_cache_snapshot().unwrap();
+            let from_the_prompt: Vec<Vec<f32>> = (base..base + n)
+                .map(|p| host(&model.forward(&toks(p, p + 1), p).unwrap()))
+                .collect();
+            for span in [2usize, 3, 4, 5] {
+                model.restore_cache_snapshot(&start).unwrap();
+                for first in (base..base + n).step_by(span) {
+                    let here = model.take_cache_snapshot().unwrap();
+                    let plain: Vec<Vec<f32>> = (first..first + span)
+                        .map(|p| host(&model.forward(&toks(p, p + 1), p).unwrap()))
+                        .collect();
+                    model.restore_cache_snapshot(&here).unwrap();
+                    let ckpt = model.kv_checkpoint(span).unwrap();
+                    let rows = host(
+                        &model
+                            .forward_all_logits(&toks(first, first + span), first)
+                            .unwrap(),
+                    );
+                    model.kv_rollback(&ckpt, span).unwrap();
+                    for (i, got) in rows.chunks(r.vocab).enumerate() {
+                        let want = &plain[i];
+                        local.push((i, delta(got, want)));
+                        drift.push(delta(got, &from_the_prompt[first - base + i]));
+                        if argmax(got) != argmax(want) {
+                            flips += 1;
+                            let margin = want[argmax(want)] - want[argmax(got)];
+                            eprintln!(
+                                "{name} span {span} row {i} at {}: argmax differs, plain margin \
+                                 {margin:.3}",
+                                first + i
+                            );
+                            if margin >= BAND {
+                                clear_flips += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let quantile = |v: &mut Vec<f32>, q: f64| -> f32 {
+            v.sort_by(f32::total_cmp);
+            v[((v.len() - 1) as f64 * q) as usize]
+        };
+        let mut every: Vec<f32> = local.iter().map(|d| d.1).collect();
+        let (median, p99) = (quantile(&mut every, 0.5), quantile(&mut every, 0.99));
+        eprintln!(
+            "{} rows against plain steps from the same state: median delta {median:.4}, p99 \
+             {p99:.4}, max {:.4}; {flips} argmax changes, {clear_flips} against a plain margin of \
+             {BAND} or more",
+            every.len(),
+            every[every.len() - 1]
+        );
+        eprintln!(
+            "the same rows against plain decode from the prompt on: median {:.4}, p99 {:.4}",
+            quantile(&mut drift, 0.5),
+            quantile(&mut drift, 0.99)
+        );
+        let mut medians = Vec::new();
+        for row in 0..5usize {
+            let mut at: Vec<f32> = local.iter().filter(|d| d.0 == row).map(|d| d.1).collect();
+            medians.push(quantile(&mut at, 0.5));
+            eprintln!(
+                "row {row}: {} rows, median {:.4}, p90 {:.4}",
+                at.len(),
+                medians[row],
+                quantile(&mut at, 0.9)
+            );
+        }
+        assert!(median <= 0.05, "median top-five delta {median}");
+        assert!(
+            medians.iter().all(|m| *m <= 3.0 * medians[0].max(0.005)),
+            "a late row of a span is worse than its first: {medians:?}"
+        );
+        assert_eq!(
+            clear_flips, 0,
+            "a verify row overturned a clear plain decision"
+        );
     }
 
     /// What a drafted round's parts cost against one plain decode step, timed

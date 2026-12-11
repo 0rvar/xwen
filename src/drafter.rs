@@ -9,6 +9,11 @@
 //! trunk-flavour layer stepped repeatedly, each step consuming its own previous
 //! token and hidden, fed by the target's POST-final-norm hidden.
 //!
+//! The chain shape has two heads, one per graph: the Qwen 3.8 head over the dense
+//! `qwen35` trunk and the Qwen4 head over the `qwen4exp` hyper-connection
+//! carrier. They share a round ([`ChainHead`] is what it reads) and differ in
+//! which of the target's hidden states feeds them and in what a step hands on.
+//!
 //! So this trait deliberately carries only what a decode loop needs to know
 //! WITHOUT knowing which is attached — context length, rollback, capacity — and
 //! the round itself branches on the enum. A trait wide enough to cover both
@@ -16,11 +21,14 @@
 //! have to know which half applied, which is the knowledge it was supposed to
 //! hide.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
+use candle_core::Tensor;
 use candle_core::quantized::gguf_file::Content;
 
 use crate::dflash::{DflashDrafter, DrafterImage, DrafterImageKind};
+use crate::model::XwenModel;
 use crate::mtp::MtpDrafter;
+use crate::qwen4exp::mtp::Qwen4MtpHead;
 
 /// Which shape of drafter a sidecar holds.
 ///
@@ -35,6 +43,9 @@ pub enum DrafterKind {
     /// A Qwen MTP head: one extra trunk-flavour layer, chained a few steps at a
     /// time.
     Mtp,
+    /// The MTP head of a `qwen4exp` checkpoint: the same chain over the
+    /// hyper-connection carrier, with a QSA indexer of its own.
+    Qwen4Mtp,
 }
 
 impl DrafterKind {
@@ -42,16 +53,19 @@ impl DrafterKind {
     pub fn name(self) -> &'static str {
         match self {
             DrafterKind::Dflash => "DFlash",
-            DrafterKind::Mtp => "MTP",
+            DrafterKind::Mtp | DrafterKind::Qwen4Mtp => "MTP",
         }
     }
 
     /// The tag a cache image written by this kind carries, for a caller asking
-    /// whether a stored record belongs to the drafter it has.
-    pub fn image_kind(self) -> DrafterImageKind {
+    /// whether a stored record belongs to the drafter it has. `None` for a kind
+    /// that writes no image: no stored record is its own, and a conversation
+    /// restored from one re-syncs its head from a prefill.
+    pub fn image_kind(self) -> Option<DrafterImageKind> {
         match self {
-            DrafterKind::Dflash => DrafterImageKind::Dflash,
-            DrafterKind::Mtp => DrafterImageKind::Mtp,
+            DrafterKind::Dflash => Some(DrafterImageKind::Dflash),
+            DrafterKind::Mtp => Some(DrafterImageKind::Mtp),
+            DrafterKind::Qwen4Mtp => None,
         }
     }
 }
@@ -69,10 +83,12 @@ impl DrafterKind {
 /// at startup and refused at attach, or worse, loaded as the wrong kind by one
 /// of them.
 ///
-/// The two archs identify themselves differently, which is the whole reason this
+/// The archs identify themselves differently, which is the whole reason this
 /// needs more than one line. A DFlash sidecar is its own architecture. An MTP
-/// sidecar declares the arch of the model it EXTENDS, so `qwen35` alone does not
-/// identify one — a plain dense checkpoint says exactly the same thing — and
+/// sidecar declares the arch of the model it EXTENDS, `qwen35` or `qwen4exp`,
+/// so the arch alone does not identify one — the checkpoint it drafts for says
+/// exactly the same thing, and a Qwen4 sidecar even carries its target's
+/// `general.name` — and
 /// what separates a sidecar from a target somebody pointed `--draft` at by
 /// mistake is the head's own presence. Both the declared count and the head
 /// tensor must be there: a file declaring `nextn_predict_layers` without the
@@ -87,30 +103,58 @@ pub fn classify(content: &Content) -> Result<DrafterKind> {
         .context("the drafter GGUF declares no general.architecture")?;
     match arch.as_str() {
         "dflash" => Ok(DrafterKind::Dflash),
-        "qwen35" => {
-            let declared = content
-                .metadata
-                .get("qwen35.nextn_predict_layers")
-                .and_then(|v| v.to_u32().ok())
-                .is_some_and(|n| n >= 1);
-            if !declared {
+        "qwen35" | "qwen4exp" => {
+            if !declares_mtp_head(content, &arch) {
+                let what = if arch == "qwen35" {
+                    "dense qwen35"
+                } else {
+                    "qwen4exp"
+                };
                 anyhow::bail!(
-                    "this GGUF is a dense qwen35 model, not a drafter: it declares no MTP head \
-                     (qwen35.nextn_predict_layers)"
+                    "this GGUF is a {what} model, not a drafter: it declares no MTP head \
+                     ({arch}.nextn_predict_layers)"
                 );
             }
             anyhow::ensure!(
                 carries_mtp_head(content),
-                "this GGUF declares an MTP head (qwen35.nextn_predict_layers) but carries none of \
+                "this GGUF declares an MTP head ({arch}.nextn_predict_layers) but carries none of \
                  its tensors: no blk.N.nextn.eh_proj.weight is present"
             );
-            Ok(DrafterKind::Mtp)
+            Ok(if arch == "qwen35" {
+                DrafterKind::Mtp
+            } else {
+                DrafterKind::Qwen4Mtp
+            })
         }
         other => anyhow::bail!(
-            "a drafter must be a DFlash sidecar (\"dflash\") or an MTP sidecar (\"qwen35\" with \
-             an MTP head); this GGUF declares {other:?}"
+            "a drafter must be a DFlash sidecar (\"dflash\") or an MTP sidecar (\"qwen35\" or \
+             \"qwen4exp\" with an MTP head); this GGUF declares {other:?}"
         ),
     }
+}
+
+/// Whether the file declares an MTP head for the architecture it names.
+fn declares_mtp_head(content: &Content, arch: &str) -> bool {
+    content
+        .metadata
+        .get(&format!("{arch}.nextn_predict_layers"))
+        .and_then(|v| v.to_u32().ok())
+        .is_some_and(|n| n >= 1)
+}
+
+/// Whether this GGUF is an MTP sidecar rather than a checkpoint: it declares a
+/// head and carries the head's tensors.
+///
+/// Asked of a file somebody named as the MODEL. A sidecar declares its
+/// target's architecture, and the Qwen4 one its target's `general.name` too,
+/// so every identity rule reads it as the checkpoint it extends; without this
+/// the load fails late, on whichever trunk tensor it looks for first.
+pub fn is_mtp_sidecar(content: &Content) -> bool {
+    let arch = content
+        .metadata
+        .get("general.architecture")
+        .and_then(|v| v.to_string().ok());
+    arch.is_some_and(|arch| declares_mtp_head(content, arch)) && carries_mtp_head(content)
 }
 
 /// Whether the head's own tensors are in the file.
@@ -142,12 +186,124 @@ pub(crate) trait DrafterOps {
     fn max_ctx(&self) -> usize;
 }
 
+/// What one step of a chain head hands back.
+pub(crate) struct ChainStep {
+    /// The row the lm head reads, `[seq, hidden]`.
+    pub head: Tensor,
+    /// What the next chain step takes as its `h`.
+    pub next: Tensor,
+}
+
+/// A chain drafter as the MTP round sees it: one extra trunk layer stepped from
+/// the target's last committed state, fed by ONE of the target's hidden states.
+///
+/// The two heads differ in exactly the things this names. The Qwen 3.8 head
+/// reads the post-final-norm hidden and feeds a step's output to both the lm
+/// head and the next step; the Qwen4 head reads the hyper-connection carrier
+/// from before the tail mixer, and a step yields a mixed row for the lm head
+/// beside the carrier the next step continues from.
+pub(crate) trait ChainHead {
+    fn committed_len(&self) -> usize;
+    fn max_ctx(&self) -> usize;
+    /// A sanity ceiling on chain depth, whatever `--draft-max` says.
+    fn max_chain_len(&self) -> usize;
+    /// The target's hidden at the last committed position, which a chain's
+    /// first step reads.
+    fn carry(&self) -> &Tensor;
+    /// One step at `pos`. The rows it writes are scratch until a sync.
+    fn chain_step(&mut self, embed: &Tensor, h: &Tensor, pos: usize) -> Result<ChainStep>;
+    /// Commit rows for tokens at `[pos, pos + n)` from the target's hiddens at
+    /// those same positions; the head owns the shift by one.
+    fn chain_sync(&mut self, embed: &Tensor, hiddens: &Tensor, pos: usize) -> Result<()>;
+    /// Give back every row a chain wrote past the committed length.
+    fn draft_rollback(&mut self) -> Result<()>;
+    /// The hidden this head is fed, taken from the forward that just ran:
+    /// `[seq, width]` f32. Absent means the capture was never armed, which with
+    /// a head attached is a wiring bug and not a state a round can carry on
+    /// from: the head would sync against nothing.
+    fn take_target_hidden(&self, model: &mut XwenModel) -> Result<Tensor>;
+}
+
+impl ChainHead for MtpDrafter {
+    fn committed_len(&self) -> usize {
+        MtpDrafter::committed_len(self)
+    }
+    fn max_ctx(&self) -> usize {
+        MtpDrafter::max_ctx(self)
+    }
+    fn max_chain_len(&self) -> usize {
+        MtpDrafter::max_chain_len(self)
+    }
+    fn carry(&self) -> &Tensor {
+        MtpDrafter::carry(self)
+    }
+    fn chain_step(&mut self, embed: &Tensor, h: &Tensor, pos: usize) -> Result<ChainStep> {
+        let out = self.step(embed, h, pos)?;
+        Ok(ChainStep {
+            head: out.clone(),
+            next: out,
+        })
+    }
+    fn chain_sync(&mut self, embed: &Tensor, hiddens: &Tensor, pos: usize) -> Result<()> {
+        self.sync(embed, hiddens, pos).map(|_| ())
+    }
+    fn draft_rollback(&mut self) -> Result<()> {
+        MtpDrafter::draft_rollback(self)
+    }
+    fn take_target_hidden(&self, model: &mut XwenModel) -> Result<Tensor> {
+        model.take_post_norm_hidden().ok_or_else(|| {
+            anyhow!(
+                "an MTP head is attached but the last forward kept no post-final-norm hidden; \
+                 the capture was not armed"
+            )
+        })
+    }
+}
+
+impl ChainHead for Qwen4MtpHead {
+    fn committed_len(&self) -> usize {
+        Qwen4MtpHead::committed_len(self)
+    }
+    fn max_ctx(&self) -> usize {
+        Qwen4MtpHead::max_ctx(self)
+    }
+    fn max_chain_len(&self) -> usize {
+        Qwen4MtpHead::max_chain_len(self)
+    }
+    fn carry(&self) -> &Tensor {
+        Qwen4MtpHead::carry(self)
+    }
+    fn chain_step(&mut self, embed: &Tensor, h: &Tensor, pos: usize) -> Result<ChainStep> {
+        let out = self.step(embed, h, pos)?;
+        Ok(ChainStep {
+            head: out.head,
+            next: out.carrier,
+        })
+    }
+    fn chain_sync(&mut self, embed: &Tensor, hiddens: &Tensor, pos: usize) -> Result<()> {
+        self.sync(embed, hiddens, pos).map(|_| ())
+    }
+    fn draft_rollback(&mut self) -> Result<()> {
+        Qwen4MtpHead::draft_rollback(self)
+    }
+    fn take_target_hidden(&self, model: &mut XwenModel) -> Result<Tensor> {
+        model.take_carrier().ok_or_else(|| {
+            anyhow!(
+                "a qwen4exp MTP head is attached but the last forward kept no carrier; the \
+                 capture was not armed"
+            )
+        })
+    }
+}
+
 /// The drafter a generator has attached, if any.
 pub enum AttachedDrafter {
     /// The DFlash block-diffusion sidecar (both Qwen 3.6 checkpoints).
     Dflash(DflashDrafter),
     /// The Qwen 3.8 MTP head.
     Mtp(MtpDrafter),
+    /// The Qwen4-35B-A3B MTP head.
+    Qwen4Mtp(Qwen4MtpHead),
 }
 
 impl AttachedDrafter {
@@ -157,6 +313,7 @@ impl AttachedDrafter {
         match self {
             AttachedDrafter::Dflash(_) => DrafterKind::Dflash,
             AttachedDrafter::Mtp(_) => DrafterKind::Mtp,
+            AttachedDrafter::Qwen4Mtp(_) => DrafterKind::Qwen4Mtp,
         }
     }
 
@@ -165,15 +322,25 @@ impl AttachedDrafter {
     pub(crate) fn as_dflash_mut(&mut self) -> Option<&mut DflashDrafter> {
         match self {
             AttachedDrafter::Dflash(d) => Some(d),
-            AttachedDrafter::Mtp(_) => None,
+            AttachedDrafter::Mtp(_) | AttachedDrafter::Qwen4Mtp(_) => None,
         }
     }
 
-    /// The MTP head, for the round code that speaks its chain shape.
-    pub(crate) fn as_mtp_mut(&mut self) -> Option<&mut MtpDrafter> {
+    /// The chain head, for the round code that speaks the chain shape,
+    /// whichever graph it runs.
+    pub(crate) fn as_chain_mut(&mut self) -> Option<&mut dyn ChainHead> {
         match self {
             AttachedDrafter::Mtp(m) => Some(m),
+            AttachedDrafter::Qwen4Mtp(m) => Some(m),
             AttachedDrafter::Dflash(_) => None,
+        }
+    }
+
+    /// Whether the attached drafter chains, and so takes the MTP round.
+    pub(crate) fn is_chain(&self) -> bool {
+        match self {
+            AttachedDrafter::Mtp(_) | AttachedDrafter::Qwen4Mtp(_) => true,
+            AttachedDrafter::Dflash(_) => false,
         }
     }
 
@@ -185,6 +352,9 @@ impl AttachedDrafter {
         match self {
             AttachedDrafter::Dflash(d) => d.export_cache().map(Some),
             AttachedDrafter::Mtp(m) => m.export_cache().map(Some),
+            // No image: a conversation restored without one re-syncs this
+            // head from a prefill.
+            AttachedDrafter::Qwen4Mtp(_) => Ok(None),
         }
     }
 
@@ -200,6 +370,10 @@ impl AttachedDrafter {
         match self {
             AttachedDrafter::Dflash(d) => d.import_cache(image, pos),
             AttachedDrafter::Mtp(m) => m.import_cache(image, pos),
+            AttachedDrafter::Qwen4Mtp(_) => anyhow::bail!(
+                "the qwen4exp MTP head writes no cache image and cannot import a {} one",
+                image.kind().name()
+            ),
         }
     }
 }
@@ -209,6 +383,7 @@ impl DrafterOps for AttachedDrafter {
         match self {
             AttachedDrafter::Dflash(d) => d.committed_len(),
             AttachedDrafter::Mtp(m) => m.committed_len(),
+            AttachedDrafter::Qwen4Mtp(m) => m.committed_len(),
         }
     }
 
@@ -216,6 +391,7 @@ impl DrafterOps for AttachedDrafter {
         match self {
             AttachedDrafter::Dflash(d) => d.truncate(len),
             AttachedDrafter::Mtp(m) => m.truncate(len),
+            AttachedDrafter::Qwen4Mtp(m) => m.truncate(len),
         }
     }
 
@@ -226,6 +402,7 @@ impl DrafterOps for AttachedDrafter {
                 Ok(())
             }
             AttachedDrafter::Mtp(m) => m.reset(),
+            AttachedDrafter::Qwen4Mtp(m) => m.reset(),
         }
     }
 
@@ -233,6 +410,7 @@ impl DrafterOps for AttachedDrafter {
         match self {
             AttachedDrafter::Dflash(d) => d.max_ctx(),
             AttachedDrafter::Mtp(m) => m.max_ctx(),
+            AttachedDrafter::Qwen4Mtp(m) => m.max_ctx(),
         }
     }
 }
@@ -258,7 +436,7 @@ mod tests {
             Value::String(arch.to_string()),
         );
         if let Some(n) = nextn {
-            metadata.insert("qwen35.nextn_predict_layers".to_string(), Value::U32(n));
+            metadata.insert(format!("{arch}.nextn_predict_layers"), Value::U32(n));
         }
         let tensor_infos = tensors
             .iter()
@@ -279,6 +457,45 @@ mod tests {
             tensor_infos,
             tensor_data_offset: 0,
         }
+    }
+
+    /// A Qwen4 sidecar is told from its own target the way the Qwen 3.8 one is,
+    /// by the declaration and the tensors together, under its own
+    /// architecture's key. The target declares the same architecture and the
+    /// sidecar carries the target's name, so nothing else separates them.
+    #[test]
+    fn a_qwen4exp_sidecar_is_its_own_kind_and_its_trunk_is_not_a_drafter() {
+        let sidecar = header("qwen4exp", Some(1), &["blk.40.nextn.eh_proj.weight"]);
+        assert_eq!(classify(&sidecar).unwrap(), DrafterKind::Qwen4Mtp);
+        assert!(is_mtp_sidecar(&sidecar));
+
+        let trunk = header("qwen4exp", None, &["blk.0.attn_norm.weight"]);
+        let err = classify(&trunk)
+            .expect_err("a trunk is not a drafter")
+            .to_string();
+        assert!(err.contains("qwen4exp model, not a drafter"), "{err}");
+        assert!(!is_mtp_sidecar(&trunk));
+
+        // The declaration is read under the file's own architecture: a
+        // qwen4exp file is not a drafter for carrying the qwen35 key's name.
+        let undeclared = header("qwen4exp", None, &["blk.40.nextn.eh_proj.weight"]);
+        assert!(classify(&undeclared).is_err());
+        assert!(!is_mtp_sidecar(&undeclared));
+        let hollow = header("qwen4exp", Some(1), &["blk.0.attn_norm.weight"]);
+        let err = classify(&hollow)
+            .expect_err("no tensors, no drafter")
+            .to_string();
+        assert!(err.contains("carries none of its tensors"), "{err}");
+        assert!(!is_mtp_sidecar(&hollow));
+
+        assert!(is_mtp_sidecar(&header(
+            "qwen35",
+            Some(1),
+            &["blk.64.nextn.eh_proj.weight"]
+        )));
+        assert!(!is_mtp_sidecar(&header("dflash", None, &[])));
+        // The Qwen4 kind writes no cache image, so no stored record is its own.
+        assert_eq!(DrafterKind::Qwen4Mtp.image_kind(), None);
     }
 
     /// A DFlash sidecar is its own architecture and says so.

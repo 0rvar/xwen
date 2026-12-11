@@ -365,6 +365,9 @@ fn read_draft_config(path: &Path, target: &XwenConfig) -> Result<DrafterKind> {
         DrafterKind::Mtp => {
             MtpConfig::from_gguf(&gguf.content)?.check_against_target(target)?;
         }
+        DrafterKind::Qwen4Mtp => {
+            crate::qwen4exp::mtp::Qwen4MtpHead::check_sidecar(&gguf.content, target)?;
+        }
     }
     Ok(kind)
 }
@@ -807,6 +810,16 @@ fn attach_drafter(
             DrafterKind::Mtp => crate::drafter::AttachedDrafter::Mtp(MtpDrafter::load(
                 &gguf, &target, device, draft_ctx,
             )?),
+            // The runner the engine loads its trunks with.
+            DrafterKind::Qwen4Mtp => {
+                crate::drafter::AttachedDrafter::Qwen4Mtp(crate::qwen4exp::mtp::Qwen4MtpHead::load(
+                    &gguf,
+                    &target,
+                    ExpertRunner::Fused,
+                    device,
+                    draft_ctx,
+                )?)
+            }
         })
     };
     let drafter = load().with_context(|| format!("loading the drafter {}", path.display()))?;
@@ -5068,7 +5081,7 @@ fn drafter_planes_usable(
     let Some(attached) = attached else {
         return false;
     };
-    if attached.image_kind() != stored {
+    if attached.image_kind() != Some(stored) {
         return false;
     }
     match stored {

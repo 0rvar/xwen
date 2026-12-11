@@ -89,7 +89,18 @@ impl CheckpointSource {
                 .with_context(|| format!("reading the checkpoint directory {}", dir.display()))?;
             return Ok(Self::SafeTensors(Arc::new(set), device.clone()));
         }
-        Ok(Self::Gguf(crate::gguf::open(path, device)?))
+        let gguf = crate::gguf::open(path, device)?;
+        // A sidecar declares its target's architecture, and the Qwen4 one its
+        // target's name, so every identity rule would take it for the
+        // checkpoint it extends and the load would fail on the first trunk
+        // tensor it lacks.
+        anyhow::ensure!(
+            !crate::drafter::is_mtp_sidecar(&gguf.content),
+            "{} is an MTP drafter sidecar, not a checkpoint: name the checkpoint it drafts for \
+             with --model and pass this file to --draft",
+            path.display()
+        );
+        Ok(Self::Gguf(gguf))
     }
 
     /// The runtime config, parsed from whichever metadata this checkpoint

@@ -39,12 +39,23 @@
 // second. It was hand-run for the MTP arc's stage B and wired up here in stage
 // C (docs/log.md 2026-08-15).
 //
+// qwen4-35b is not in the default list, and its greedy mode is not a gate the
+// way the others' is. Its head chains like the 3.8's, but the checkpoint
+// amplifies rounding: a verify row is the plain step from the same state to a
+// median 0.0006 logit, yet every batch leaves state a rounding away from what
+// decode steps would have left, and 60 tokens on the two runs' top-five logits
+// sit a median 0.2 apart. So a greedy fork there is expected at the first
+// near-tie. Name it with --models and judge a fork by the margin plain decode
+// held at that step (`verify_rows_are_plain_steps_to_rounding_on_the_real_checkpoint`
+// in src/qwen4exp/mtp.rs is the row-level check).
+//
 // Measured 2026-07-29 on the P9 adaptation: see docs/log.md.
 //
 // Usage:
 //   bun scripts/spec-equivalence.ts                     # every model, both modes
 //   bun scripts/spec-equivalence.ts --models 27b        # one model
 //   bun scripts/spec-equivalence.ts --models 3.8-27b    # the MTP arm alone
+//   bun scripts/spec-equivalence.ts --models qwen4-35b --modes greedy
 //   bun scripts/spec-equivalence.ts --modes sampled --n 256
 //   bun scripts/spec-equivalence.ts --presence-penalty 0   # pin the penalty on both arms
 

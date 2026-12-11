@@ -10,10 +10,9 @@ use crate::chat::ThinkingEntry;
 use crate::config::XwenConfig;
 use crate::constrain::GrammarState;
 use crate::dflash::DrafterImage;
-use crate::drafter::{AttachedDrafter, DrafterOps};
+use crate::drafter::{AttachedDrafter, ChainHead, DrafterOps};
 use crate::kv_cache::{CacheSnapshot, HostFullKv, HostSnapshot, KvCheckpoint};
 use crate::model::XwenModel;
-use crate::mtp::MtpDrafter;
 use crate::ops::ExpertRunner;
 use crate::sampler::{SampleControl, Sampler, SamplerOptions};
 use crate::stack_profile::Phase;
@@ -1641,7 +1640,16 @@ impl Generator {
                 self.model.set_spec_taps(None);
                 self.model.set_keep_post_norm(true);
             }
+            AttachedDrafter::Qwen4Mtp(m) => {
+                // The carrier from before the tail mixer, which no other
+                // drafter reads and no other arm keeps.
+                m.check_against_target(&target)?;
+                self.model.set_spec_taps(None);
+                self.model.set_keep_post_norm(false);
+            }
         }
+        self.model
+            .set_keep_carrier(matches!(drafter, AttachedDrafter::Qwen4Mtp(_)));
         self.drafter = Some(drafter);
         self.spec_params = params;
         Ok(())
@@ -1977,24 +1985,32 @@ impl Generator {
             offset += width;
             let input = Tensor::new(chunk, &device)?;
             *last_logits = Some(model.forward(&input, pos)?);
-            // Drain both hidden-state channels unconditionally: either one left
-            // in the model would be read by a later chunk as if it described
-            // that chunk's own positions. Only one is ever armed — `attach_drafter`
-            // arms the channel its kind reads — so the other is empty here.
+            // Drain every hidden-state channel unconditionally: one left in
+            // the model would be read by a later chunk as if it described that
+            // chunk's own positions. Only one is ever armed — `attach_drafter`
+            // arms the channel its kind reads — so the others are empty here,
+            // and a chain head takes its own below.
             let taps = model.take_spec_taps();
-            let post_norm = model.take_post_norm_hidden();
             match drafter.as_mut() {
-                Some(AttachedDrafter::Dflash(d)) => inject_capped(d, &taps, pos, chunk.len())?,
+                Some(AttachedDrafter::Dflash(d)) => {
+                    model.take_post_norm_hidden();
+                    model.take_carrier();
+                    inject_capped(d, &taps, pos, chunk.len())?
+                }
                 Some(AttachedDrafter::Mtp(head)) => {
-                    let hidden = post_norm.ok_or_else(|| {
-                        anyhow!(
-                            "an MTP head is attached but the prefill forward kept no \
-                             post-final-norm hidden; the capture was not armed"
-                        )
-                    })?;
+                    model.take_carrier();
+                    let hidden = head.take_target_hidden(model)?;
                     mtp_sync_capped(model, head, chunk, &hidden, pos)?;
                 }
-                None => {}
+                Some(AttachedDrafter::Qwen4Mtp(head)) => {
+                    model.take_post_norm_hidden();
+                    let hidden = head.take_target_hidden(model)?;
+                    mtp_sync_capped(model, head, chunk, &hidden, pos)?;
+                }
+                None => {
+                    model.take_post_norm_hidden();
+                    model.take_carrier();
+                }
             }
             pos += chunk.len();
         }
@@ -2332,7 +2348,7 @@ impl Generator {
         // instead, so it gets its own loop rather than this one growing a union
         // of both shapes. Dispatched here, before `self` is split into field
         // borrows, because the other loop needs all of `self` back.
-        if matches!(self.drafter, Some(AttachedDrafter::Mtp(_))) {
+        if self.drafter.as_ref().is_some_and(AttachedDrafter::is_chain) {
             return self.decode_loop_mtp(
                 start_pos,
                 entry,
@@ -2877,7 +2893,7 @@ impl Generator {
         } = self;
         let head = drafter
             .as_mut()
-            .and_then(AttachedDrafter::as_mtp_mut)
+            .and_then(AttachedDrafter::as_chain_mut)
             .ok_or_else(|| anyhow!("decode_loop_mtp: no MTP head is attached"))?;
         think.reset();
         let device = model.device().clone();
@@ -3051,7 +3067,7 @@ impl Generator {
                 // target forward + sampler draw plain decode runs.
                 let input = Tensor::new(&[id_last], &device)?;
                 let step_logits = model.forward(&input, n_past)?;
-                let hidden = take_post_norm(model)?; // [1, hidden]
+                let hidden = head.take_target_hidden(model)?; // [1, width]
                 if spec_live {
                     mtp_sync_capped(model, head, &[id_last], &hidden, n_past)?;
                 }
@@ -3095,7 +3111,7 @@ impl Generator {
                 verify_ids.extend_from_slice(&drafts);
                 let vinput = Tensor::new(verify_ids.as_slice(), &device)?;
                 let logits_all = model.forward_all_logits(&vinput, n_past)?; // [span, vocab]
-                let hidden = take_post_norm(model)?; // [span, hidden]
+                let hidden = head.take_target_hidden(model)?; // [span, width]
                 let logits_cpu = logits_all.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
 
                 let (m, accepted) = accept_drafts(&drafts, max_new - decoded, |i| {
@@ -3397,7 +3413,7 @@ impl Generator {
         check_think_budget(&self.think, self.min_think, max_tokens)?;
         // Same split as `decode_loop_spec`: the MTP head chains and takes its
         // own loop, dispatched before the field borrows below.
-        if matches!(self.drafter, Some(AttachedDrafter::Mtp(_))) {
+        if self.drafter.as_ref().is_some_and(AttachedDrafter::is_chain) {
             return self.generate_mtp(
                 prompt,
                 content_ranges,
@@ -3991,10 +4007,12 @@ impl Generator {
             }
             let input = Tensor::new(chunk, &device)?;
             *last_logits = Some(model.forward(&input, pos)?);
-            let hidden = take_post_norm(model)?;
-            if let Some(head) = drafter.as_mut().and_then(AttachedDrafter::as_mtp_mut) {
-                mtp_sync_capped(model, head, chunk, &hidden, pos)?;
-            }
+            let head = drafter
+                .as_mut()
+                .and_then(AttachedDrafter::as_chain_mut)
+                .ok_or_else(|| anyhow!("prefill_mtp: no MTP head is attached"))?;
+            let hidden = head.take_target_hidden(model)?;
+            mtp_sync_capped(model, head, chunk, &hidden, pos)?;
             // XWEN_CHUNK_SYNC: bound each chunk's work at the chunk boundary
             // instead of letting chunks pipeline (ops::chunk_sync).
             if crate::ops::chunk_sync() {
@@ -4103,22 +4121,6 @@ fn inject_capped(
     drafter.inject(&fused, pos)
 }
 
-/// The target's post-final-norm hidden from the forward that just ran,
-/// `[seq, hidden]` f32.
-///
-/// Absent means the capture was never armed, and with an MTP head attached that
-/// is a wiring bug rather than a state a round can carry on from: the head would
-/// be synced against nothing, which is a silently wrong draft context rather than
-/// a slow one. `Generator::attach_drafter` arms it for exactly this reason.
-fn take_post_norm(model: &mut XwenModel) -> Result<Tensor> {
-    model.take_post_norm_hidden().ok_or_else(|| {
-        anyhow!(
-            "an MTP head is attached but the last forward kept no post-final-norm hidden; the \
-             capture was not armed"
-        )
-    })
-}
-
 /// Sync one span of committed tokens into the MTP head, capped at its capacity
 /// exactly as [`inject_capped`] caps the DFlash drafter: a span straddling the
 /// head's context is taken up to the boundary so the head fills to capacity, one
@@ -4126,13 +4128,14 @@ fn take_post_norm(model: &mut XwenModel) -> Result<Tensor> {
 /// holds is dropped too.
 ///
 /// `tokens` are the tokens AT positions `[pos, pos+len)` and `hiddens` the
-/// target's post-final-norm hiddens at those SAME positions, both straight out
-/// of the forward that produced them. Neither is shifted here: `MtpDrafter::sync`
-/// owns the shift-right-by-one, which is what keeps it in one checkable place
-/// instead of at each of the three call sites.
-fn mtp_sync_capped(
+/// target's hiddens at those SAME positions, the ones the head is fed
+/// (`ChainHead::take_target_hidden`), both straight out of the forward that
+/// produced them. Neither is shifted here: the head's own `sync` owns the
+/// shift-right-by-one, which is what keeps it in one checkable place instead of
+/// at each of the three call sites.
+fn mtp_sync_capped<H: ChainHead + ?Sized>(
     model: &XwenModel,
-    head: &mut MtpDrafter,
+    head: &mut H,
     tokens: &[u32],
     hiddens: &Tensor,
     pos: usize,
@@ -4155,8 +4158,7 @@ fn mtp_sync_capped(
         // its capacity in order and stops there.
         hiddens.narrow(0, 0, rows)?
     };
-    head.sync(&embed, &hiddens, pos)?;
-    Ok(())
+    head.chain_sync(&embed, &hiddens, pos)
 }
 
 /// One MTP draft chain: step the head `n_max` times from the target's last
@@ -4166,8 +4168,8 @@ fn mtp_sync_capped(
 /// it lives at absolute position `pos` — which is also where the chain's first
 /// head row goes. Step 1 pairs it with the head's carry (the target's hidden at
 /// `pos - 1`) and predicts the token after next; every later step is fully
-/// self-feeding, consuming its own previous token and its own
-/// post-`shared_head_norm` hidden. Greedy throughout: a chain is a proposal, and
+/// self-feeding, consuming its own previous token and the hidden its own
+/// previous step handed on (`ChainStep::next`). Greedy throughout: a chain is a proposal, and
 /// the target's own draw is what decides.
 ///
 /// The whole chain stays on the device. Each step's argmax and its probability
@@ -4175,9 +4177,9 @@ fn mtp_sync_capped(
 /// happens at the end — a per-step readback measured +1.45-2.96 ms of pure sync
 /// in the Phase 0 microbench, which at this depth is most of what drafting is
 /// trying to save in the first place.
-fn mtp_draft_chain(
+fn mtp_draft_chain<H: ChainHead + ?Sized>(
     model: &XwenModel,
-    head: &mut MtpDrafter,
+    head: &mut H,
     first_token: u32,
     pos: usize,
     n_max: usize,
@@ -4202,13 +4204,13 @@ fn mtp_draft_chain(
         let mut embed = model.embed_ids(&[first_token])?;
         let mut h = head.carry().clone();
         for step in 0..n_max {
-            let out = head.step(&embed, &h, pos + step)?; // [1, hidden]
-            let (id, prob) = argmax_probs_device(&model.lm_head_row(&out)?)?;
+            let out = head.chain_step(&embed, &h, pos + step)?;
+            let (id, prob) = argmax_probs_device(&model.lm_head_row(&out.head)?)?;
             // The next step's embedding is gathered BY DEVICE INDEX, so the
             // drafted id never has to be known on the host.
             if step + 1 < n_max {
                 embed = model.embed_rows(&id.flatten_all()?)?;
-                h = out;
+                h = out.next;
             }
             step_ids.push(id);
             step_probs.push(prob);
