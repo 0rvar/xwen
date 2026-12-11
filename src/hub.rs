@@ -566,8 +566,10 @@ const QWEN4_35B_A3B: Checkpoint = Checkpoint {
         // The sidecar declares 41 blocks, the trunk's 40 plus the head, and
         // only the head's one is cached.
         layers: 1,
-        // llama.cpp's chain defaults, not fitted here yet.
-        p_min: 0.5,
+        // Fitted 2026-12-11 over depth 2, 3, 4 by p_min 0.3, 0.5, 0.7. Depth
+        // 3 is also llama.cpp's; depth 2 at 0.5 reads better on chat and
+        // worse on code by more.
+        p_min: 0.3,
         depth: 3,
     }),
     // 40 layers, full attention every fourth. The ssm keys mislead as they do
@@ -2755,7 +2757,7 @@ mod tests {
         assert_eq!(m.drafter_kind(), Some(DrafterKind::Qwen4Mtp));
         assert_eq!(m.drafter_file(), Some("mtp-Qwen4-35B-A3B-Q8_0.gguf"));
         assert_eq!(m.draft_max_default(), Some(3));
-        assert_eq!(m.draft_p_min_default(), Some(0.5));
+        assert_eq!(m.draft_p_min_default(), Some(0.3));
         // One QSA layer: K and V at f16 over 2 heads of 256, plus the indexer's
         // 640 bytes of keys.
         assert_eq!(m.draft_kv_bytes_per_token(), Some(2048 + 640));
