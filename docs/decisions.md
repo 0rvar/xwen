@@ -374,6 +374,7 @@ they belong to; a new topic gets a new file and a line here.
   - Qwen4-35B-A3B drafts by default with ggml-org's MTP head, at `p_min` 0.5 and depth 3.
   - Reverted the same day: Qwen4-35B-A3B drafting is off by default again, and `--draft official` opts in.
   - The full sampled reading: Qwen4-35B-A3B drafting pays under greedy decoding and on non-thinking code, and loses on sampled thinking text at either margin.
+  - DFlash2 is not ported for Qwen4-35B-A3B: with the trained taps it still does not beat the MTP head on this machine.
   - A Qwen4 verify span runs attention row by row, and every other block stays batched.
   - Flint's decode attention is a vendored kernel, GQA-grouped, not candle's `sdpa_vector`.
   - Flint's prefill attention is `flash.metal` with a `has_sinks` flag, and callers without…

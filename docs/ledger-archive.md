@@ -2501,6 +2501,38 @@ blocks use of the feature; item (a) is the one with a known trigger.
      rows, which is what makes export/import and the disk tier simple. Only worth it
      if `draft_ctx` grows a lot under (c).
 
+[Retired 2026-12-12, the whole item «DFlash2 as a second drafter for Qwen4-35B-A3B: phase 0b, its acceptance on llama.cpp before any xwen code» in "Drafting": phases 0a, 0b and a third, 0c, ran, and the drafter fails the rule the item states. On the pin as it is it accepts 1.9 to 2.5 tokens a round; with the trained taps 2.9 to 3.5 greedy on code, and it models at 0.85 to 0.97 of MTP (records/qwen4-35b-dflash2-evaluation.md; decisions/qwen4.md). Reopen if: xwen's DFlash2 draft forward plus tap sync measures at 0.40 of a plain step or less, a DFlash2 checkpoint's per-position acceptance beats MTP's on this model, or a verify path's marginal row cost changes the best depth. No open remainder.]
+
+- [ ] [unpriced] **DFlash2 as a second drafter for Qwen4-35B-A3B: phase 0b, its acceptance on llama.cpp
+  before any xwen code.** The owner approved evaluating it after MTP. It is
+  `RadixArk/Qwen4-35B-A3B-Dflash2`, Apache-2.0, a 790 MB block drafter of five causal
+  layers that proposes seven tokens a forward; ggml-org ships no GGUF of it. No figure
+  for it exists on this machine. Outside: 1.54-1.60x plain on an M3 Ultra under oMLX
+  against 1.55x for MTP, and a "2x on M5 Max" that divides across two builds and is not
+  established. A cycle model with the verify costs measured here gives 1.47x on short
+  code against MTP's 1.46x, so the expectation is parity and this step exists to test
+  it cheaply.
+  Phase 0a, prerequisite: a BF16 GGUF checked byte for byte against the safetensors, no
+  GPU. Two owner decisions gate it: the file's source, "ggml throughout" covering the
+  MTP sidecar and no ggml-org file existing here, and whether a Python conversion is
+  acceptable. Phase 0b: about an hour of GPU, `llama-server` from
+  `reference/llama.cpp-qwen4` with `-md <drafter>.gguf --spec-type draft-dflash2
+  --spec-draft-n-max 7`, `p_min` 0, greedy, over the replay fixtures and the wide
+  prompts; read accepted length and per-position acceptance from the log. Stop unless
+  the cycle model fed with that acceptance beats MTP's paired code reading by 10%.
+  Risks: llama.cpp taps the carrier mean where SGLang and oMLX tap the next layer's
+  input, so 0b may understate the drafter; the 6 to 8-row verify cost is extrapolated;
+  and the wide prompts are not in the tree.
+  2026-12-12, later: phase 0b reads acceptance at the default sampling as well as greedy.
+  MTP's default was decided on greedy runs and reverted the same day.
+  Retired 2026-12-12: both phases ran. With the trained taps it accepts 2.9 to 3.5
+  tokens a round greedy on code and models at 0.85 to 0.97 of MTP, failing the rule on
+  both legs. Reopen if: xwen's DFlash2 draft plus sync measures at 0.40 of a plain step
+  or less, a DFlash2 checkpoint accepts more per position than MTP on this model, or a
+  verify path's marginal row cost changes the best depth.
+  [Record](records/qwen4-35b-mtp-drafting.md), "DFlash2, mapped and not started".
+  From: Qwen4-35B-A3B MTP drafting (2026-12-12).
+
 ## Retired: Decode performance
 
 [Retired 2026-09-06: worth at most ~1.4 ms at span 2 and possibly nothing, and the only evidence sits inside a known arm-ordering bias the item itself identifies. Reopen if: a bias-controlled A/B at spans 2-24 runs for another reason; add the two window floors as arms.]

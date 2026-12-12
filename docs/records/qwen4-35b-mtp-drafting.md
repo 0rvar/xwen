@@ -659,6 +659,10 @@ streams, where SGLang and oMLX tap the next layer's mixed attention input, which
 likelier what the drafter was trained on, so phase 0b may understate it. It is a ledger
 item.
 
+2026-12-12, later: both phases ran and the port is retired. With the trained taps the
+drafter accepts 2.9 to 3.5 tokens a round greedy on code and still models at 0.85 to
+0.97 of MTP ([record](qwen4-35b-dflash2-evaluation.md)).
+
 ## What the reviews changed
 
 The review rounds changed code in these places:

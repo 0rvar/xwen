@@ -15,6 +15,21 @@ picked ids. Qwen4-35B-A3B drafting stays off by default. 1759 library tests and 
 gate pass; the replay gate was not re-run
 ([record](records/qwen4-35b-mtp-drafting.md), "What the reviews changed").
 
+## 2026-12-12 — DFlash2 for Qwen4-35B-A3B measured on llama.cpp and retired: 2.9 to 3.5 tokens a round with the trained taps, 0.85 to 0.97 of MTP by the cycle model
+
+No xwen code. RadixArk's block drafter was run on the pinned llama.cpp (aace1f5) with a
+third-party BF16 GGUF checked tensor for tensor against the safetensors, one run per
+arm, `pmset -g` reading `lowpowermode         2`. On the pin as it is: 1.9 to 2.5
+tokens a round against the card's 4.66, below plain everywhere. The pin feeds the
+drafter the mean of the carrier streams where SGLang and oMLX feed the next layer's
+mixed attention input; a 15-line hook in an exported copy feeds the right tensor and
+lifts greedy code to 2.9 to 3.5 tokens a round, with a first position at 59 to 82%,
+about MTP's. It still fails the rule set before measuring: greedy code models at 1.21,
+1.05 and 1.07 times plain against 1.26, 1.17 and 1.25 needed, sampled thinking at 0.94,
+1.00 and 0.98. Per position it is as accurate as MTP and each round costs more. The
+ledger item is retired and the sparse gate for Qwen4 takes its place on the Front.
+[Record](records/qwen4-35b-dflash2-evaluation.md), [decisions](decisions.md).
+
 ## 2026-12-12 — Qwen4-35B-A3B at high context: all of the slowdown is in the ten QSA layers, and the 2048 budget does not bound the work
 
 Research, no code. Prefill reads 3853 tok/s at 3851 tokens and 1271 at 131k, decode 87.9

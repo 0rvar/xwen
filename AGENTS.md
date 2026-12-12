@@ -870,6 +870,8 @@ tokens, with every figure labelled measured, profiled, probed or estimated.
 [records/qwen4-35b-mtp-drafting.md](docs/records/qwen4-35b-mtp-drafting.md) is the
 drafting arc: the MTP head, the verify row route, the equivalence gate's two arms and
 the default.
+[records/qwen4-35b-dflash2-evaluation.md](docs/records/qwen4-35b-dflash2-evaluation.md)
+is the second drafter, DFlash2, measured on llama.cpp and not ported.
 Ground truth is llama.cpp `src/models/qwen4exp.cpp` at aace1f5 and the GGUF's own
 metadata and tensor table, in that order; transformers' `modular_qwen4_moe.py` is a thin
 subclass of `qwen4_exp` and is for intent.
@@ -1280,6 +1282,13 @@ Traps that are silent:
   **Corrected 2026-12-12:** the heading of this trap is history too. The Q8_0 sidecar from
   a13293c9 is wired, behind `--draft official` (the seam bullets above), and the cache
   holds it.
+- **llama.cpp's `draft-dflash2` at aace1f5 taps the stream mean, not the trained
+  input, so its acceptance for that drafter is not a reference.** It feeds the drafter
+  `hc_stream_mean` of the carrier entering layers 20, 24, 28, 32 and 36; SGLang and oMLX
+  feed those layers' mixed attention input after PLE. On RadixArk's DFlash2 the pin
+  reads 1.9 to 2.5 tokens a round and a hooked copy feeding the mixed input 2.2 to 3.6.
+  DFlash2 is not ported: with the right taps it models at 0.85 to 0.97 of MTP
+  ([record](docs/records/qwen4-35b-dflash2-evaluation.md)).
 - **Four switches came with drafting, and they are not the same kind.**
   `XWEN_VERIFY_ROWWISE=1` is different code: the exact arm, an armed span forwarded as
   one-token decode steps on every architecture, bitwise plain decode at a plain step per
@@ -1450,7 +1459,10 @@ at the sampling a zero-flag run uses, never at greedy**
 (decisions.md "A default is fitted and gated at the sampling a zero-flag run uses, not
 at greedy"). Reopen with a pause controller that reads acceptance under sampling, or a
 head that accepts more under sampling, graded on a sampled reading, thinking on and
-off, that holds the owner's rule over the wide set. The heading's "all three" is the count as
+off, that holds the owner's rule over the wide set. A second drafter for this checkpoint,
+RadixArk's DFlash2, was measured on llama.cpp and retired without xwen code: per
+position it accepts about as often as the MTP head and each round costs more
+([record](docs/records/qwen4-35b-dflash2-evaluation.md)). The heading's "all three" is the count as
 of 2026-08-15. `--no-draft` opts out; a zero-flag run fetches
 and loads the checkpoint's own sidecar. **Except on the 35B-A3B as of 2026-09-06**, where
 the default is off: its drafted arm now reads below plain at every length (-8% at 1k

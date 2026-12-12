@@ -296,13 +296,21 @@ and the indexer's score as one kernel. Neither was promoted. Each one's next ste
 measurement of a few minutes that decides whether there is a lever, and the Front is
 full at ten with nothing on it that either would outrank before that measurement.]
 
+[Amended 2026-12-12, after DFlash2 was measured and retired (log.md "DFlash2 for
+Qwen4-35B-A3B measured on llama.cpp and retired"): the item at 2 left by the retired
+exit, to the archive under "Retired: Drafting". It failed the rule it stated, on both
+legs. The pause controller moves up to 2 and everything below it moves up one. The
+vacated place goes to the sparse gate for Qwen4-35B-A3B, at 7: it is the one waiting
+item with a measured gain and a next step of minutes, and it ranks below the Flash-Next
+chunk because that gain is on the default checkpoint. The Front is ten.]
+
 1. **Drafting reads below plain on the 35B-A3B after the router gemv** (Drafting, measured): the default path of the 35B loses 8% at 1k tokens deepening to 37% at 16k, and 4% on a 256-token code prompt, in two independent measurements; the retune sweep either refits `p_min`/depth or flips the default off, and either way is worth more than any entry below
-2. **DFlash2 as a second drafter for Qwen4-35B-A3B: phase 0b, its acceptance on llama.cpp** (Drafting, unpriced): the owner approved evaluating it after MTP; outside figures put it level with MTP on Apple hardware (1.54-1.60x against 1.55x) and a cycle model with the verify costs measured here says 1.47x against 1.46x on code, so an hour of llama-server on the pinned checkout decides whether any xwen code is written; it needs a GGUF first, and two owner decisions on where that comes from
-3. **The auto-pause controller pauses rounds that pay** (Drafting, measured): on Qwen3.8-27B margin 0 over the shipped 1.0 reads +6.9% on chat and -0.9% on code, and its code prompt reads +21 to +23% over plain with 129 of 171 rounds paused where perf-state records +44%; Qwen4-35B-A3B was moved to margin 0 instead of fixed, three of its prompts are 2 to 4 points faster with the controller on, and under sampling margin 0 lets a prompt lose 14.5% with no round paused while margin 1.0 holds the loss to 4% and gives up 4 to 8 points where drafting pays, which is what took its default away
-4. **Threadgroup-count-against-bytes audit of every decode dispatch** (Decode performance, unpriced): the instrument that would have found the router gemv (+10.3% on the 35B, +4.8% on Flash-Next); occupancy is the third decode cost class and nothing else names the next lever
-5. **Hyper-connection carrier: 672 dispatches/token (35% of all launches), the largest population** (Decode performance, measured): (e) the 8-token decode tail after a ragged prefill read 47.9-52.1 tok/s fused against 55.4-57.6 split, all nine pairs, no valid recheck: a possible ~10% regression on the default path; (a) is a further -96 dispatches, +2%
-6. **Expert gemm efficiency: 14-43% of wall, bracketed by two in-situ A/Bs** (Prefill performance, measured): prefill runs at ~45% of its ~2500 tok/s gemm-only ceiling and 38% of its wall is unpriced; pricing it is an hour and decides the second prefill lever
-7. **Flash-Next at a 4096-token prefill chunk below 16,384 tokens** (Prefill performance, measured): +7.2 to +10.7% of prefill at 3851 tokens on the default checkpoint, all six wide runs ahead and no valid quad, for 5.1 GB more peak; a quiet session with the swap watched settles it and the 16k row, and the change is one registry arm
+2. **The auto-pause controller pauses rounds that pay** (Drafting, measured): on Qwen3.8-27B margin 0 over the shipped 1.0 reads +6.9% on chat and -0.9% on code, and its code prompt reads +21 to +23% over plain with 129 of 171 rounds paused where perf-state records +44%; Qwen4-35B-A3B was moved to margin 0 instead of fixed, three of its prompts are 2 to 4 points faster with the controller on, and under sampling margin 0 lets a prompt lose 14.5% with no round paused while margin 1.0 holds the loss to 4% and gives up 4 to 8 points where drafting pays, which is what took its default away
+3. **Threadgroup-count-against-bytes audit of every decode dispatch** (Decode performance, unpriced): the instrument that would have found the router gemv (+10.3% on the 35B, +4.8% on Flash-Next); occupancy is the third decode cost class and nothing else names the next lever
+4. **Hyper-connection carrier: 672 dispatches/token (35% of all launches), the largest population** (Decode performance, measured): (e) the 8-token decode tail after a ragged prefill read 47.9-52.1 tok/s fused against 55.4-57.6 split, all nine pairs, no valid recheck: a possible ~10% regression on the default path; (a) is a further -96 dispatches, +2%
+5. **Expert gemm efficiency: 14-43% of wall, bracketed by two in-situ A/Bs** (Prefill performance, measured): prefill runs at ~45% of its ~2500 tok/s gemm-only ceiling and 38% of its wall is unpriced; pricing it is an hour and decides the second prefill lever
+6. **Flash-Next at a 4096-token prefill chunk below 16,384 tokens** (Prefill performance, measured): +7.2 to +10.7% of prefill at 3851 tokens on the default checkpoint, all six wide runs ahead and no valid quad, for 5.1 GB more peak; a quiet session with the swap watched settles it and the 16k row, and the change is one registry arm
+7. **The Mask/Sparse gate at 49,152 keys is too low for Qwen4-35B-A3B** (Prefill performance, measured): the mask route everywhere is 10% faster over 32.8k to 65.5k in three adjacent pairs, 6 to 7% of the 1768 tok/s prefill at 65k, for 4 to 6 GB less peak; an ABBA of a few minutes settles the unexplained slower decode after such a prefill, and the change is a per-checkpoint gate
 8. **Reduce candle's CPU-side locking per dispatch** (Research candidates, measured): 1740 dispatches x 2.4 us is ~4.2 ms of a 19-21 ms token and it attacks the floor every fusion here buys against; the first step is a cheap CPU-vs-wall read
 9. **The 3.6 and 3.8 graphs still prefill attention on candle's steel kernel with a materialized mask** (Prefill performance, measured): attention is 77-81% of the 35B's 128k prefill (156-161 s of 200) on steel, and the head-256 tensor kernel that replaces it shipped for the qwen4exp checkpoints at +10% to +33% of prefill; opening it is one predicate plus the parity gate with the 3.6 files cached
 10. **A time-per-image figure for Qwen-Image 2.1** (Image generation, small): perf-state.md has the section and no figure, every timing so far being low power mode on an unpinned build; the owner is rendering with the model, the direct-conv arm it waited on landed in 1e028be, and an hour with a pinned binary settles how much of the 5.3-6.1 s a step at 1024x1024 is the power mode
@@ -833,31 +841,6 @@ full at ten with nothing on it that either would outrank before that measurement
   regression was measured end to end, not attributed — so measure before and after
   rather than assuming this is all of it.
   From: Deferred from the MTP drafting arc (2026-08-15, stages B and C).
-
-- [ ] [unpriced] **DFlash2 as a second drafter for Qwen4-35B-A3B: phase 0b, its acceptance on llama.cpp
-  before any xwen code.** The owner approved evaluating it after MTP. It is
-  `RadixArk/Qwen4-35B-A3B-Dflash2`, Apache-2.0, a 790 MB block drafter of five causal
-  layers that proposes seven tokens a forward; ggml-org ships no GGUF of it. No figure
-  for it exists on this machine. Outside: 1.54-1.60x plain on an M3 Ultra under oMLX
-  against 1.55x for MTP, and a "2x on M5 Max" that divides across two builds and is not
-  established. A cycle model with the verify costs measured here gives 1.47x on short
-  code against MTP's 1.46x, so the expectation is parity and this step exists to test
-  it cheaply.
-  Phase 0a, prerequisite: a BF16 GGUF checked byte for byte against the safetensors, no
-  GPU. Two owner decisions gate it: the file's source, "ggml throughout" covering the
-  MTP sidecar and no ggml-org file existing here, and whether a Python conversion is
-  acceptable. Phase 0b: about an hour of GPU, `llama-server` from
-  `reference/llama.cpp-qwen4` with `-md <drafter>.gguf --spec-type draft-dflash2
-  --spec-draft-n-max 7`, `p_min` 0, greedy, over the replay fixtures and the wide
-  prompts; read accepted length and per-position acceptance from the log. Stop unless
-  the cycle model fed with that acceptance beats MTP's paired code reading by 10%.
-  Risks: llama.cpp taps the carrier mean where SGLang and oMLX tap the next layer's
-  input, so 0b may understate the drafter; the 6 to 8-row verify cost is extrapolated;
-  and the wide prompts are not in the tree.
-  2026-12-12, later: phase 0b reads acceptance at the default sampling as well as greedy.
-  MTP's default was decided on greedy runs and reverted the same day.
-  [Record](docs/records/qwen4-35b-mtp-drafting.md), "DFlash2, mapped and not started".
-  From: Qwen4-35B-A3B MTP drafting (2026-12-12).
 
 - [ ] [measured] **The auto-pause controller pauses rounds that pay, on Qwen3.8-27B at its default and on
   Qwen4-35B-A3B at margin 1.0.** This is the controller's decisions; its instrumentation

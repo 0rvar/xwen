@@ -418,6 +418,31 @@ and the opt-in margin stays 0. Reopen with a pause controller that reads accepta
 under sampling, or a head that accepts more under sampling (2026-12-12;
 [record](../records/qwen4-35b-mtp-drafting.md), "The default-on flip and its revert").
 
+**DFlash2 is not ported for Qwen4-35B-A3B: with the trained taps it still does not beat the MTP head on this machine.**
+`RadixArk/Qwen4-35B-A3B-Dflash2` was measured on the pinned llama.cpp (aace1f5) before
+any xwen code, with a third-party BF16 GGUF checked tensor for tensor against RadixArk's
+safetensors, under a rule fixed before the first run: the modelled xwen speed at least
+10% above MTP's measured code reading, and at or above plain at the default sampling
+with thinking on. One run per arm, no ABBA, `pmset -g` reading `lowpowermode         2`.
+Two things are refuted, each with its evidence. First, llama.cpp's tap form at this pin
+is not the trained one: it feeds the drafter the mean of the four carrier streams
+(`src/models/qwen4exp.cpp:344-356`) where SGLang and oMLX feed the next layer's mixed
+attention input after PLE, and a 15-line hook that feeds the latter, bit-identical to
+the pin with the hook off, lifts accepted tokens a round at depth 7 from 1.9-2.5 to
+2.2-3.6 and the first position's acceptance from 50-63% to 59-82%. Second, with the
+right taps this checkpoint still does not beat MTP on this machine under the cycle
+model: greedy code models at 1.21, 1.05 and 1.07 times plain against 1.26, 1.17 and 1.25
+needed, sampled thinking at 0.94, 1.00 and 0.98 against 1.00, and model against model
+it reads 0.85 to 0.97 of MTP in every class at every verify cost tried. Per position it
+is about as accurate as the MTP head and each round costs more, so the best depth stays
+at 2 or 3, where a chain is as good. The model itself reads 5 to 10% optimistic against
+xwen's measured MTP. What is only retired is the drafter family: xwen's own draft
+forward plus tap sync was never measured (0.49 of a plain step, inferred from bytes),
+nor a verify of 6 to 8 rows. Reopen on xwen's DFlash2 draft plus sync measured at 0.40
+of a plain step or less, on a DFlash2 checkpoint whose per-position acceptance beats
+MTP's on this model, or on a verify path whose marginal row cost changes the best depth
+(2026-12-12; [record](../records/qwen4-35b-dflash2-evaluation.md)).
+
 **A Qwen4 verify span runs attention row by row, and every other block stays batched.**
 A forward of 2 to 8 rows under the checkpoint armed for exactly that span runs each QSA
 layer and its indexer through the one-token decode path. On the prefill route a 2-row
