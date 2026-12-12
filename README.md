@@ -256,9 +256,10 @@ It decodes plain by default. ggml-org's MTP head is wired since 2026-12-12 and
 `--draft official` attaches it ("Speculative decoding" below). Plain decode is 87.9
 tok/s at a 596-token context and 82.8 at 3851, and prefill 3853 tok/s at 3851 tokens.
 Drafted and greedy (`--temp 0`) it reads 98.8 on a short code prompt and 107.0 on a
-short chat prompt, +10.6% and +19.6% over plain in the same rounds; at the default
-sampling it reads from -14.5% to +6.7% on the four prompts measured so far, which is why
-it is not the default (2026-12-12, `pmset -g` reading `lowpowermode 2`;
+short chat prompt, +10.6% and +19.6% over plain in the same rounds. At the default
+sampling it pays on code with thinking off (+12 to +29% on four short prompts) and
+reads below plain on most thinking prompts (twelve of seventeen, -14.5% at the lowest),
+which is why it is not the default (2026-12-12, `pmset -g` reading `lowpowermode 2`;
 `docs/perf-state.md` has the rest).
 
 **One entry is not a language model at all** (2026-09-07): the Z-Image-Turbo diffusion
@@ -556,9 +557,12 @@ auto-pause. It was on by default for one commit on 2026-12-12 and reverted the s
 Greedy, over twenty prompts of code and chat from 60 to 20,000 tokens, it read at or
 above plain on every one with a steady plain pair, from +0.6% on short chat to +22% on
 short code (two paired rounds, 256 tokens, `lowpowermode 2`, shared machine). But a run
-without flags samples, and at the default sampling the first four prompts measured read
--14.5%, -2.7%, +3.8% and +6.7% against plain, median of three seeds, with acceptance 5
-to 12 points lower and nothing pausing a run that loses. With the flag, the
+without flags samples. At the default sampling with thinking on it reads below plain
+on twelve of seventeen prompts, from -14.5% to +15.9%, with 48 to 79% of drafted tokens
+accepted. With thinking off, code still pays (+11.9 to +29.2% on four short prompts)
+and chat reads +3.0%, -7.9% and -9.7%. So it pays under greedy decoding and on code
+without thinking. `--draft-pause-margin 1.0` holds the loss on the other
+prompts to about 4% and costs 4 to 8 points where drafting pays. With the flag, the
 CLI fetches the sidecar on first use, and `xwen serve` fetches it at startup when this
 checkpoint is the served one and never inside a request. Its head keeps no cache image,
 so on serve a conversation that rewinds or is paged out decodes plain from there until
@@ -606,7 +610,8 @@ one server loads whichever checkpoint a request names, an explicit value pins on
 for every checkpoint it serves; leave them unset to give each its own.
 `--draft-pause-margin` is per checkpoint as of 2026-12-12: 1.0, and 0 on Qwen4-35B-A3B,
 where pausing measured slower than never pausing on greedy runs
-(`Model::draft_pause_margin_default`); under sampling that fit is open.
+(`Model::draft_pause_margin_default`). Under sampling 1.0 loses less where drafting
+loses and gains less where it pays, and the registry value stays 0.
 Unset, it resolves per checkpoint; a given value pins one margin for every checkpoint a
 server loads. `--draft-ctx` defaults to 8192 positions, and to the whole usable context
 on Qwen4-35B-A3B. `bun scripts/retune-draft.ts` re-fits

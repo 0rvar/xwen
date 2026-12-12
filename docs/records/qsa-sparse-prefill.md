@@ -36,6 +36,14 @@ the base shape), and the 35B's delta replicated. The indexer's own work (scoring
 selection, mask) reads at or below the noise floor — one of its two samples came in
 under base.
 
+2026-12-12, corrected: that is a reading of the duplicate-dispatch probe, and a probe
+delta of about zero is a lower bound and not a price. The indexer chain does not depend
+on the layer's own projections, so a duplicate overlaps them. On Qwen4-35B-A3B at 131k
+the same probe read +1.6 s for the score where the serialized stage profile charges the
+indexer 36 s of a 185 s profiled prefill; its share is between 8 and 40% there and was
+not settled ([record](qwen4-35b-high-context-cost.md), "Three readings of the attention
+against indexer split").
+
 So half of a 128k Flash-Next prefill is the 12 sparse layers running dense attention
 over 131k columns per query, of which the mask then keeps 2048: about 20 s per layer,
 the same class as the 35B's 16 s per dense layer. The selection was buying correctness

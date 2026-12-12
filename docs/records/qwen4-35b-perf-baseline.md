@@ -274,6 +274,14 @@ and 1214 tok/s; `XWEN_PREFILL_CHUNK=2048` 1216 (first run 1169); `XWEN_PREFILL_C
 taper costs nothing measurable at 64k.** The default and a pinned 2048 read the same rate
 and the same 15 GB footprint, and a pinned 1024 is 7% slower for 3 GB less.
 
+2026-12-12, corrected: there was no taper in these runs. At 0cd7a8b `generate` walked
+the prompt as `tokens.chunks(self.model.prefill_chunk())`, a constant 2048 on this
+architecture, and the tapering `prefill_chunk_at` was on the resume path only. The
+default and the pinned 2048 were the same walk, so their equal rates say nothing about a
+taper, and the pinned 1024 was 1024 from the first token. Rows 11 of the lever table and
+the "buys nothing" bullet below rest on the same comparison for their taper half
+([record](qwen4-35b-high-context-cost.md), "Refuted").
+
 ## Levers, ranked
 
 Decode prices are against 13.07 ms (76.5 tok/s) and prefill against 1.387 s (2776

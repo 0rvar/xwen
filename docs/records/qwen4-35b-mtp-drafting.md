@@ -418,8 +418,9 @@ thinking on is temperature 1.0, top-p 0.95, top-k 20. A paired reading there, on
 build of 5083d9c: plain against the default drafted arm with no sampling flag passed,
 seeds 1 to 3, one ABBA quad a seed, 256 tokens, `pmset -g` reading
 ` lowpowermode         2`. A seed is valid when its two plain runs are within 3% and every run decoded 256
-tokens. The table is PARTIAL: four of the twenty prompts, thinking on. The other sixteen,
-the thinking-off pass and a margin-1.0 arm were still running when this was written.
+tokens. This first pass is the four short code prompts, thinking on, at margin 0 only. The
+second pass below covers the other sixteen prompts, a thinking-off pass and a margin-1.0
+arm.
 
 | Prompt | Sampled, valid seeds | Sampled median | Sampled accepted of drafted | Greedy, rounds 1 and 2 | Greedy accepted of drafted |
 | --- | --- | --- | --- | --- | --- |
@@ -437,13 +438,90 @@ its third seed takes 111, and no run paused a round, the margin being 0. So the 
 finding above is half of the picture. On greedy runs the controller pauses rounds that
 pay, and under sampling, with it off, nothing stops a run that loses on every round.
 
-The revert leaves the pause margin at 0 for this checkpoint, which is now what an
-opt-in run gets. It is fitted on greedy runs only. Whether 1.0 does better under
-sampling is the arm still running.
+### The second pass: three arms, both thinking modes
 
-What would reopen the default: a reading at the default sampling, thinking on and off,
-in which every valid prompt of the wide set is at or above plain. That most likely
-needs the pause controller item first.
+Same pinned build of 5083d9c, `--draft official`, no sampling flag, 256 tokens,
+`pmset -g` reading ` lowpowermode         2`. Three arms, two runs of each a seed: plain, drafted at
+pause margin 0 (the registry value) and drafted at margin 1.0. Thinking on samples at
+1.0 / 0.95 / 20 and covers the sixteen prompts the first pass left: the medium and the
+short chat prompts on seeds 1 and 2, the four long prompts on seed 1. Thinking off
+samples at 0.7 / 0.80 / 20 with presence penalty 1.5 and covers the eight short prompts
+on seed 1. A seed is valid as before; a prompt's figure is the median of its valid
+seeds, and acceptance and paused rounds are summed over the seeds and both runs.
+
+| Mode | Prompt | Margin 0, seeds | Margin 0 | Margin 1.0, seeds | Margin 1.0 | Accepted of drafted, margin 0 | Accepted of drafted, margin 1.0 | Paused rounds, margin 1.0 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| think | s-chat-explain | -6.4%, -11.9% | -9.1% | -3.7%, -2.1% | -2.9% | 498 of 900, 55% | 104 of 204, 51% | 822 of 916 |
+| think | s-chat-howto | -0.3%, -2.3% | -1.3% | -4.6%, -2.5% | -3.5% | 570 of 982, 58% | 88 of 170, 52% | 850 of 934 |
+| think | s-chat-open | -5.9%, -20.3% | -13.1% | -4.6%, -2.9% | -3.8% | 468 of 974, 48% | 86 of 178, 48% | 848 of 934 |
+| think | s-chat-summary | none | invalid | none | invalid | 314 of 434, 72% | 190 of 270, 70% | 182 of 288 |
+| think | m-chat-explain | -8.7%, -7.7% | -8.2% | -1.5%, -1.4% | -1.4% | 564 of 996, 57% | 178 of 288, 62% | 726 of 842 |
+| think | m-chat-howto | +2.4%, -4.1% | -0.9% | +2.7%, +0.2% | +1.4% | 604 of 922, 66% | 288 of 402, 72% | 565 of 733 |
+| think | m-chat-open | +1.9%, +7.3% | +4.6% | -2.7%, -1.2% | -2.0% | 640 of 936, 68% | 202 of 321, 63% | 678 of 820 |
+| think | m-chat-summary | -0.1%, +3.1% | +1.5% | -2.0%, +7.8% | +2.9% | 620 of 950, 65% | 286 of 388, 74% | 568 of 734 |
+| think | m-code-bugfix | -5.0%, -3.5% | -4.3% | +0.2%, -4.4% | -2.1% | 558 of 846, 66% | 222 of 349, 64% | 629 of 798 |
+| think | m-code-complete | +18.1%, +13.7% | +15.9% | +18.5%, +6.1% | +12.3% | 684 of 864, 79% | 440 of 508, 87% | 384 of 584 |
+| think | m-code-rust | -9.0%, -2.8% | -5.9% | +3.1%, -4.5% | -0.7% | 564 of 918, 61% | 182 of 276, 66% | 728 of 840 |
+| think | m-code-ts | -10.6%, -6.3% | -8.5% | -1.5%, -0.1% | -0.8% | 542 of 906, 60% | 144 of 186, 77% | 776 of 876 |
+| think | l-chat-explain | none | invalid | none | invalid | 304 of 478, 64% | 64 of 92, 70% | 404 of 446 |
+| think | l-chat-summary | -0.3% | -0.3% | +5.1% | +5.1% | 316 of 484, 65% | 107 of 157, 68% | 341 of 403 |
+| think | l-code-rust | -0.1% | -0.1% | +2.2% | +2.2% | 316 of 450, 70% | 172 of 236, 73% | 246 of 339 |
+| think | l-code-ts | none | invalid | none | invalid | 254 of 440, 58% | 34 of 48, 71% | 454 of 476 |
+| no think | s-chat-explain | +3.0% | +3.0% | +0.3% | +0.3% | 288 of 436, 66% | 106 of 164, 65% | 334 of 404 |
+| no think | s-chat-howto | -7.9% | -7.9% | -0.6% | -0.6% | 272 of 570, 48% | 78 of 132, 59% | 378 of 432 |
+| no think | s-chat-open | -9.7% | -9.7% | -3.7% | -3.7% | 260 of 526, 49% | 28 of 56, 50% | 454 of 482 |
+| no think | s-chat-summary | none | invalid | none | invalid | 94 of 156, 60% | 53 of 94, 56% | 58 of 98 |
+| no think | s-code-bugfix | +16.9% | +16.9% | +9.0% | +9.0% | 332 of 450, 74% | 187 of 235, 80% | 223 of 324 |
+| no think | s-code-complete | +29.2% | +29.2% | +16.4% | +16.4% | 354 of 428, 83% | 224 of 268, 84% | 184 of 286 |
+| no think | s-code-rust | +21.2% | +21.2% | +10.1% | +10.1% | 334 of 436, 77% | 200 of 261, 77% | 201 of 311 |
+| no think | s-code-ts | +11.9% | +11.9% | +8.5% | +8.5% | 314 of 452, 69% | 172 of 224, 77% | 246 of 338 |
+
+The invalid ones: `s-chat-summary` ended short in both modes (75 to 162 tokens, the
+prompt the wide set already flags), and `l-chat-explain` and `l-code-ts` had plain
+runs 3.3% and 6.3% apart on their one seed. Their excluded readings were -7.2% and
+-16.1% at margin 0 and -2.6% and -3.4% at margin 1.0.
+
+By class, median over the valid prompts and the worst prompt:
+
+| Class | Prompts | Margin 0 median | Margin 0 worst | Margin 1.0 median | Margin 1.0 worst |
+| --- | --- | --- | --- | --- | --- |
+| think, short chat | 3 | -9.1% | s-chat-open -13.1% | -3.5% | s-chat-open -3.8% |
+| think, medium chat | 4 | +0.3% | m-chat-explain -8.2% | -0.0% | m-chat-open -2.0% |
+| think, medium code | 4 | -5.1% | m-code-ts -8.5% | -0.7% | m-code-bugfix -2.1% |
+| think, long chat | 1 | -0.3% | | +5.1% | |
+| think, long code | 1 | -0.1% | | +2.2% | |
+| no think, short chat | 3 | -7.9% | s-chat-open -9.7% | -0.6% | s-chat-open -3.7% |
+| no think, short code | 4 | +19.0% | s-code-ts +11.9% | +9.5% | s-code-ts +8.5% |
+
+Thinking on, 13 valid prompts of 16. Margin 0 is below plain on 10 of them, -13.1% at
+the lowest, and margin 1.0 on 8, -3.8% at the lowest. The median over all thirteen is
+-1.3% at margin 0 and -0.8% at margin 1.0. On the ten prompts where margin 0 loses
+(median -5.1%) margin 1.0 reads a median of -1.1%. On the three where margin 0 pays
+(median +4.6%) margin 1.0 reads +2.9%, a median 3.7 points lower. Accepted over drafted
+at margin 0 runs from 48 to 79%, and only `m-code-complete` is above 70%; it is also
+the only thinking prompt that pays clearly, +15.9%. At margin 1.0 the controller pauses
+66 to 91% of rounds.
+
+Thinking off, 7 valid prompts of 8, one seed. Code pays at both margins: the four code
+prompts read +11.9 to +29.2% at margin 0 and +8.5 to +16.4% at margin 1.0. Chat does
+not: +3.0%, -7.9% and -9.7% at margin 0, and +0.3%, -0.6% and -3.7% at margin 1.0. On
+the five prompts where margin 0 pays, margin 1.0 is a median 7.8 points lower, 12.9 at
+the most.
+
+With the first pass, thinking on is seventeen valid prompts, and margin 0 is below
+plain on twelve of them.
+
+What it says. Drafting on this checkpoint pays under greedy decoding and on
+non-thinking code. It loses on sampled thinking text at either margin. Margin 1.0
+bounds the loss at about 4% (-3.8% and -3.7% at the lowest in the two modes) and gives
+up 3.7 to 7.8 points where drafting pays. Neither margin meets the owner's rule, so the
+default stays off. The opt-in margin stays 0: a run that asks for the drafter is most
+likely a greedy or a non-thinking code run, which is where margin 0 is ahead.
+
+What would reopen the default: a pause controller that reads acceptance under sampling
+and stops a run that loses without pausing one that pays, or a head that accepts more
+under sampling. Either one is then graded at the default sampling, thinking on and off,
+with every valid prompt of the wide set at or above plain.
 
 ## Absolute figures
 
@@ -606,6 +684,9 @@ The review rounds changed code in these places:
 - Drafting at the default sampling, until after the flip. The wide set, the retune and
   the quiet re-measure are all greedy, and the equivalence gate's sampled mode grades
   text, not speed.
+- The sampled reading is thin where it is most favourable. Thinking off is one seed over
+  the eight short prompts, the long thinking prompts are one seed with two of four
+  invalid, and no sampled run was longer than 256 tokens.
 
 - The equivalence gate on the 3.6 pair, and the rollback copy's footprint there. The
   files are not cached. The copy is held on that pair by mechanism and a tiny-model

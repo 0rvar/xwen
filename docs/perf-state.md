@@ -45,7 +45,7 @@ reasoning behind the choice that produced it lives in [decisions](decisions.md).
 | Flint | prefill @3654 / @38,024 | 2817-2891 / 1067-1415 tok/s (chunk 2048) | 2026-10-26, 91ef40a, shared machine | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode @596 / @3851 / @65,301 / @130,733 | 87.9 / 82.8 / 80.0 / 76.8 tok/s; supersedes the three decode rows below, which stay as the paired history; detail below, "Quiet re-measure on 88b809b" | 2026-12-12, 88b809b, quiet window | `lowpowermode         2` |
 | Qwen4-35B-A3B | prefill @596 / @880 / @3851 / @15,864 / @65,301 / @130,733 | 2678 / 3112 / 3853 / 3004 / 1768 / 1271 tok/s (chunk 4096 while the cache holds at most 16,384 tokens); supersedes the four prefill rows below | 2026-12-12, 88b809b, quiet window | `lowpowermode         2` |
-| Qwen4-35B-A3B | drafted decode, GREEDY, `--draft official` at the registry values (MTP head, p_min 0.5, depth 3, no auto-pause); off by default, and under sampling it reads -14.5% to +6.7% on four prompts, "Qwen4-35B-A3B drafted by its MTP head" below | code 98.8 tok/s (+10.6% over its own plain arm at 89.3), chat 107.0 (+19.6% over 89.5), a 4047-token code prompt 97.3 (+17.7% over 82.7), a 3678-token chat prompt 97.4 (+17.6% over 82.8) | 2026-12-12, 88b809b, quiet window, four interleaved rounds | `lowpowermode         2` |
+| Qwen4-35B-A3B | drafted decode, GREEDY, `--draft official` at the registry values (MTP head, p_min 0.5, depth 3, no auto-pause); off by default, and under sampling with thinking on it reads below plain on twelve of seventeen prompts, "Qwen4-35B-A3B drafted by its MTP head" below | code 98.8 tok/s (+10.6% over its own plain arm at 89.3), chat 107.0 (+19.6% over 89.5), a 4047-token code prompt 97.3 (+17.7% over 82.7), a 3678-token chat prompt 97.4 (+17.6% over 82.8) | 2026-12-12, 88b809b, quiet window, four interleaved rounds | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode @596 / @3851 | 85.6 / 81.1 tok/s, against 77.3 / 73.6 for 0cd7a8b in the same rounds (+10.7% / +10.2%); detail below, "Qwen4-35B-A3B, a design target with no figure yet" | 2026-12-07, 4597170 | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode since 2d8529a, RELATIVE only | +2.5% @596 and +2.3% @3851 against 4597170 by paired A/B on a shared machine; no absolute figure, the row above is the last one measured and a quiet re-measure is due | 2026-12-07, 2d8529a | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode @131,411, before the fused hc gate | 69.8 tok/s, not re-measured on 4597170 | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
@@ -693,8 +693,10 @@ How to read the rows:
   1.39 s at 3851, 8.5 s at 16k, 54 s at 64k. A cold CLI adds about 4 s of load, estimated
   by subtraction.
 - **2048 is the right prefill chunk** at 3851 tokens (512 reads 1926-2086, 1024
-  2230-2391, 4096 2439-2617), and the taper past 49,152 costs nothing measurable at 64k
-  (decisions.md "The Q8_0 head and a per-checkpoint prefill chunk are REFUTED as levers").
+  2230-2391, 4096 2439-2617). A taper past 49,152 was not measured: `generate` never
+  tapered, so the default and the pinned 2048 at 64k were one walk
+  (decisions.md "The Q8_0 head and a per-checkpoint prefill chunk are REFUTED as levers",
+  amended 2026-12-12).
 
 **Where decode stands after the fused gate.** The token reads 3.90 GB of weights now,
 the hyper-connection planes being 16-bit at decode, so the ceiling that applies is the
@@ -762,7 +764,9 @@ accumulator layout is the unpriced candidate, about 2% at 3851 by arithmetic and
 at 65k. What is left, in the baseline's order: the GDN scan 11%, hyper-connection glue
 10%, the candle f32 gemms 10% (est. +7%, behind a precision study), strided copies with
 broadcast multiplies 6% (est. +4.5%). The Mask/Sparse crossover at 49,152 keys was
-fitted on steel and is due a re-fit. The levers are in [TODO.md](../TODO.md)
+fitted on steel and is due a re-fit: measured since, the mask route everywhere is 10%
+faster over 32.8k to 65.5k, 6 to 7% of a 65k prefill
+([record](records/qwen4-35b-high-context-cost.md)). The levers are in [TODO.md](../TODO.md)
 "Prefill performance". [Record](records/qwen4-35b-prefill-attention.md), "Not taken
 now".
 
@@ -924,8 +928,7 @@ per-prompt table, the 0.3 floor and the controller readings are in
 
 At the default SAMPLING the same arm does not hold. Thinking on (1.0 / 0.95 / 20), no
 sampling flag passed, seeds 1 to 3, one ABBA quad a seed against plain, 256 tokens,
-pinned 5083d9c, ` lowpowermode         2`. PARTIAL, four prompts of twenty; the rest, the thinking-off pass
-and a margin-1.0 arm were running when this was written:
+pinned 5083d9c, ` lowpowermode         2`. The first pass, the four short code prompts at margin 0:
 
 | Prompt | Sampled, valid seeds | Sampled median | Sampled accepted | Greedy, rounds 1 and 2 | Greedy accepted |
 | --- | --- | --- | --- | --- | --- |
@@ -935,6 +938,29 @@ and a margin-1.0 arm were running when this was written:
 | s-code-bugfix | +11.2%, +6.7%, +6.6% | **+6.7%** | 71% | +22.5%, +21.8% | 76% |
 
 No round paused in any of these runs, the margin being 0.
+
+The second pass, same build and power line: plain, margin 0 and margin 1.0, two runs of
+each a seed, the other sixteen prompts thinking on (seeds 1 and 2, the long ones seed 1)
+and the eight short prompts thinking off (0.7 / 0.80 / 20, presence penalty 1.5, seed
+1). Median over the valid prompts of a class, relative to plain:
+
+| Sampled class | Valid prompts | Margin 0 median | Margin 0 worst | Margin 1.0 median | Margin 1.0 worst |
+| --- | --- | --- | --- | --- | --- |
+| think, short chat | 3 | **-9.1%** | -13.1% | -3.5% | -3.8% |
+| think, medium chat | 4 | **+0.3%** | -8.2% | -0.0% | -2.0% |
+| think, medium code | 4 | **-5.1%** | -8.5% | -0.7% | -2.1% |
+| think, long chat | 1 | **-0.3%** | | +5.1% | |
+| think, long code | 1 | **-0.1%** | | +2.2% | |
+| no think, short chat | 3 | **-7.9%** | -9.7% | -0.6% | -3.7% |
+| no think, short code | 4 | **+19.0%** | +11.9% | +9.5% | +8.5% |
+
+Thinking on, 13 valid of 16: margin 0 is below plain on 10 (median over all -1.3%),
+margin 1.0 on 8 (-0.8%), with 48 to 79% of drafted tokens accepted at margin 0 and 66
+to 91% of rounds paused at margin 1.0. Thinking off, 7 valid of 8, one seed: code pays
+at both margins and chat does not. Margin 1.0 bounds the loss at about 4% and gives up
+3.7 to 7.8 points where drafting pays. So the drafted figures above are greedy figures,
+the default stays off and the opt-in margin stays 0. The per-prompt table is in
+[the record](records/qwen4-35b-mtp-drafting.md), "The default-on flip and its revert".
 
 Flash-Next on the same binary, three rounds: plain decode 54.0 tok/s at 596 tokens
 (52.9 on 24c4069, with +1.0% paired since) and prefill 1824 tok/s at 3851 (1140 on

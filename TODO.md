@@ -283,15 +283,22 @@ files not being cached.]
 
 [Amended 2026-12-12, later still, after the default-on flip was reverted (log.md
 "Qwen4-35B-A3B drafting is off by default again"): the archived MTP item's default did
-not hold. Greedy it reads at or above plain; at the default sampling two of the first
-four prompts read below plain, -14.5% at worst, on a partial reading. No item is
+not hold. Greedy it reads at or above plain; at the default sampling with thinking on
+it reads below plain on twelve of seventeen valid prompts, -14.5% at worst, and pays
+only on code with thinking off. No item is
 reopened: what would bring the default back is the pause controller item at 3, which
 carries the sampled evidence in a dated line, and a sampled reading over the wide set.
 The Front order is unchanged and it is still ten.]
 
+[Amended 2026-12-12, after the high-context research (log.md "Qwen4-35B-A3B at high
+context"): two items entered "Prefill performance", the sparse gate for Qwen4-35B-A3B
+and the indexer's score as one kernel. Neither was promoted. Each one's next step is a
+measurement of a few minutes that decides whether there is a lever, and the Front is
+full at ten with nothing on it that either would outrank before that measurement.]
+
 1. **Drafting reads below plain on the 35B-A3B after the router gemv** (Drafting, measured): the default path of the 35B loses 8% at 1k tokens deepening to 37% at 16k, and 4% on a 256-token code prompt, in two independent measurements; the retune sweep either refits `p_min`/depth or flips the default off, and either way is worth more than any entry below
 2. **DFlash2 as a second drafter for Qwen4-35B-A3B: phase 0b, its acceptance on llama.cpp** (Drafting, unpriced): the owner approved evaluating it after MTP; outside figures put it level with MTP on Apple hardware (1.54-1.60x against 1.55x) and a cycle model with the verify costs measured here says 1.47x against 1.46x on code, so an hour of llama-server on the pinned checkout decides whether any xwen code is written; it needs a GGUF first, and two owner decisions on where that comes from
-3. **The auto-pause controller pauses rounds that pay** (Drafting, measured): on Qwen3.8-27B margin 0 over the shipped 1.0 reads +6.9% on chat and -0.9% on code, and its code prompt reads +21 to +23% over plain with 129 of 171 rounds paused where perf-state records +44%; Qwen4-35B-A3B was moved to margin 0 instead of fixed, three of its prompts are 2 to 4 points faster with the controller on, and under sampling margin 0 lets a prompt lose 14.5% with no round paused, which is what took its default away
+3. **The auto-pause controller pauses rounds that pay** (Drafting, measured): on Qwen3.8-27B margin 0 over the shipped 1.0 reads +6.9% on chat and -0.9% on code, and its code prompt reads +21 to +23% over plain with 129 of 171 rounds paused where perf-state records +44%; Qwen4-35B-A3B was moved to margin 0 instead of fixed, three of its prompts are 2 to 4 points faster with the controller on, and under sampling margin 0 lets a prompt lose 14.5% with no round paused while margin 1.0 holds the loss to 4% and gives up 4 to 8 points where drafting pays, which is what took its default away
 4. **Threadgroup-count-against-bytes audit of every decode dispatch** (Decode performance, unpriced): the instrument that would have found the router gemv (+10.3% on the 35B, +4.8% on Flash-Next); occupancy is the third decode cost class and nothing else names the next lever
 5. **Hyper-connection carrier: 672 dispatches/token (35% of all launches), the largest population** (Decode performance, measured): (e) the 8-token decode tail after a ragged prefill read 47.9-52.1 tok/s fused against 55.4-57.6 split, all nine pairs, no valid recheck: a possible ~10% regression on the default path; (a) is a further -96 dispatches, +2%
 6. **Expert gemm efficiency: 14-43% of wall, bracketed by two in-situ A/Bs** (Prefill performance, measured): prefill runs at ~45% of its ~2500 tok/s gemm-only ceiling and 38% of its wall is unpriced; pricing it is an hour and decides the second prefill lever
@@ -443,6 +450,10 @@ The Front order is unchanged and it is still ten.]
    DEMOTED from the Front 2026-09-07 to make room for the Z-Image arc. Kept, not
    retired: ~+4% at every context past 2048 tokens is still the largest of the three
    demoted gains, and it is the one to promote back first.
+   2026-12-12: on Qwen4-35B-A3B the above-budget decode cost grows 0.94 ms a token from
+   3851 to 131k, the indexer's score and its one-threadgroup select; a select over
+   several threadgroups is priced by arithmetic only, so it stays a candidate here.
+   [Record](docs/records/qwen4-35b-high-context-cost.md), "Not taken now".
   From: Flash-Next perf ledger, re-ranked from the measured budgets (2026-09-05, step 4).
 
 - [ ] [small] **PLE decode tail on device** (P3 (5)(b)): 0.13 ms of host work against one more
@@ -501,6 +512,49 @@ The Front order is unchanged and it is still ten.]
   Promoted from the item «Decode on Flash-Next steps down ~11 ms/token the moment the context crosses the 2048-token QSA budget, then slopes gently» on 2026-09-06; dated 2026-08-30 there.
 
 ## Prefill performance
+
+- [ ] [measured] **The Mask/Sparse gate at 49,152 keys is too low for Qwen4-35B-A3B.**
+  `QSA_SPARSE_MIN_KV_DEFAULT` is Flash-Next's fit from when attention ran on steel. On
+  this checkpoint, with `XWEN_QSA_SPARSE_MIN_KV` raised so the mask route runs
+  everywhere, the 32.8k to 65.5k stretch of a prefill takes 10% less time in three
+  adjacent pairs (22.7, 22.3 and 27.2 s against 25.3, 24.8 and 30.3), which is 6 to 7%
+  of a 65k prefill against the 1768 tok/s row in docs/perf-state.md, and peak footprint
+  is 12 to 13 GB against 16 to 19. From 65.5k to 131k it reads level to 11% faster on
+  runs that were not adjacent. Below 32k tiles cost +41%; 32.8k to 47.8k is level.
+  Not moved yet: decode straight after a mask-everywhere prefill read slower in four of
+  four runs (69.2 to 76.0 tok/s over 8 tokens at 65k against 81 to 83, 64.9 over 64
+  tokens at 131k against 74.8 to 76.9), and the decode path is the same code.
+  Next, on a pinned binary: (1) ABBA at 65k with 192 decoded tokens, the default
+  against `XWEN_QSA_SPARSE_MIN_KV=100000000`, to confirm or dismiss the decode reading;
+  (2) ABBA at 65k and at 131k for the prefill figure; (3) a per-checkpoint gate, with
+  Flash-Next keeping its own, which was fitted to its memory. Entry: `qsa_sparse_min_kv`
+  in src/ops/mod.rs and its read in src/qwen4exp/indexer.rs. The constant also sets the
+  chunk taper's ceiling (src/config.rs), the deep-span drain (src/model.rs) and a serve
+  check, so a per-checkpoint value has those readers too. Risk: nothing above 3851
+  tokens is compared with the oracle on either route.
+  [Record](docs/records/qwen4-35b-high-context-cost.md), "The sparse gate, measured".
+  From: Qwen4-35B-A3B high-context cost (2026-12-12).
+
+- [ ] [measured] **The QSA indexer's score as one kernel, at prefill and at decode, on Qwen4-35B-A3B.**
+  The indexer writes a `[4n, B]` f32 product, its relu, three adds and a scale as
+  separate planes, then the select kernel writes the `[n, cache]` f32 mask: 6 to 7 GB of
+  traffic a QSA layer per chunk at 131k by arithmetic, for 5 ms of FLOPs. Serialized,
+  the stage is 36 s of a 185 s profiled prefill at 131k; the duplicate-dispatch probe
+  reads +1.6 s for the score. So its share of the prefill slowdown there is between 8
+  and 40%, and a fused score (the gemm with relu and the head sum as its epilogue) is
+  worth +7 to +35% of the 1271 tok/s at 131k, estimated, the probe pointing at the low
+  end. At decode the 0.94 ms a token between 3851 and 131k (82.8 to 76.8 tok/s,
+  measured) is about 90% this stage by profile; one launch for the score and a wider
+  select are estimated at +5% at 131k and +2% at 65k.
+  Next: `XWEN_DUP_STAGE=qsa_score,qsa_mask XWEN_DUP_REPS=3` at 65k against an adjacent
+  base, about three minutes, to settle the share before any kernel is written. Entry:
+  `Indexer` scoring in src/qwen4exp/indexer.rs and src/ops/qsa_select.metal.
+  Risks: the selection is bit for bit against the host reference and ties are ordinary,
+  so the head sum keeps `(h0 + h2) + (h1 + h3)` and the gemm stays f32; a half-staged
+  gemm changes which blocks are kept and is a model-math change. Flash-Next shares the
+  code and was not measured.
+  [Record](docs/records/qwen4-35b-high-context-cost.md), "What would shrink it".
+  From: Qwen4-35B-A3B high-context cost (2026-12-12).
 
 - [ ] [measured] **Flint prefill's two glue fixes: the MoE combine's geometry and the attention transposes.**
   At 3654 tokens the prefill is 1.28 s, and the serialized prices (which match the wall at
@@ -826,9 +880,9 @@ The Front order is unchanged and it is still ten.]
   set of this arc is not in the tree and wants committing first. Risk: the 3.6 files
   are not cached, so a change to the shared controller cannot be graded on the DFlash
   checkpoints here.
-  2026-12-12, later: under the default sampling drafting loses where acceptance falls to
-  56 to 62% (-14.5% and -2.7% on two of four prompts, partial), and margin 0 cannot
-  pause it. Qwen4's default was reverted on that (236807c); this item is its way back.
+  2026-12-12, sampled, thinking on: margin 0 is below plain on 12 of 17 valid prompts
+  (-14.5%), margin 1.0 on 8 of 13 (-3.8%) while giving up 3.7 to 7.8 points where
+  drafting pays. The way back for Qwen4's default is a controller that reads acceptance.
   [Record](docs/records/qwen4-35b-mtp-drafting.md), "The pause controller".
   From: Qwen4-35B-A3B MTP drafting (2026-12-12).
 

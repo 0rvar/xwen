@@ -211,6 +211,15 @@ term was not isolated, no run having been refused, and is not part of this refut
 New evidence would be a refused prefill on this checkpoint or a rate above 2048's at
 another chunk (2026-12-07, [record](../records/qwen4-35b-perf-baseline.md)).
 
+Amended 2026-12-12: the taper half of this paragraph compared one walk with itself. At
+0cd7a8b `generate` walked the prompt in constant chunks of `prefill_chunk()` and never
+called the tapering `prefill_chunk_at`, so "the default" and "a pinned 2048" at 65,509
+tokens were the same run, and their equal rates say nothing about a taper. A
+per-checkpoint taper is therefore unmeasured on this checkpoint, not refuted; the pinned
+1024 reading (7% slower for 3 GB less) stands as a reading of 1024 throughout. The chunk
+half was already amended by the 4096-token chunk below 16,384 tokens
+([record](../records/qwen4-35b-high-context-cost.md), "Refuted").
+
 **An MTP sidecar converted from Qwen's 2026-12-07 weights exists, at unsloth and not at
 ggml-org.** `unsloth/Qwen4-35B-A3B-GGUF` re-converted on 2026-12-07 between 13:35 and
 14:07 UTC: `MTP/mtp-Qwen4-35B-A3B-{Q8_0,Q6_K,Q5_K,Q4_K,BF16}.gguf`, the Q8_0 at 2.0 GB.
@@ -393,6 +402,21 @@ partial: sixteen prompts, the thinking-off pass and a margin-1.0 arm were still 
 Reopen on a reading at the default sampling, thinking on and off, that holds the rule
 over the wide set, most likely after the pause controller item
 ([236807c](https://github.com/0rvar/xwen/commit/236807c), 2026-12-12; [record](../records/qwen4-35b-mtp-drafting.md), "The default-on flip and its revert").
+
+**The full sampled reading: Qwen4-35B-A3B drafting pays under greedy decoding and on non-thinking code, and loses on sampled thinking text at either margin.**
+This completes the amendment above, which was written on four prompts. Same pinned
+5083d9c, `--draft official`, no sampling flag, 256 tokens, plain against pause margin 0
+and margin 1.0, `pmset -g` reading ` lowpowermode         2`. Thinking on (1.0 / 0.95 / 20), 13 valid
+prompts of the other 16: margin 0 is below plain on 10, -13.1% at the lowest, and margin
+1.0 on 8, -3.8% at the lowest; the median over all thirteen is -1.3% against -0.8%, and
+48 to 79% of drafted tokens are accepted at margin 0. Thinking off (0.7 / 0.80 / 20,
+presence penalty 1.5), 7 valid of the 8 short prompts, one seed: code pays at both
+margins, a class median of +19.0% at margin 0 and +9.5% at 1.0, and chat reads -7.9% and
+-0.6% by median. Margin 1.0 bounds the loss at about 4% and gives up 3.7 to 7.8 points
+where drafting pays. Neither margin holds the owner's rule, so the default stays off,
+and the opt-in margin stays 0. Reopen with a pause controller that reads acceptance
+under sampling, or a head that accepts more under sampling (2026-12-12;
+[record](../records/qwen4-35b-mtp-drafting.md), "The default-on flip and its revert").
 
 **A Qwen4 verify span runs attention row by row, and every other block stays batched.**
 A forward of 2 to 8 rows under the checkpoint armed for exactly that span runs each QSA

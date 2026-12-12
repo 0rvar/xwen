@@ -4,6 +4,22 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-12 — Qwen4-35B-A3B at high context: all of the slowdown is in the ten QSA layers, and the 2048 budget does not bound the work
+
+Research, no code. Prefill reads 3853 tok/s at 3851 tokens and 1271 at 131k, decode 87.9
+at 596 and 76.8 at 131k. Two independent reports, one measured on a pinned 88b809b
+(`pmset -g` reading ` lowpowermode         2`, shared machine) and one by reading, agree that every other
+stage is flat within 4% a token from 16k to 131k and that the indexer's budget bounds
+the keys a query attends and not the work, on either attention route. They do not agree
+on the split: attention is 60% of the 131k slowdown by profile, 92% by probe and 85% as
+Codex's remainder, the indexer 8 to 40%. Measured: the mask route everywhere is 10%
+faster than the default over 32.8k to 65.5k in three adjacent pairs, 6 to 7% of a 65k
+prefill, with a slower decode afterwards in four of four runs that is unexplained. At
+decode the 0.94 ms between 3851 and 131k is the indexer. Two ledger items, four doc
+statements corrected, and the baseline's "taper costs nothing at 64k" found to be one
+walk compared with itself.
+[Record](records/qwen4-35b-high-context-cost.md), [TODO](../TODO.md).
+
 ## 2026-12-12 — Qwen4-35B-A3B drafting is off by default again: the default-on flip was greedy-fitted and loses under sampling
 
 [236807c](https://github.com/0rvar/xwen/commit/236807c) reverts [5083d9c](https://github.com/0rvar/xwen/commit/5083d9c). The flip below was decided on greedy runs and a
@@ -15,6 +31,13 @@ The reading is partial, four prompts of twenty. `--draft official` opts in; the 
 the gate, the margin and the hub rules are unchanged. The lesson is a decision: a
 default is fitted at the sampling a zero-flag run uses.
 [Record](records/qwen4-35b-mtp-drafting.md), "The default-on flip and its revert"; [decisions](decisions.md).
+
+2026-12-12, later: the full reading. Thinking on, 13 valid prompts of the other 16:
+margin 0 below plain on 10 (-13.1% at the lowest), margin 1.0 on 8 (-3.8%), medians
+-1.3% and -0.8%. Thinking off, 7 valid short prompts, one seed: code +19.0% at margin 0
+and +9.5% at 1.0 by median, chat -7.9% and -0.6%. Drafting here pays greedy and on
+non-thinking code and loses on sampled thinking text at either margin. The default
+stays off and the opt-in margin stays 0.
 
 ## 2026-12-12 — Qwen4-35B-A3B drafts by default with its MTP head, at or above plain on every valid prompt of twenty
 

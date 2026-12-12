@@ -864,6 +864,9 @@ and the statement that the prefill ledger is closed.
 [records/qwen4-35b-prefill-round2.md](docs/records/qwen4-35b-prefill-round2.md)
 is the round that reopened it: a 4096-token prefill chunk below 16,384 tokens, the
 DeltaNet z projection issued behind the scan, and everything else priced.
+[records/qwen4-35b-high-context-cost.md](docs/records/qwen4-35b-high-context-cost.md)
+is research with no code: where prefill and decode slow down between 4k and 131k
+tokens, with every figure labelled measured, profiled, probed or estimated.
 [records/qwen4-35b-mtp-drafting.md](docs/records/qwen4-35b-mtp-drafting.md) is the
 drafting arc: the MTP head, the verify row route, the equivalence gate's two arms and
 the default.
@@ -1244,6 +1247,20 @@ Traps that are silent:
   steps decode is off the oracle's argmax on 52, prefill on 51 and llama.cpp CPU on 66.
   That is why the gate runs 256 steps a fixture and compares with a witness instead of
   a fixed cap (Verification workflow, below).
+- **The indexer's 2048-token budget bounds which keys a query attends, not the work.**
+  Prefill falls from 3853 tok/s at 3851 tokens to 1271 at 131k, and all of that growth
+  is in the ten QSA layers; everything else is flat within 4% a token from 16k to 131k
+  (profiled). The mask route tests the whole `[chunk, cache]` selection plane per head
+  before it can skip a key block, the sparse route attends the union of 32 queries'
+  selections padded to the largest tile, and the indexer writes several
+  `[chunk, cache / 4]` planes and the f32 mask. Attention is 60 to 92% of the slowdown
+  at 131k and the indexer 8 to 40%; the bracket is a serialized profile against a probe
+  and was not closed. At decode the 0.94 ms a token between 3851 and 131k is the
+  indexer's score and its one-threadgroup select. `QSA_SPARSE_MIN_KV_DEFAULT`, 49,152,
+  is Flash-Next's steel-era fit and too low here: the mask route everywhere is 10%
+  faster over 32.8k to 65.5k, and it is not moved because decode after such a prefill
+  read slower in four of four runs, unexplained
+  ([record](docs/records/qwen4-35b-high-context-cost.md)).
 - **The indexer above its 2048-token budget is graded on ONE fixture.** On the
   3851-token ids xwen is as close to the oracle above 2048 as below (mean KL 0.0070 and
   0.0060, where llama.cpp CPU against Metal reads 0.0161 and 0.0155), at chunks 2048,
@@ -1386,8 +1403,8 @@ and **Flash-Next 52.9 at 596 tokens** (it ships no drafter, so it decodes plain;
 defaults 98.8 on the code fixture and 107.0 on chat, +10.6% and +19.6% over plain in the
 same rounds, +17.6 to +17.7% on two 4k prompts, all GREEDY; over twenty prompts greedy it
 read at or above plain on every valid one, +0.6% at worst, relative only. Drafting is
-OFF by default there: at the default sampling the first four prompts read -14.5% to
-+6.7% by median over three seeds, a partial reading). Before that 85.6 and 81.1 (2026-12-07,
+OFF by default there: at the default sampling with thinking on it reads below plain on
+twelve of seventeen prompts, and with thinking off it pays on code alone). Before that 85.6 and 81.1 (2026-12-07,
 4597170, plain, no drafter wired; 77.3 and 73.6 for 0cd7a8b in the same rounds, the fused hyper-connection
 gate being +10.7% and +10.2%), against a bytes-only ceiling of 141-148 with the
 hyper-connection planes read as 16-bit. Those absolutes are one lever old: 2d8529a (the
@@ -1424,12 +1441,16 @@ checkpoint.** Qwen4-35B-A3B drafts with its own MTP head, `Qwen4MtpHead` in
 traps are in the Qwen4-35B-A3B section above). **It is OFF by default there, like the
 35B-A3B, and `--draft official` is the opt-in.** It was on for one commit, 5083d9c,
 reverted the same day by 236807c: the flip was decided on greedy runs, a zero-flag run
-samples, and at the default sampling two of the first four prompts read below plain
-(-14.5% at worst) with acceptance at 56 to 62% on them. **A default is fitted and gated
+samples. At the default sampling, thinking on, margin 0 reads below plain on twelve of
+seventeen valid prompts (-14.5% at the lowest) and margin 1.0 on 8 of the 13 it was run
+on (-3.8%); thinking off, code pays at both margins (+19.0% and +9.5% by median) and
+chat does not. So drafting here pays under greedy decoding and on non-thinking code,
+and neither margin makes it a default. **A default is fitted and gated
 at the sampling a zero-flag run uses, never at greedy**
 (decisions.md "A default is fitted and gated at the sampling a zero-flag run uses, not
-at greedy"). Reopen on a sampled reading, thinking on and off, that holds the owner's
-rule over the wide set. The heading's "all three" is the count as
+at greedy"). Reopen with a pause controller that reads acceptance under sampling, or a
+head that accepts more under sampling, graded on a sampled reading, thinking on and
+off, that holds the owner's rule over the wide set. The heading's "all three" is the count as
 of 2026-08-15. `--no-draft` opts out; a zero-flag run fetches
 and loads the checkpoint's own sidecar. **Except on the 35B-A3B as of 2026-09-06**, where
 the default is off: its drafted arm now reads below plain at every length (-8% at 1k
@@ -1493,8 +1514,9 @@ PER-KIND via `Model::draft_max_default()`, both in src/hub.rs; `pause_margin` st
 shared 1.0. **Amended 2026-12-12:** depth and the pause margin are per checkpoint as
 well, read from the checkpoint's drafter entry. `Model::draft_pause_margin_default()` is
 0 on Qwen4-35B-A3B, where the controller measured slower than never pausing on GREEDY
-runs, and 1.0 on every other checkpoint. That 0 is what an opt-in run gets, and under
-sampling it means nothing pauses a run that loses, so it is not a settled value; the flag and serve's `draft.pause_margin` are unset by default
+runs, and 1.0 on every other checkpoint. That 0 is what an opt-in run gets. Under
+sampling 1.0 bounds a losing run at about 4% and gives up 3.7 to 7.8 points on one that
+pays, so 0 stays, an opt-in run being most likely greedy or non-thinking code; the flag and serve's `draft.pause_margin` are unset by default
 and resolve at attach. Qwen4-35B-A3B's values are `p_min` 0.5 and depth 3. The
 controller over-pauses on Qwen3.8-27B too and was not changed (TODO.md). Values and the
 acceptance they buy are in

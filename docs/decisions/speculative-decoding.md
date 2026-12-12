@@ -417,6 +417,22 @@ is what `--draft official` gets on this checkpoint. A margin-1.0 arm under sampl
 still running when this was written, and its result decides whether 0 stays
 (decisions.md "Reverted the same day").
 
+**Under sampling a pause margin of 1.0 on Qwen4-35B-A3B bounds the loss at about 4% and gives up 3.7 to 7.8 points where drafting pays, so the opt-in margin stays 0.**
+The arm the amendment above was waiting for. Pinned 5083d9c, the default sampling, 256
+tokens, plain against margin 0 and margin 1.0, `pmset -g` reading ` lowpowermode         2`. Thinking on,
+13 valid prompts: margin 1.0 is better than margin 0 on 10 and still below plain on 8,
+-3.8% at the lowest where margin 0 reads -13.1%; on the three prompts where margin 0
+pays it is a median 3.7 points lower. Thinking off, 7 valid prompts, one seed: on the
+five where margin 0 pays, margin 1.0 is a median 7.8 points lower (+9.0% against
++16.9%), and on the two where it loses 1.0 reads -2.2% against -8.8%. At margin 1.0 the
+controller pauses 66 to 91% of rounds on the thinking prompts, so it is closer to plain
+decode than to a controller that tells a paying run from a losing one. A run that asks
+for the drafter on this checkpoint is most likely greedy or non-thinking code, where 0
+is ahead, so the registry value stays 0 and `--draft-pause-margin 1.0` is the flag for
+the other case. What would change it is in the ledger: a controller that reads
+acceptance under sampling (2026-12-12; [record](../records/qwen4-35b-mtp-drafting.md),
+"The default-on flip and its revert").
+
 **The equivalence gate is an exact arm held strictly and the batch arm held to a 0.5-logit band.**
 `XWEN_VERIFY_ROWWISE=1` forwards a verify span as one-token decode steps, which is
 bitwise plain decode, so drafted greedy text under it must be byte-identical to

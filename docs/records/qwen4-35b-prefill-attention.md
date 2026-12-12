@@ -274,10 +274,21 @@ Each with the condition that reopens it.
   one attempt, tiles forced at 16k, had no valid quad (base readings 2.2 to 3.9%
   apart; the sign was positive, +10 to +18%). Reopen on a quiet machine: an A/B at 32k
   and 49k tokens on both routes.
+  2026-12-12, corrected: it has not moved down on this checkpoint, it has moved up.
+  Measured on 88b809b, tiles cost 41% more than the mask route at 16.4k to 32.1k, the two are
+  at 32.8k to 47.8k, and the mask route is 10% faster over 32.8k to 65.5k in three
+  adjacent pairs.
+  It is a ledger item now ([record](qwen4-35b-high-context-cost.md), "The sparse gate,
+  measured").
 - **The selection plane as f16 or a bitmask.** It is 4 bytes an element of which one is
   read, and every one of the 16 query heads reads it. A bitmask would also let the
   selection route use key block 64. Estimated under 1% at 3851. Reopen if a profile at
   16k to 48k keys shows the mask read above a few percent.
+  2026-12-12, corrected: under 1% holds at 3851 and is the wrong place to price it.
+  The cost is chunk times cache times heads, and the attention row reads 40 ms a QSA
+  layer per chunk at 24k and 91 at 49k (profiled). The byte tests were not separated
+  from the arithmetic, so the gain is still unpriced
+  ([record](qwen4-35b-high-context-cost.md), "Not taken now").
 - **The oracle's accumulator layout**, 32 floats a lane on eight simdgroups with P
   passed through threadgroup memory, as the candidate for the 21-25 against 45 TFLOP/s
   gap and the only route to a non-relaxed P V. Unpriced; by arithmetic about 2% of

@@ -93,7 +93,9 @@ the mode value.
 **The profilers RANK steps; they do not PRICE them.** Both `XWEN_STACK_PROFILE`'s decode
 stages and `XWEN_GDN_PROFILE`'s whole line are sync-inflated: two figures off the GDN line
 read 2-3x high against amortized benches of the same work, and the prefill stage profiler
-reads 2.2x high. Take every headline from an unprofiled run, and price a step with an
+reads 2.2x high on a short prompt and has no single deflator on a long one: on
+Qwen4-35B-A3B it read 2.3x high on the stages that are flat with context and 1.1 to 1.2x
+on the two that grow with it, 2.6x overall at 16k and 1.64x at 131k (2026-12-12). Take every headline from an unprofiled run, and price a step with an
 amortized bench or with end-to-end tok/s. `XWEN_GDN_PROFILE`'s decode line is the sharpest
 case: it orders the steps within one run and does not time them, overstating each by
 roughly its dispatch round trip — the scan reads 3.79-7.19 ms/token there against 1.43 ms
@@ -113,6 +115,17 @@ cost.
 | unpriced | 38% of wall (projections, attention, QSA, PLE, lm_head) |
 
 Price a prefill stage with the probe, never with the profiler or an isolated bench.
+
+**A probe delta is a bound in both directions on a long prompt** (2026-12-12,
+Qwen4-35B-A3B at 131k). A copy of a stage that nothing else in the layer waits for
+overlaps idle capacity and reads free: the indexer's score duplicate added 1.6 s to a
+107 s prefill where the serialized profile charges the indexer 36 s of 185. So a delta
+of about zero is a lower bound at prefill, as it is at decode below. And a copy can
+over-read: the attention duplicate added 7.5 s over a stretch of cache whose whole
+slowdown was 3.4 s. When a zero matters, repeat the copy (`XWEN_DUP_REPS=3`), three
+copies not all fitting in idle capacity, and read the stage as a bracket between the
+probe and the profile until then
+([record](records/qwen4-35b-high-context-cost.md)).
 
 **A host round trip is priced by timing its segments, not by the probe** (`XWEN_QSA_TIMER`,
 2026-09-06). The probe cannot see time the GPU spends idle waiting on the host, which is

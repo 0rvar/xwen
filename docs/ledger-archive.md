@@ -3466,6 +3466,10 @@ blocks use of the feature; item (a) is the one with a known trigger.
 
 [Opened 2026-12-12 by the arc that wired ggml-org's MTP head for Qwen4-35B-A3B and turned drafting on by default at 5083d9c (log.md "Qwen4-35B-A3B drafts by default with its MTP head"; records/qwen4-35b-mtp-drafting.md). Nothing has closed under this title yet; its two open items are in TODO.md "Drafting".]
 
+## Qwen4-35B-A3B high-context cost (2026-12-12)
+
+[Opened 2026-12-12 by the research into where Qwen4-35B-A3B slows down between 4k and 131k tokens (log.md "Qwen4-35B-A3B at high context"; records/qwen4-35b-high-context-cost.md). Nothing has closed under this title yet; its two open items are in TODO.md "Prefill performance".]
+
 ## Retired: Image generation
 
 [Retired 2026-09-08: its basis was the profiler's buffer-pool eviction and not the f32 store. The bf16 store was built on the branch `zimage-ffn` (5e7a6ea), is bit-exact, and measured parity within 5% with an unstable sign; the f32-store gemm runs 37-45 TFLOP/s isolated, w2's own class, and bandwidth caps the lever at ~0.2 s per image (decisions.md "The bf16 SwiGLU store is REFUTED"). A half intermediate for w2 is disqualified by a measured activation max of 284,507 against f16's 65,504. Reopen if a future MPP release adds a converting cooperative-tensor store or documents the tile lane layout so a vectorized epilogue can skip the index math, or with a per-row scaled activation folded into w2's gemm, which is a different arc.]
