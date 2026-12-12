@@ -45,11 +45,12 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
+use candle_core::quantized::gguf_file::Content;
 use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::RmsNorm;
 
 use crate::attention::{AttnBlock, AttnWeights};
-use crate::config::{Arch, LayerKind, XwenConfig};
+use crate::config::{Arch, LayerKind, RopeKind, XwenConfig};
 use crate::gguf::{GgufFile, QLinear, Weights};
 use crate::kv_cache::LayerCache;
 use crate::moe::MoeBlock;
@@ -58,6 +59,7 @@ use crate::rope::Rope;
 
 use super::hc::{HcRead, hc_write};
 use super::indexer::{IndexerCache, QsaIndexer};
+use super::stack::causal_mask_has_reader;
 
 /// How the two inputs are fused. `Shipped` is the graph; the others are the
 /// wrong graphs a test brackets it with, each of which runs without an error.
@@ -87,14 +89,7 @@ pub struct Qwen4MtpHead {
     /// The sidecar's own config: 41 layers, of which the head is the last.
     cfg: XwenConfig,
     hc_count: usize,
-    /// `nextn.enorm` `[hidden]`, on the token embedding.
-    enorm: RmsNorm,
-    /// `nextn.hnorm` `[hc_count * hidden]`, one RMS over the carrier row.
-    hnorm: RmsNorm,
-    #[cfg(test)]
-    hnorm_w: Tensor,
-    /// `nextn.eh_proj` `[hidden, 2 * hidden]`, applied per stream.
-    eh_proj: QLinear,
+    input: InputFusion,
     hc_attn: HcRead,
     attn: AttnBlock,
     indexer: QsaIndexer,
@@ -126,7 +121,7 @@ impl Qwen4MtpHead {
     ) -> Result<Self> {
         ensure!(max_ctx >= 1, "the MTP head needs at least one cache slot");
         let cfg = XwenConfig::from_gguf(&gguf.content)?;
-        check_against_target(&cfg, target)?;
+        check_sidecar_file(&gguf.content, &cfg, target)?;
         let il = target.n_layer;
         let q4 = cfg
             .qwen4exp
@@ -156,11 +151,17 @@ impl Qwen4MtpHead {
         let indexer_cache = indexer.new_cache(max_ctx, device)?;
 
         Ok(Self {
-            #[cfg(test)]
-            hnorm_w: blk.dense_f32("nextn.hnorm")?,
-            enorm: norm("nextn.enorm", cfg.hidden)?,
-            hnorm: norm("nextn.hnorm", hc_count * cfg.hidden)?,
-            eh_proj: blk.qlinear("nextn.eh_proj")?,
+            input: InputFusion {
+                #[cfg(test)]
+                hnorm_w: blk.dense_f32("nextn.hnorm")?,
+                enorm: norm("nextn.enorm", cfg.hidden)?,
+                hnorm: norm("nextn.hnorm", hc_count * cfg.hidden)?,
+                eh_proj: blk.qlinear("nextn.eh_proj")?,
+                hc_count,
+                hidden: cfg.hidden,
+                #[cfg(test)]
+                eps: cfg.rms_eps,
+            },
             hc_attn: HcRead::load(&blk, "hc_attn", &cfg, true)?,
             attn: AttnBlock::new(&blk, &cfg, il, rope, attn_weights)?,
             indexer,
@@ -195,13 +196,10 @@ impl Qwen4MtpHead {
     }
 
     /// Whether the sidecar behind `content` fits `target`, from its metadata
-    /// alone: the check [`Qwen4MtpHead::load`] opens with, for a caller that
-    /// wants the answer before anything is uploaded.
-    pub fn check_sidecar(
-        content: &candle_core::quantized::gguf_file::Content,
-        target: &XwenConfig,
-    ) -> Result<()> {
-        check_against_target(&XwenConfig::from_gguf(content)?, target)
+    /// and tensor table alone: the check [`Qwen4MtpHead::load`] opens with, for
+    /// a caller that wants the answer before anything is uploaded.
+    pub fn check_sidecar(content: &Content, target: &XwenConfig) -> Result<()> {
+        check_sidecar_file(content, &XwenConfig::from_gguf(content)?, target)
     }
 
     /// Refuse a target this head was not loaded for. The load already checked
@@ -296,7 +294,15 @@ impl Qwen4MtpHead {
         // Selection first: it appends this batch's raw indexer keys, at the
         // same `pos` the K/V append below does.
         let qsa = self.indexer.select(&x, &mut self.indexer_cache, pos)?;
-        let mask = self.attn.prefill_mask(&self.cache, seq, pos)?;
+        // The causal mask has a reader only while the whole cache fits the
+        // indexer's budget, where selection is the causal prefix itself. Above
+        // it attention reads the indexer's own mask, so none is built: the
+        // trunk's rule (`causal_mask_has_reader`).
+        let mask = if causal_mask_has_reader([Some(self.indexer.budget())], pos, seq) {
+            self.attn.prefill_mask(&self.cache, seq, pos)?
+        } else {
+            None
+        };
         let out = self
             .attn
             .forward(&x, &mut self.cache, pos, mask.as_ref(), Some(&qsa))?;
@@ -312,54 +318,8 @@ impl Qwen4MtpHead {
         Ok(MtpStep { head, carrier })
     }
 
-    /// The input fusion: `eh_proj([enorm(e) ; hnorm(h)_s])` for every stream
-    /// `s`, concatenated back into a carrier row.
     fn fuse(&self, embed: &Tensor, h: &Tensor, fusion: Fusion) -> Result<Tensor> {
-        let (seq, hidden) = embed.dims2()?;
-        let (h_seq, h_width) = h.dims2()?;
-        ensure!(
-            hidden == self.cfg.hidden,
-            "fuse: the embedding is {hidden} wide, the head's hidden is {}",
-            self.cfg.hidden
-        );
-        ensure!(
-            h_width == self.carrier_width(),
-            "fuse: the hidden is {h_width} wide but the head reads the {}-wide carrier ({} \
-             streams of {}), the tensor before the tail mixer",
-            self.carrier_width(),
-            self.hc_count,
-            self.cfg.hidden
-        );
-        ensure!(
-            seq == h_seq,
-            "fuse: {seq} embedding rows but {h_seq} carrier rows"
-        );
-        let hc = self.hc_count;
-
-        let e = self.enorm.forward(embed)?; // [seq, hidden]
-        let hn = match fusion {
-            // ONE RMS over the whole row, then the streams are split apart.
-            Fusion::Shipped => self.hnorm.forward(h)?,
-            #[cfg(test)]
-            Fusion::HiddenFirst => self.hnorm.forward(h)?,
-            #[cfg(test)]
-            Fusion::PerStreamNorm => {
-                per_stream_rms(h, hc, hidden, self.cfg.rms_eps)?.broadcast_mul(&self.hnorm_w)?
-            }
-        };
-        let hn = hn.reshape((seq, hc, hidden))?;
-        // The same normed embedding beside every stream.
-        let e = e.unsqueeze(1)?.broadcast_as((seq, hc, hidden))?;
-        let cat = match fusion {
-            Fusion::Shipped => Tensor::cat(&[&e, &hn], 2)?,
-            #[cfg(test)]
-            Fusion::PerStreamNorm => Tensor::cat(&[&e, &hn], 2)?,
-            #[cfg(test)]
-            Fusion::HiddenFirst => Tensor::cat(&[&hn, &e], 2)?,
-        };
-        let cat = cat.reshape((seq * hc, 2 * hidden))?.contiguous()?;
-        let out = self.eh_proj.forward(&cat)?; // [seq * hc, hidden]
-        Ok(out.reshape((seq, hc * hidden))?.contiguous()?)
+        self.input.forward(embed, h, fusion)
     }
 
     /// Commit `seq` synced rows. `embed` is the target's embedding of the
@@ -415,6 +375,113 @@ impl Qwen4MtpHead {
     }
 }
 
+/// The head's input fusion and its weights: `eh_proj([enorm(e) ; hnorm(h)_s])`
+/// for every stream `s` of the carrier.
+struct InputFusion {
+    /// `nextn.enorm` `[hidden]`, on the token embedding.
+    enorm: RmsNorm,
+    /// `nextn.hnorm` `[hc_count * hidden]`, one RMS over the carrier row.
+    hnorm: RmsNorm,
+    #[cfg(test)]
+    hnorm_w: Tensor,
+    /// `nextn.eh_proj` `[hidden, 2 * hidden]`, applied per stream.
+    eh_proj: QLinear,
+    hc_count: usize,
+    hidden: usize,
+    /// The RMS epsilon, for the per-stream wrong graph.
+    #[cfg(test)]
+    eps: f64,
+}
+
+impl InputFusion {
+    /// The input fusion: `eh_proj([enorm(e) ; hnorm(h)_s])` for every stream
+    /// `s`, concatenated back into a carrier row.
+    fn forward(&self, embed: &Tensor, h: &Tensor, fusion: Fusion) -> Result<Tensor> {
+        let (seq, hidden) = embed.dims2()?;
+        let (h_seq, h_width) = h.dims2()?;
+        ensure!(
+            hidden == self.hidden,
+            "fuse: the embedding is {hidden} wide, the head's hidden is {}",
+            self.hidden
+        );
+        ensure!(
+            h_width == self.hc_count * self.hidden,
+            "fuse: the hidden is {h_width} wide but the head reads the {}-wide carrier ({} \
+             streams of {}), the tensor before the tail mixer",
+            self.hc_count * self.hidden,
+            self.hc_count,
+            self.hidden
+        );
+        ensure!(
+            seq == h_seq,
+            "fuse: {seq} embedding rows but {h_seq} carrier rows"
+        );
+        let hc = self.hc_count;
+
+        let e = self.enorm.forward(embed)?; // [seq, hidden]
+        let hn = match fusion {
+            // ONE RMS over the whole row, then the streams are split apart.
+            Fusion::Shipped => self.hnorm.forward(h)?,
+            #[cfg(test)]
+            Fusion::HiddenFirst => self.hnorm.forward(h)?,
+            #[cfg(test)]
+            Fusion::PerStreamNorm => {
+                per_stream_rms(h, hc, hidden, self.eps)?.broadcast_mul(&self.hnorm_w)?
+            }
+        };
+        let hn = hn.reshape((seq, hc, hidden))?;
+        // The same normed embedding beside every stream.
+        let e = e.unsqueeze(1)?.broadcast_as((seq, hc, hidden))?;
+        let cat = match fusion {
+            Fusion::Shipped => Tensor::cat(&[&e, &hn], 2)?,
+            #[cfg(test)]
+            Fusion::PerStreamNorm => Tensor::cat(&[&e, &hn], 2)?,
+            #[cfg(test)]
+            Fusion::HiddenFirst => Tensor::cat(&[&hn, &e], 2)?,
+        };
+        let cat = cat.reshape((seq * hc, 2 * hidden))?.contiguous()?;
+        let out = self.eh_proj.forward(&cat)?; // [seq * hc, hidden]
+        Ok(out.reshape((seq, hc * hidden))?.contiguous()?)
+    }
+}
+
+/// Whether the sidecar file behind `content`, whose config is `sidecar`, can
+/// serve `target`: everything [`check_against_target`] asks, plus what only
+/// the file says. It declares exactly one MTP block, as llama.cpp's graph
+/// requires, and stores that block at `blk.<target layers>` and no other block
+/// at all, which is where the head's loader reads it.
+fn check_sidecar_file(content: &Content, sidecar: &XwenConfig, target: &XwenConfig) -> Result<()> {
+    check_against_target(sidecar, target)?;
+    let key = format!("{}.nextn_predict_layers", Arch::Qwen4Exp.key());
+    let declared = content.metadata.get(&key).and_then(|v| v.to_u32().ok());
+    ensure!(
+        declared == Some(1),
+        "the MTP sidecar declares {} in {key}; the qwen4exp head is exactly one block",
+        match declared {
+            Some(n) => format!("{n} predict layers"),
+            None => "no predict-layer count".to_string(),
+        }
+    );
+    let il = target.n_layer;
+    let head = format!("blk.{il}.");
+    let stray = content
+        .tensor_infos
+        .keys()
+        .filter(|name| name.starts_with("blk.") && !name.starts_with(&head))
+        .min();
+    if let Some(stray) = stray {
+        bail!(
+            "the MTP sidecar stores {stray}, outside block {il}: the head of a {il}-layer target              is blk.{il} and the sidecar carries no other block"
+        );
+    }
+    let eh_proj = format!("{head}nextn.eh_proj.weight");
+    ensure!(
+        content.tensor_infos.contains_key(&eh_proj),
+        "the MTP sidecar has no {eh_proj}: the head of a {il}-layer target is blk.{il}"
+    );
+    Ok(())
+}
+
 /// Whether `sidecar` can serve `target`: the head appends one layer to the
 /// target's stack and reads its carrier, so every shape they share has to
 /// agree.
@@ -444,6 +511,30 @@ fn check_against_target(sidecar: &XwenConfig, target: &XwenConfig) -> Result<()>
          for a different checkpoint",
         sidecar.rms_eps,
         target.rms_eps
+    );
+    // The head builds its rope from the sidecar's own keys, and its keys sit
+    // at the target's positions, so the two ropes have to be one rope. The
+    // section key needs no comparison here: the config refuses every
+    // sectioning but the one that reduces to plain NEoX.
+    let same_rope = match (sidecar.rope(), target.rope()) {
+        (
+            RopeKind::Plain {
+                freq_base: a,
+                n_rot: x,
+            },
+            RopeKind::Plain {
+                freq_base: b,
+                n_rot: y,
+            },
+        ) => a == b && x == y,
+        (a, b) => format!("{a:?}") == format!("{b:?}"),
+    };
+    ensure!(
+        same_rope,
+        "the MTP sidecar's rope is {:?} but the target's is {:?}: this sidecar was built for a \
+         different checkpoint",
+        sidecar.rope(),
+        target.rope()
     );
     let full = (0..target.n_layer)
         .find(|l| target.layer_kind(*l) == LayerKind::Full)
@@ -506,8 +597,9 @@ fn per_stream_rms(h: &Tensor, hc: usize, hidden: usize, eps: f64) -> Result<Tens
 mod tests {
     //! The head is graded against llama.cpp at the Qwen4 pin, on dumps made by
     //! `scripts/llama-mtp-logits.cpp`, which `bun scripts/qwen4-mtp-ref.ts` runs. Every
-    //! test here is `#[ignore]`d, reads the real sidecar, and FAILS rather than
-    //! skips when the sidecar or a dump is missing.
+    //! such test is `#[ignore]`d, reads the real sidecar, and FAILS rather than
+    //! skips when the sidecar or a dump is missing. The sidecar checks and the
+    //! input fusion are graded on synthetic files and weights and run by default.
 
     use super::*;
     use crate::hub::{self, Model};
@@ -517,6 +609,12 @@ mod tests {
     /// The trajectories the oracle is dumped on: a fixture's ids followed by
     /// llama.cpp's own greedy continuation of it.
     const TRAJECTORIES: [&str; 2] = ["code-short", "text-mixed"];
+    /// The dump the tests above the indexer's budget read: 3851 tokens of
+    /// prompt text (`bun scripts/qwen4-mtp-ref.ts --ids long-4k=<ids file>`),
+    /// so 1803 positions past the 2048 the indexer keeps whole.
+    const LONG: &str = "long-4k";
+    /// The indexer's budget on this checkpoint, in tokens.
+    const BUDGET: usize = 2048;
     /// The bars a run of rows is held to against the oracle's. Read on
     /// 2026-12-08 with the oracle's own inputs: every argmax the oracle's,
     /// mean cosine 0.99999 or better and mean KL 3e-5 at worst (the text
@@ -537,8 +635,17 @@ mod tests {
         logits: Vec<f32>,
         /// Head carrier of the same rows, `[n, width]`.
         carrier: Vec<f32>,
-        /// Head logits of the second chain step from every position.
-        logits2: Vec<f32>,
+        /// Head logits of the second chain step from every position, or why
+        /// the dump has none.
+        logits2: std::result::Result<Vec<f32>, String>,
+    }
+
+    impl Reference {
+        fn logits2(&self) -> &[f32] {
+            self.logits2
+                .as_deref()
+                .unwrap_or_else(|why| panic!("{why}"))
+        }
     }
 
     fn f32_file(path: &std::path::Path) -> Vec<f32> {
@@ -547,6 +654,47 @@ mod tests {
         bytes
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect()
+    }
+
+    /// A dump's token ids and vocabulary width, without its logits.
+    fn reference_ids(name: &str) -> (Vec<u32>, usize) {
+        let dir = std::env::var_os(REF_ENV).unwrap_or_else(|| {
+            panic!("{REF_ENV} is unset: point it at the directory llama-mtp-logits wrote to")
+        });
+        let json = std::path::Path::new(&dir).join(name).with_extension("json");
+        let meta: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&json).unwrap_or_else(|e| panic!("reading {}: {e}", json.display())),
+        )
+        .unwrap();
+        let ids = meta["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_u64().unwrap() as u32)
+            .collect();
+        (ids, meta["n_vocab"].as_u64().unwrap() as usize)
+    }
+
+    /// The oracle's own chains at every position of a dump: the ids it would
+    /// draft from there.
+    fn reference_chains(name: &str) -> Vec<Vec<u32>> {
+        let dir = std::env::var_os(REF_ENV).expect("the oracle dump directory");
+        let json = std::path::Path::new(&dir).join(name).with_extension("json");
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+        meta["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                p["chain"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c["id"].as_u64().unwrap() as u32)
+                    .collect()
+            })
             .collect()
     }
 
@@ -559,28 +707,86 @@ mod tests {
         let meta: serde_json::Value =
             serde_json::from_slice(&std::fs::read(with("json")).expect("the oracle's JSON"))
                 .unwrap();
-        let ids: Vec<u32> = meta["positions"]
-            .as_array()
-            .unwrap()
+        let json = with("json");
+        let positions = meta["positions"].as_array().unwrap();
+        let ids: Vec<u32> = positions
             .iter()
             .map(|p| p["id"].as_u64().unwrap() as u32)
             .collect();
         let vocab = meta["n_vocab"].as_u64().unwrap() as usize;
         let width = meta["n_embd_out"].as_u64().unwrap() as usize;
+        let n = ids.len();
+        assert_eq!(
+            meta["n_tokens"].as_u64(),
+            Some(n as u64),
+            "{} records n_tokens {} beside {n} positions",
+            json.display(),
+            meta["n_tokens"]
+        );
+        // The depth the dump was made at decides which files are its own:
+        // `.mtp2.f32` is written only at depth 2 or more, so beside a
+        // shallower JSON it is left over from an earlier dump.
+        let depth = meta["depth"].as_u64().unwrap_or_else(|| {
+            panic!(
+                "{} records no depth, so its chain files cannot be told from an earlier dump's",
+                json.display()
+            )
+        }) as usize;
+        for (p, pos) in positions.iter().enumerate() {
+            let chain = pos["chain"].as_array().map_or(0, |c| c.len());
+            assert_eq!(
+                chain,
+                depth,
+                "{} records depth {depth} but a chain of {chain} at position {p}",
+                json.display()
+            );
+        }
+        // `bun scripts/qwen4-mtp-ref.ts` writes the ids it dumps beside the
+        // dump; a JSON on other ids is from another trajectory.
+        let ids_txt = with("ids.txt");
+        if let Ok(text) = std::fs::read_to_string(&ids_txt) {
+            let want: Vec<u32> = text
+                .split_whitespace()
+                .map(|t| t.parse().unwrap())
+                .collect();
+            assert!(
+                want == ids,
+                "{} is not the dump of {}: rerun bun scripts/qwen4-mtp-ref.ts",
+                json.display(),
+                ids_txt.display()
+            );
+        }
+        let mtp2 = with("mtp2.f32");
+        let logits2 = if depth >= 2 {
+            let v = f32_file(&mtp2);
+            assert_eq!(v.len(), n * vocab, "{} is the wrong size", mtp2.display());
+            Ok(v)
+        } else if mtp2.exists() {
+            Err(format!(
+                "{} is stale: {} records depth {depth}, and a dump that shallow writes no second \
+                 chain step; rerun bun scripts/qwen4-mtp-ref.ts with --depth 2 or more",
+                mtp2.display(),
+                json.display()
+            ))
+        } else {
+            Err(format!(
+                "{} records depth {depth}: this test needs the second chain step, so rerun bun \
+                 scripts/qwen4-mtp-ref.ts with --depth 2 or more",
+                json.display()
+            ))
+        };
         let r = Reference {
             h: f32_file(&with("h.f32")),
             logits: f32_file(&with("mtp.f32")),
             carrier: f32_file(&with("mtp_h.f32")),
-            logits2: f32_file(&with("mtp2.f32")),
+            logits2,
             ids,
             vocab,
             width,
         };
-        let n = r.ids.len();
         assert_eq!(r.h.len(), n * width);
         assert_eq!(r.logits.len(), n * vocab);
         assert_eq!(r.carrier.len(), n * width);
-        assert_eq!(r.logits2.len(), n * vocab);
         r
     }
 
@@ -800,7 +1006,7 @@ mod tests {
                 assert_eq!(rig.head.committed_len(), p + 1);
             }
             let single = grade(&single, &r.logits[..rows * r.vocab], r.vocab);
-            let second = grade(&second, &r.logits2[..rows * r.vocab], r.vocab);
+            let second = grade(&second, &r.logits2()[..rows * r.vocab], r.vocab);
             eprintln!("{name}: single rows {single:?}");
             eprintln!("{name}: chain step 2 {second:?}");
 
@@ -962,6 +1168,31 @@ mod tests {
     #[test]
     #[ignore = "needs the cached checkpoint and an oracle dump"]
     fn a_batched_verify_rolls_back_to_every_accepted_prefix_on_the_real_checkpoint() {
+        rollbacks_land_on_the_accepted_prefix(TRAJECTORIES[0], 200, 0.999, 1e-4, 0.95);
+    }
+
+    /// The same with the span past the indexer's budget, where a decode step
+    /// attends over the 2048 rows the indexer selects and the rollback has
+    /// the indexer's cache and its block plane to restore as well.
+    #[test]
+    #[ignore = "needs the cached checkpoint and the long oracle dump"]
+    fn a_batched_verify_rolls_back_above_the_indexers_budget() {
+        rollbacks_land_on_the_accepted_prefix(
+            LONG,
+            BUDGET + 52,
+            ABOVE_COS_BAR,
+            ABOVE_KL_BAR,
+            ABOVE_WRONG_BAR,
+        );
+    }
+
+    fn rollbacks_land_on_the_accepted_prefix(
+        name: &str,
+        base: usize,
+        cos_bar: f64,
+        kl_bar: f64,
+        wrong_bar: f64,
+    ) {
         let device = Device::new_metal(0).expect("a Metal device");
         let trunk = hub::cached_model(Model::Qwen4_35BA3B)
             .expect("the Qwen4-35B-A3B checkpoint is not in the Hugging Face cache");
@@ -971,10 +1202,9 @@ mod tests {
             4096,
         )
         .unwrap();
-        let r = reference(TRAJECTORIES[0]);
-        let base = 200usize;
+        let (ids, vocab) = reference_ids(name);
         const PROBES: usize = 3;
-        let toks = |a: usize, b: usize| Tensor::new(&r.ids[a..b], &device).unwrap();
+        let toks = |a: usize, b: usize| Tensor::new(&ids[a..b], &device).unwrap();
         let probe = |model: &mut crate::model::XwenModel, first: usize, pos: usize| -> Vec<f32> {
             let mut out = Vec::new();
             for i in 0..PROBES {
@@ -990,7 +1220,8 @@ mod tests {
         model.forward(&toks(0, base), 0).unwrap();
         let start = model.take_cache_snapshot().unwrap();
 
-        let (mut worst, mut nearest_wrong) = (1f64, 0f64);
+        let (mut worst, mut worst_kl, mut nearest_wrong) = (1f64, 0f64, 0f64);
+        let mut outside = Vec::new();
         for span in 2..=5usize {
             for commit in 0..=span {
                 model.restore_cache_snapshot(&start).unwrap();
@@ -1014,15 +1245,13 @@ mod tests {
                         "span {span}: a fully rejected span left a trace"
                     );
                 }
-                let g = grade(&got, &want, r.vocab);
+                let g = grade(&got, &want, vocab);
                 worst = worst.min(g.cos_min);
+                worst_kl = worst_kl.max(g.kl_max);
                 eprintln!("span {span} commit {commit}: {g:?}");
-                // Read on 2026-12-08: cosine 0.99976 at worst, max KL 5e-8, and a
-                // prefix one token short at cosine 0.59 or lower.
-                assert!(
-                    g.argmax_same == g.rows && g.cos_min >= 0.999 && g.kl_max <= 1e-4,
-                    "span {span} commit {commit}: {g:?}"
-                );
+                if !(g.argmax_same == g.rows && g.cos_min >= cos_bar && g.kl_max <= kl_bar) {
+                    outside.push(format!("span {span} commit {commit}: {g:?}"));
+                }
 
                 // The bracket: the accepted prefix one token short, probed with
                 // the same tokens one position early.
@@ -1032,17 +1261,24 @@ mod tests {
                         model.forward(&toks(p, p + 1), p).unwrap();
                     }
                     let wrong = probe(&mut model, base + commit, base + commit - 1);
-                    let w = grade(&wrong, &want, r.vocab);
+                    let w = grade(&wrong, &want, vocab);
                     nearest_wrong = nearest_wrong.max(w.cos_min);
-                    assert!(
-                        w.cos_min <= 0.95,
-                        "span {span} commit {commit}: a prefix one token short reads {w:?}"
-                    );
+                    if w.cos_min > wrong_bar {
+                        outside.push(format!(
+                            "span {span} commit {commit}: a prefix one token short reads {w:?}"
+                        ));
+                    }
                 }
             }
         }
         eprintln!(
-            "lowest cosine after a rollback {worst:.6}; nearest wrong prefix {nearest_wrong:.3}"
+            "{name} from {base}: lowest cosine after a rollback {worst:.6}, largest KL \
+             {worst_kl:.2e}; nearest wrong prefix {nearest_wrong:.3}"
+        );
+        assert!(
+            outside.is_empty(),
+            "outside cosine {cos_bar} or KL {kl_bar}, or a wrong prefix above {wrong_bar}:\n{}",
+            outside.join("\n")
         );
     }
 
@@ -1069,6 +1305,65 @@ mod tests {
     #[test]
     #[ignore = "needs the cached checkpoint and an oracle dump"]
     fn verify_rows_are_plain_steps_to_rounding_on_the_real_checkpoint() {
+        verify_rows_against_plain_steps(&TRAJECTORIES, 64, 240, ROW_MEDIAN_BAR, ROW_P99_BAR);
+    }
+
+    /// The same rows past the indexer's budget.
+    #[test]
+    #[ignore = "needs the cached checkpoint and the long oracle dump"]
+    fn verify_rows_are_plain_steps_above_the_indexers_budget() {
+        verify_rows_against_plain_steps(
+            &[LONG],
+            BUDGET + 52,
+            240,
+            ABOVE_ROW_MEDIAN_BAR,
+            ABOVE_ROW_P99_BAR,
+        );
+    }
+
+    /// The long text again with the span below the budget, so what the text
+    /// costs can be read apart from what the depth costs.
+    #[test]
+    #[ignore = "needs the cached checkpoint and the long oracle dump"]
+    fn verify_rows_are_plain_steps_on_the_long_text_below_the_budget() {
+        verify_rows_against_plain_steps(&[LONG], 600, 240, ABOVE_ROW_MEDIAN_BAR, ABOVE_ROW_P99_BAR);
+    }
+
+    /// Bars for a verify row against the plain step from the same state, as
+    /// the largest difference over plain's top five logits. Read on
+    /// 2026-12-11 over 1920 rows: median 0.0004, p99 0.19, largest 0.74. The
+    /// median bar is what a wrong kernel or a misplaced row breaks; the p99
+    /// bar is the width of this checkpoint's router near-ties.
+    const ROW_MEDIAN_BAR: f32 = 0.002;
+    const ROW_P99_BAR: f32 = 0.4;
+    /// Hard mismatches allowed: a row whose argmax is not the plain step's
+    /// although plain held its pick by the band or more. None was seen in 1920
+    /// rows; the largest single delta seen is above the band, so one can occur
+    /// on rounding alone and two in a run is the first count that is not that.
+    const ROW_HARD_ALLOWED: usize = 1;
+    /// The row bars with the span past the indexer's budget. Read on
+    /// 2026-12-12 over 960 rows from position 2100: median 0.0016, p99 0.87,
+    /// largest 2.14, no argmax change; the same text from position 600 reads
+    /// 0.0006 and 0.093. Rows after a span's first carry the width (p90 0.14
+    /// to 0.23 against the first row's 0.0045), so a batched row past the
+    /// budget is further from its plain step than one below it.
+    const ABOVE_ROW_MEDIAN_BAR: f32 = 0.004;
+    const ABOVE_ROW_P99_BAR: f32 = 1.5;
+    /// The rollback bars past the budget, on a text that repeats itself, where
+    /// a prefix one token short reads close: cosine 0.9949 at worst for the
+    /// right prefix with KL at most 1.9e-7, and 0.956 for the nearest wrong
+    /// one with KL 8e-5.
+    const ABOVE_COS_BAR: f64 = 0.99;
+    const ABOVE_KL_BAR: f64 = 1e-5;
+    const ABOVE_WRONG_BAR: f64 = 0.98;
+
+    fn verify_rows_against_plain_steps(
+        names: &[&str],
+        base: usize,
+        tokens: usize,
+        median_bar: f32,
+        p99_bar: f32,
+    ) {
         let device = Device::new_metal(0).expect("a Metal device");
         let trunk = hub::cached_model(Model::Qwen4_35BA3B)
             .expect("the Qwen4-35B-A3B checkpoint is not in the Hugging Face cache");
@@ -1094,11 +1389,10 @@ mod tests {
         let (mut flips, mut clear_flips) = (0usize, 0usize);
         let mut local: Vec<(usize, f32)> = Vec::new();
         let mut drift: Vec<f32> = Vec::new();
-        for name in TRAJECTORIES {
-            let r = reference(name);
-            let base = 64usize;
-            let n = (r.ids.len() - base).min(240) / 60 * 60;
-            let toks = |a: usize, b: usize| Tensor::new(&r.ids[a..b], &device).unwrap();
+        for name in names {
+            let (ids, vocab) = reference_ids(name);
+            let n = (ids.len() - base).min(tokens) / 60 * 60;
+            let toks = |a: usize, b: usize| Tensor::new(&ids[a..b], &device).unwrap();
             model.reset_cache().unwrap();
             model.forward(&toks(0, base), 0).unwrap();
             let start = model.take_cache_snapshot().unwrap();
@@ -1120,7 +1414,7 @@ mod tests {
                             .unwrap(),
                     );
                     model.kv_rollback(&ckpt, span).unwrap();
-                    for (i, got) in rows.chunks(r.vocab).enumerate() {
+                    for (i, got) in rows.chunks(vocab).enumerate() {
                         let want = &plain[i];
                         local.push((i, delta(got, want)));
                         drift.push(delta(got, &from_the_prompt[first - base + i]));
@@ -1169,14 +1463,129 @@ mod tests {
                 quantile(&mut at, 0.9)
             );
         }
-        assert!(median <= 0.05, "median top-five delta {median}");
         assert!(
-            medians.iter().all(|m| *m <= 3.0 * medians[0].max(0.005)),
+            median <= median_bar,
+            "median top-five delta {median}, bar {median_bar}"
+        );
+        assert!(p99 <= p99_bar, "p99 top-five delta {p99}, bar {p99_bar}");
+        assert!(
+            medians.iter().all(|m| *m <= 3.0 * medians[0].max(0.0005)),
             "a late row of a span is worse than its first: {medians:?}"
         );
-        assert_eq!(
-            clear_flips, 0,
-            "a verify row overturned a clear plain decision"
+        // The replay gate's form, with the plain step as the trajectory: a
+        // mismatch is excused when plain held its pick by less than the band,
+        // and hard otherwise.
+        eprintln!(
+            "teacher-forced along plain decode: {flips} mismatches in {} rows, {} excused under \
+             the band, {clear_flips} hard",
+            every.len(),
+            flips - clear_flips
+        );
+        assert!(
+            clear_flips <= ROW_HARD_ALLOWED,
+            "{clear_flips} verify rows overturned a plain decision held by {BAND} or more"
+        );
+    }
+
+    /// The head past the indexer's budget, against the oracle: its rows as the
+    /// prefill sync batches them, and single rows with a second chain step,
+    /// graded below 2048 tokens and above it apart and held to the same bars.
+    /// Its own indexer selects from 2048 on, so a selection that differed from
+    /// the reference's would show as the upper half reading worse than the
+    /// lower. The oracle's chains are counted against the text as well, by
+    /// half, so acceptance that falls with depth can be told from a head that
+    /// is wrong there.
+    #[test]
+    #[ignore = "needs the cached sidecar and the long oracle dump"]
+    fn the_head_matches_llama_cpp_above_the_indexers_budget() {
+        let mut rig = rig();
+        let r = reference(LONG);
+        let n = r.ids.len();
+        assert!(
+            n > BUDGET + 256,
+            "{LONG} holds {n} tokens, too few past {BUDGET}"
+        );
+
+        let (logits, carrier) = synced(&mut rig, &r, n, 64, Fusion::Shipped, 0);
+        let cut = BUDGET * r.vocab;
+        let below = grade(&logits[..cut], &r.logits[..cut], r.vocab);
+        let above = grade(&logits[cut..], &r.logits[cut..], r.vocab);
+        let wcut = BUDGET * r.width;
+        let (c_below, c_above) = (
+            rel_l2(&carrier[..wcut], &r.carrier[..wcut]),
+            rel_l2(&carrier[wcut..], &r.carrier[wcut..]),
+        );
+        eprintln!("batched rows below {BUDGET}: {below:?}, carrier rel L2 {c_below:.5}");
+        eprintln!("batched rows from {BUDGET}: {above:?}, carrier rel L2 {c_above:.5}");
+
+        // Single rows and the second chain step, from the head as the batches
+        // above left it at the budget.
+        rig.head.reset().unwrap();
+        let mut pos = 0;
+        while pos < BUDGET {
+            let m = 64.min(BUDGET - pos);
+            let embed = rig.embed(&r.ids[pos..pos + m]);
+            let h = rig.rows(&r.h[pos * r.width..(pos + m) * r.width], r.width);
+            rig.head.sync(&embed, &h, pos).unwrap();
+            pos += m;
+        }
+        let rows = 128usize;
+        let (mut single, mut second) = (Vec::new(), Vec::new());
+        for p in BUDGET..BUDGET + rows {
+            let embed = rig.embed(&r.ids[p..p + 1]);
+            let h = rig.rows(&r.h[p * r.width..(p + 1) * r.width], r.width);
+            let out = rig.head.sync(&embed, &h, p).unwrap();
+            single.extend(rig.logits(&out.head));
+            let first = argmax(&r.logits[p * r.vocab..(p + 1) * r.vocab]) as u32;
+            let step = rig
+                .head
+                .step(&rig.embed(&[first]), &out.carrier, p + 1)
+                .unwrap();
+            second.extend(rig.logits(&step.head));
+            rig.head.draft_rollback().unwrap();
+        }
+        let at = BUDGET * r.vocab..(BUDGET + rows) * r.vocab;
+        let single = grade(&single, &r.logits[at.clone()], r.vocab);
+        let second = grade(&second, &r.logits2()[at], r.vocab);
+        eprintln!("single rows from {BUDGET}: {single:?}");
+        eprintln!("chain step 2 from {BUDGET}: {second:?}");
+
+        // The oracle's own chains against the text, by half.
+        let chains = reference_chains(LONG);
+        for (what, range) in [("below", 0..BUDGET), ("from", BUDGET..n - 4)] {
+            let (mut first, mut accepted, mut count) = (0usize, 0usize, 0usize);
+            for p in range {
+                let run = chains[p]
+                    .iter()
+                    .zip(&r.ids[p + 1..])
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                first += usize::from(run >= 1);
+                accepted += run.min(3);
+                count += 1;
+            }
+            eprintln!(
+                "the oracle's chains {what} {BUDGET}: first token right at {:.3} of {count} \
+                 positions, {:.3} accepted per depth-3 chain",
+                first as f64 / count as f64,
+                accepted as f64 / count as f64
+            );
+        }
+
+        for (what, g) in [
+            ("batched below the budget", &below),
+            ("batched above the budget", &above),
+            ("single above the budget", &single),
+            ("chain step 2 above the budget", &second),
+        ] {
+            assert!(
+                g.argmax_share() >= ARGMAX_BAR && g.cos_mean >= COS_BAR && g.kl_mean <= KL_BAR,
+                "{what}: {g:?}"
+            );
+        }
+        assert!(
+            c_below <= 0.02 && c_above <= 0.02,
+            "carrier rel L2 {c_below:.5} below the budget, {c_above:.5} above"
         );
     }
 
@@ -1383,6 +1792,248 @@ mod tests {
                 "BENCH head sync {k} rows: {v:.3} ms ({:.3} of a plain step)",
                 v / t1
             );
+        }
+    }
+
+    // The sidecar checks and the input fusion, on synthetic files and weights.
+
+    use super::super::tiny_gguf::{TinyGeometry, write_tiny_qwen4exp};
+    use candle_core::quantized::gguf_file::{TensorInfo, Value};
+    use candle_core::quantized::{GgmlDType, QTensor};
+
+    /// A tiny target's config and the content of a sidecar made for it: the
+    /// target's root tensors, `block_count` one higher with that last block
+    /// full attention, one predict layer, and the head's tensors at
+    /// `blk.<target layers>`. Metadata and tensor table only, which is all the
+    /// checks read.
+    fn tiny_pair(tag: &str) -> (XwenConfig, Content) {
+        let dir = std::env::temp_dir().join(format!("xwen-qwen4-mtp-{}-{tag}", std::process::id()));
+        let path = dir.join("tiny-qwen4exp.gguf");
+        write_tiny_qwen4exp(&path, &TinyGeometry::default()).unwrap();
+        let read = || Content::read(&mut std::fs::File::open(&path).unwrap()).unwrap();
+        let target = XwenConfig::from_gguf(&read()).unwrap();
+        let mut sidecar = read();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let n = target.n_layer;
+        let a = Arch::Qwen4Exp.key();
+        let md = &mut sidecar.metadata;
+        md.insert(format!("{a}.block_count"), Value::U32(n as u32 + 1));
+        let recurrent = (0..=n)
+            .map(|il| Value::Bool(il < n && target.layer_kind(il) != LayerKind::Full))
+            .collect();
+        md.insert(
+            format!("{a}.attention.recurrent_layers"),
+            Value::Array(recurrent),
+        );
+        let ratio = target.qwen4exp.as_ref().unwrap().indexer_compress_ratio;
+        let Some(Value::Array(ratios)) = md.get_mut(&format!("{a}.attention.compress_ratios"))
+        else {
+            panic!("the tiny file writes no compress_ratios array");
+        };
+        ratios.push(Value::U32(ratio as u32));
+        md.insert(format!("{a}.nextn_predict_layers"), Value::U32(1));
+
+        sidecar
+            .tensor_infos
+            .retain(|name, _| !name.starts_with("blk."));
+        for name in [
+            "attn_norm.weight",
+            "nextn.eh_proj.weight",
+            "nextn.enorm.weight",
+            "nextn.hnorm.weight",
+        ] {
+            add_tensor(&mut sidecar, &format!("blk.{n}.{name}"));
+        }
+        (target, sidecar)
+    }
+
+    fn add_tensor(content: &mut Content, name: &str) {
+        content.tensor_infos.insert(
+            name.to_string(),
+            TensorInfo {
+                ggml_dtype: GgmlDType::F32,
+                shape: candle_core::Shape::from(vec![1usize]),
+                offset: 0,
+            },
+        );
+    }
+
+    fn refusal(sidecar: &Content, target: &XwenConfig) -> String {
+        match Qwen4MtpHead::check_sidecar(sidecar, target) {
+            Ok(()) => panic!("the sidecar passed its checks"),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    #[test]
+    fn a_sidecar_made_for_the_target_passes_its_checks() {
+        let (target, sidecar) = tiny_pair("fits");
+        Qwen4MtpHead::check_sidecar(&sidecar, &target).unwrap();
+    }
+
+    #[test]
+    fn a_sidecar_declares_exactly_one_predict_layer() {
+        let key = "qwen4exp.nextn_predict_layers";
+        let (target, mut sidecar) = tiny_pair("nextn");
+        sidecar.metadata.insert(key.to_string(), Value::U32(2));
+        let e = refusal(&sidecar, &target);
+        assert!(e.contains("declares 2 predict layers"), "{e}");
+        sidecar.metadata.remove(key);
+        let e = refusal(&sidecar, &target);
+        assert!(e.contains("no predict-layer count"), "{e}");
+    }
+
+    #[test]
+    fn a_sidecar_stores_its_head_at_the_targets_block_and_no_other() {
+        let (target, mut sidecar) = tiny_pair("block");
+        let n = target.n_layer;
+        // The whole head one block early, where its loader would not find it.
+        let moved: Vec<String> = sidecar
+            .tensor_infos
+            .keys()
+            .filter(|name| name.starts_with("blk."))
+            .cloned()
+            .collect();
+        for name in &moved {
+            sidecar.tensor_infos.remove(name);
+            let early = name.replacen(&format!("blk.{n}."), &format!("blk.{}.", n - 1), 1);
+            add_tensor(&mut sidecar, &early);
+        }
+        let e = refusal(&sidecar, &target);
+        assert!(
+            e.contains(&format!(
+                "blk.{}.attn_norm.weight, outside block {n}",
+                n - 1
+            )),
+            "{e}"
+        );
+
+        // The head where it belongs, beside a trunk block.
+        let (target, mut sidecar) = tiny_pair("stray");
+        add_tensor(&mut sidecar, "blk.0.attn_norm.weight");
+        let e = refusal(&sidecar, &target);
+        assert!(e.contains("blk.0.attn_norm.weight, outside block"), "{e}");
+
+        // A block of the right index without the fusion's projection.
+        let (target, mut sidecar) = tiny_pair("no-eh-proj");
+        sidecar
+            .tensor_infos
+            .remove(&format!("blk.{n}.nextn.eh_proj.weight"));
+        let e = refusal(&sidecar, &target);
+        assert!(
+            e.contains(&format!("has no blk.{n}.nextn.eh_proj.weight")),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_sidecar_with_another_rope_is_refused() {
+        for (tag, key, value) in [
+            ("rope-base", "qwen4exp.rope.freq_base", Value::F32(1e6)),
+            ("rope-dims", "qwen4exp.rope.dimension_count", Value::U32(8)),
+        ] {
+            let (target, mut sidecar) = tiny_pair(tag);
+            sidecar.metadata.insert(key.to_string(), value);
+            let e = refusal(&sidecar, &target);
+            assert!(e.contains("the MTP sidecar's rope is"), "{key}: {e}");
+        }
+    }
+
+    /// Uniform values in `[lo, hi)` from a fixed seed.
+    fn uniform(seed: u64, n: usize, lo: f32, hi: f32) -> Vec<f32> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                lo + (hi - lo) * ((state >> 40) as f32 / (1u64 << 24) as f32)
+            })
+            .collect()
+    }
+
+    /// The fusion against a host reference of the graph (qwen4exp.cpp:642-653):
+    /// `enorm` on the embedding, ONE RMS over the whole carrier row, and per
+    /// stream `eh_proj` over the normed embedding FIRST and that stream's
+    /// slice of the normed carrier second. Both wrong graphs run without an
+    /// error, and each must read far from the reference.
+    #[test]
+    fn the_input_fusion_is_embedding_first_over_one_rms_of_the_carrier() {
+        let dev = Device::Cpu;
+        let (hidden, hc, seq, eps) = (8usize, 4usize, 3usize, 1e-6f64);
+        let we = uniform(1, hidden, 0.5, 1.5);
+        let wh = uniform(2, hc * hidden, 0.5, 1.5);
+        let w = uniform(3, hidden * 2 * hidden, -0.5, 0.5);
+        let e = uniform(4, seq * hidden, -3.0, 3.0);
+        // Streams at scales 1, 5, 9 and 13, so one RMS per stream reads far
+        // from one over the row.
+        let mut h = uniform(5, seq * hc * hidden, -1.0, 1.0);
+        for (i, v) in h.iter_mut().enumerate() {
+            *v *= 1.0 + 4.0 * ((i / hidden) % hc) as f32;
+        }
+
+        let rows = |v: &[f32], shape: (usize, usize)| Tensor::from_slice(v, shape, &dev).unwrap();
+        let vector = |v: &[f32]| Tensor::from_slice(v, v.len(), &dev).unwrap();
+        let fusion = InputFusion {
+            enorm: RmsNorm::new(vector(&we), eps),
+            hnorm: RmsNorm::new(vector(&wh), eps),
+            hnorm_w: vector(&wh),
+            eh_proj: QLinear::from_qtensor(Arc::new(
+                QTensor::quantize(&rows(&w, (hidden, 2 * hidden)), GgmlDType::F32).unwrap(),
+            ))
+            .unwrap(),
+            hc_count: hc,
+            hidden,
+            eps,
+        };
+
+        let rms = |x: &[f32], g: &[f32]| -> Vec<f64> {
+            let ms = x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64;
+            let r = 1.0 / (ms + eps).sqrt();
+            x.iter()
+                .zip(g)
+                .map(|(v, g)| *v as f64 * r * *g as f64)
+                .collect()
+        };
+        let mut want = vec![0f32; seq * hc * hidden];
+        for r in 0..seq {
+            let en = rms(&e[r * hidden..(r + 1) * hidden], &we);
+            let hn = rms(&h[r * hc * hidden..(r + 1) * hc * hidden], &wh);
+            for s in 0..hc {
+                let cat: Vec<f64> = en
+                    .iter()
+                    .chain(&hn[s * hidden..(s + 1) * hidden])
+                    .copied()
+                    .collect();
+                for o in 0..hidden {
+                    let acc: f64 = (0..2 * hidden)
+                        .map(|j| w[o * 2 * hidden + j] as f64 * cat[j])
+                        .sum();
+                    want[(r * hc + s) * hidden + o] = acc as f32;
+                }
+            }
+        }
+
+        let run = |f: Fusion| {
+            host(
+                &fusion
+                    .forward(&rows(&e, (seq, hidden)), &rows(&h, (seq, hc * hidden)), f)
+                    .unwrap(),
+            )
+        };
+        let shipped = rel_l2(&run(Fusion::Shipped), &want);
+        assert!(
+            shipped < 1e-5,
+            "the fusion reads {shipped:e} from the host graph"
+        );
+        for (what, f) in [
+            ("hidden first", Fusion::HiddenFirst),
+            ("per-stream hnorm", Fusion::PerStreamNorm),
+        ] {
+            let err = rel_l2(&run(f), &want);
+            eprintln!("{what}: rel L2 {err:.4} from the host graph");
+            assert!(err > 0.1, "{what} reads only {err:e} from the host graph");
         }
     }
 }

@@ -8,6 +8,14 @@
 //
 //   bun scripts/qwen4-mtp-ref.ts [--dir /tmp/xwen-qwen4-mtp] [--replay /tmp/xwen-qwen4-replay]
 //                                [--only code-short,text-mixed] [--depth 4] [--cpu]
+//                                [--ids long-4k=<ids file>]
+//
+// --ids dumps one more trajectory from a file of whitespace-separated token ids, under
+// the given name, and nothing from the replay cache. `long-4k` is the one the tests
+// above the indexer's 2048-token budget read: the ids of
+// tests/fixtures/bench-prompts/prefill-4k.txt under the Qwen4 tokenizer, 3851 of them.
+// It is prompt text and not a greedy continuation, so its chains grade the head and
+// compare acceptance below and above the budget; they do not price a real round.
 //
 // --cpu runs llama.cpp's CPU backend instead of Metal: the witness, whose distance from
 // the Metal dump is the width of the pipeline bars. Give it its own --dir.
@@ -19,7 +27,7 @@ import { cachedFile, officialModel, rejectUnknownFlags } from "./hf";
 
 const root = dirname(import.meta.dir);
 const args = process.argv.slice(2);
-rejectUnknownFlags("qwen4-mtp-ref", args, ["dir", "replay", "only", "depth", "cpu"]);
+rejectUnknownFlags("qwen4-mtp-ref", args, ["dir", "replay", "only", "depth", "cpu", "ids"]);
 const opt = (name: string, dflt: string) => {
   const i = args.indexOf(`--${name}`);
   return i >= 0 && args[i + 1] !== undefined ? args[i + 1]! : dflt;
@@ -32,7 +40,8 @@ const fail = (msg: string): never => {
 const SIDECAR = "mtp-Qwen4-35B-A3B-Q8_0.gguf";
 const dir = opt("dir", "/tmp/xwen-qwen4-mtp");
 const replay = opt("replay", "/tmp/xwen-qwen4-replay");
-const names = opt("only", "code-short,text-mixed,long-mixed").split(",");
+const fromFile = opt("ids", "");
+const names = fromFile ? [fromFile.split("=")[0]!] : opt("only", "code-short,text-mixed,long-mixed").split(",");
 const depth = opt("depth", "4");
 const tool = join(root, "reference/llama.cpp-qwen4/build/bin/llama-mtp-logits");
 if (!existsSync(tool)) fail(`${tool} is not built: bash scripts/build-llamacpp.sh reference/llama.cpp-qwen4`);
@@ -42,10 +51,21 @@ const sidecar =
 
 mkdirSync(dir, { recursive: true });
 for (const name of names) {
-  const oracle = join(replay, `${name}.oracle.json`);
-  if (!existsSync(oracle)) fail(`${oracle} is missing: run bun scripts/flashnext-replay.ts --model qwen4-35b first`);
-  const j: { tokens: number[]; steps: { token: number }[] } = await Bun.file(oracle).json();
-  const ids = [...j.tokens, ...j.steps.map((s) => s.token)];
+  let ids: number[];
+  let prompt: number;
+  if (fromFile) {
+    const file = fromFile.slice(fromFile.indexOf("=") + 1);
+    if (!fromFile.includes("=") || !existsSync(file)) fail(`--ids wants <name>=<ids file>, got ${fromFile}`);
+    ids = (await Bun.file(file).text()).split(/\s+/).filter(Boolean).map(Number);
+    if (ids.length === 0 || ids.some((t) => !Number.isInteger(t) || t < 0)) fail(`${file} is not a list of token ids`);
+    prompt = ids.length;
+  } else {
+    const oracle = join(replay, `${name}.oracle.json`);
+    if (!existsSync(oracle)) fail(`${oracle} is missing: run bun scripts/flashnext-replay.ts --model qwen4-35b first`);
+    const j: { tokens: number[]; steps: { token: number }[] } = await Bun.file(oracle).json();
+    ids = [...j.tokens, ...j.steps.map((s) => s.token)];
+    prompt = j.tokens.length;
+  }
   const idsPath = join(dir, `${name}.ids.txt`);
   await Bun.write(idsPath, ids.join(" ") + "\n");
   const proc = Bun.spawn(
@@ -54,5 +74,5 @@ for (const name of names) {
     { stdout: "inherit", stderr: "inherit" },
   );
   if ((await proc.exited) !== 0) fail(`llama-mtp-logits failed on ${name}`);
-  console.log(JSON.stringify({ trajectory: name, prompt: j.tokens.length, tokens: ids.length, out: join(dir, name) }));
+  console.log(JSON.stringify({ trajectory: name, prompt, tokens: ids.length, out: join(dir, name) }));
 }
