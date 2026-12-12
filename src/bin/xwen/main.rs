@@ -1031,14 +1031,15 @@ fn run_serve(args: ServeArgs) -> Result<()> {
             // checkpoint and serving another, and would report a checkpoint the
             // server is about to refuse.
             let served = served_target.model;
-            // `--draft official` is a request by name and cannot be honored for
-            // a checkpoint that ships no sidecar; the opt-out default asked for
+            // The official drafter asked for by name cannot be honored for a
+            // checkpoint that ships no sidecar; the opt-out default asked for
             // nothing and degrades with a line, since drafting is otherwise on
-            // and its absence would show up only as slower decoding.
-            let by_name = args
-                .draft
-                .as_deref()
-                .is_some_and(|path| path == Path::new(xwen::serve::config::OFFICIAL_DRAFTER));
+            // and its absence would show up only as slower decoding. The name
+            // is the same request wherever it was written, so this reads the
+            // merged settings: `--draft official` on the command line and
+            // `path = "official"` or `enabled = true` under `[draft]` in the
+            // config file all resolve to `DraftMode::Official`.
+            let by_name = official_drafter_asked_by_name(&settings.draft);
             // A sidecar that cannot be fetched fails the start only when it
             // was asked for by name; otherwise the fetch says why and the
             // server starts, as a lazy load of the same checkpoint would.
@@ -1053,6 +1054,13 @@ fn run_serve(args: ServeArgs) -> Result<()> {
     }
 
     xwen::serve::run(settings)
+}
+
+/// Whether serve's merged draft setting names the official drafter, which
+/// makes a sidecar that cannot be fetched fail the start. The default names
+/// nothing and a custom path names a file of its own.
+fn official_drafter_asked_by_name(draft: &DraftMode) -> bool {
+    matches!(draft, DraftMode::Official)
 }
 
 /// The two sides of serve's `model` merge, `(--model, the config's model)`, each
@@ -3855,6 +3863,30 @@ mod tests {
     /// A sidecar fetch that fails costs an unasked run its drafts and a run
     /// that named the drafter the run; a fetch that worked, or found that the
     /// checkpoint ships none, is passed through either way.
+    /// The official drafter is asked for by name wherever the name is written:
+    /// the flag, `path = "official"` and `enabled = true` in the config file
+    /// all make a sidecar that cannot be fetched fail the start. Saying nothing,
+    /// and naming a file of one's own, do not.
+    #[test]
+    fn the_config_file_names_the_official_drafter_as_the_flag_does() {
+        let asked = |toml: &str, flag: Option<&str>| {
+            let file: ServeToml = toml::from_str(toml).unwrap();
+            let cli = CliOverrides {
+                model: Some(PathBuf::from("/models/served.gguf")),
+                draft: flag.map(PathBuf::from),
+                ..CliOverrides::default()
+            };
+            let (settings, _) = xwen::serve::config::resolve(&file, None, &cli).unwrap();
+            official_drafter_asked_by_name(&settings.draft)
+        };
+        assert!(asked("", Some("official")));
+        assert!(asked("[draft]\npath = \"official\"\n", None));
+        assert!(asked("[draft]\nenabled = true\n", None));
+        assert!(!asked("", None));
+        assert!(!asked("[draft]\npath = \"/drafters/mine.gguf\"\n", None));
+        assert!(!asked("[draft]\nenabled = false\n", None));
+    }
+
     /// A cached sidecar that cannot be attached is the fetch rule one step
     /// later: fatal for a run that asked for a drafter, a line and a plain run
     /// for one that asked for nothing.
