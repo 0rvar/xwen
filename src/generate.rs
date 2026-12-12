@@ -7880,19 +7880,18 @@ mod tests {
         // stop ids within the cap on most seeds; the first seed where plain
         // decode does is the case.
         let max_new = 96;
-        let (case, want) = (0..64u64)
-            .find_map(|seed| {
-                let case = TinyCase {
-                    temperature: 1.0,
-                    top_k: 0,
-                    top_p: 1.0,
-                    seed,
-                    ..TinyCase::greedy("stop token", max_new)
-                };
-                let want = tiny_run(&mut plain, &case);
-                want.outcome.hit_eog.then_some((case, want))
-            })
-            .expect("no seed reached a stop token");
+        let mut stops = (0..64u64).filter_map(|seed| {
+            let case = TinyCase {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 1.0,
+                seed,
+                ..TinyCase::greedy("stop token", max_new)
+            };
+            let want = tiny_run(&mut plain, &case);
+            want.outcome.hit_eog.then_some((case, want))
+        });
+        let (case, want) = stops.next().expect("no seed reached a stop token");
         assert!(want.outcome.tokens_out < max_new);
         eprintln!(
             "stop token: seed {} stops after {} tokens",
@@ -7903,14 +7902,24 @@ mod tests {
             spec.drafted > 0,
             "the reply that reaches the stop drafted nothing"
         );
-        // The same stop with the pause controller live. Whether it pauses
-        // inside a reply this short depends on where the stop falls; the arm
-        // test above holds the paused rounds themselves. What is held here is
-        // that the run was a drafted one under the controller: it drafted or
-        // it paused, and a paused round is one of the plain ones.
-        let paused = drafted_matches_plain(&mut drafted, &case, &want, TINY_FORCED_PAUSE);
-        assert!(paused.drafted > 0 || paused.paused_rounds > 0);
+        // The same stop with the pause controller live, and then one where it
+        // did pause. Whether it pauses inside a reply this short depends on
+        // where the stop falls, so the seeds that stop are walked until one
+        // has paused rounds: a reply that ends on a stop after the controller
+        // paused, equal to plain decode's.
+        let mut paused = drafted_matches_plain(&mut drafted, &case, &want, TINY_FORCED_PAUSE);
         assert!(paused.paused_rounds <= paused.plain_rounds);
+        for (case, want) in stops {
+            if paused.paused_rounds > 0 {
+                break;
+            }
+            paused = drafted_matches_plain(&mut drafted, &case, &want, TINY_FORCED_PAUSE);
+            assert!(paused.paused_rounds <= paused.plain_rounds);
+        }
+        assert!(
+            paused.paused_rounds > 0,
+            "no reply that reaches a stop token paused on the way"
+        );
     }
 
     /// A schema-constrained reply drafts under the grammar rather than around

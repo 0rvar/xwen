@@ -281,15 +281,21 @@ impl Qwen4MtpHead {
     /// and [`Self::reset`] gives the loaded context back, a new conversation
     /// being a new question to the host.
     pub fn reserve(&mut self, upto: usize) -> Result<()> {
-        let slots = self.cache.full_slots();
-        let cfg = &self.cfg;
-        let room = admitted_ctx(slots, upto, self.max_ctx, |grown| {
+        let per_slot = kv_bytes(&self.cfg, 1);
+        self.reserve_with(upto, |grown| {
             if !crate::memory::is_managed() {
                 return Ok(());
             }
             // The new planes coexist with the old ones until the copy completes.
-            crate::memory::admit_additional("MTP head KV growth", kv_bytes(cfg, grown))
-        });
+            crate::memory::admit_additional("MTP head KV growth", per_slot * grown as u64)
+        })
+    }
+
+    /// [`Self::reserve`] with the host's answer as a parameter: `admit` is
+    /// asked with the slot count of the planes a growth allocates.
+    fn reserve_with(&mut self, upto: usize, admit: impl FnOnce(usize) -> Result<()>) -> Result<()> {
+        let slots = self.cache.full_slots();
+        let room = admitted_ctx(slots, upto, self.max_ctx, admit);
         match room {
             Ok(needed) => {
                 self.cache.ensure_full_capacity(needed, self.max_ctx)?;
@@ -2108,7 +2114,9 @@ mod tests {
             XwenConfig::from_gguf(&crate::gguf::open(&trunk, &device).unwrap().content).unwrap();
         let gguf = crate::gguf::open(&sidecar, &device).unwrap();
         let bytes = |t: &Tensor| (t.elem_count() * t.dtype().size_in_bytes()) as u64;
-        for max_ctx in [24usize, 41] {
+        // The last context is past the slots a head starts with: its K/V
+        // planes stop at those, and only the context planes follow it.
+        for max_ctx in [24usize, 41, INITIAL_KV_SLOTS + 500] {
             let head =
                 Qwen4MtpHead::load(&gguf, &target, ExpertRunner::Reference, &device, max_ctx)
                     .unwrap();
@@ -2177,6 +2185,67 @@ mod tests {
 
         let refused = admitted_ctx(1024, 1025, 8192, |_| anyhow::bail!("no memory"));
         assert_eq!(refused.unwrap_err().to_string(), "no memory");
+    }
+
+    /// The head itself under a refusal, not only the arithmetic: it keeps its
+    /// planes, its context becomes their length, asking again costs nothing,
+    /// and a reset gives the loaded context back so the next conversation
+    /// asks the host afresh and can grow.
+    #[test]
+    fn a_head_the_host_refuses_stops_at_its_planes_until_reset() {
+        let Some(device) = crate::test_support::metal_or_skip() else {
+            return;
+        };
+        use super::super::tiny_gguf::write_tiny_qwen4exp_mtp_sidecar;
+        let dir =
+            std::env::temp_dir().join(format!("xwen-qwen4-mtp-{}-refused", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let geo = TinyGeometry::default();
+        let (trunk, sidecar) = (dir.join("tiny-qwen4exp.gguf"), dir.join("mtp-tiny.gguf"));
+        write_tiny_qwen4exp(&trunk, &geo).unwrap();
+        write_tiny_qwen4exp_mtp_sidecar(&sidecar, &geo).unwrap();
+        let target =
+            XwenConfig::from_gguf(&crate::gguf::open(&trunk, &device).unwrap().content).unwrap();
+        let gguf = crate::gguf::open(&sidecar, &device).unwrap();
+        let loaded = INITIAL_KV_SLOTS + 500;
+        let mut head =
+            Qwen4MtpHead::load(&gguf, &target, ExpertRunner::Reference, &device, loaded).unwrap();
+        assert_eq!(
+            (head.max_ctx(), head.cache.full_slots()),
+            (loaded, INITIAL_KV_SLOTS)
+        );
+
+        // Room inside the planes is never a question to the host.
+        head.reserve_with(INITIAL_KV_SLOTS, |_| panic!("no growth, nothing to admit"))
+            .unwrap();
+        assert_eq!(head.max_ctx(), loaded);
+
+        // One row past them is, and a refusal is not an error.
+        head.reserve_with(INITIAL_KV_SLOTS + 1, |_| anyhow::bail!("no memory"))
+            .unwrap();
+        assert_eq!(
+            (head.max_ctx(), head.cache.full_slots()),
+            (INITIAL_KV_SLOTS, INITIAL_KV_SLOTS)
+        );
+        // Capped, it does not ask again however far the target runs.
+        head.reserve_with(loaded, |_| panic!("a capped head asked for memory"))
+            .unwrap();
+        assert_eq!(head.max_ctx(), INITIAL_KV_SLOTS);
+
+        // A reset is a new conversation: the loaded context is back, and a
+        // host with room now grows the planes to it.
+        head.reset().unwrap();
+        assert_eq!(head.max_ctx(), loaded);
+        let mut asked = None;
+        head.reserve_with(INITIAL_KV_SLOTS + 1, |slots| {
+            asked = Some(slots);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(asked, Some(loaded));
+        assert_eq!((head.max_ctx(), head.cache.full_slots()), (loaded, loaded));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

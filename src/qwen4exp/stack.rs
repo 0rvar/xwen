@@ -991,23 +991,17 @@ mod tests {
         }
     }
     use crate::checkpoint::CheckpointSource;
-    use crate::gguf::metal_device;
     use crate::ops::ExpertRunner;
     use crate::qwen4exp::tiny_gguf::{TinyGeometry, write_tiny_qwen4exp};
     use std::path::PathBuf;
 
     /// The tiny fixture needs a Metal device: the PLE table is read from the
     /// GGUF MAPPING rather than uploaded (D17), and `gguf::open` only builds a
-    /// mapping on Metal. A machine without one skips rather than fails — the
-    /// design target is this machine.
-    fn device_or_skip(what: &str) -> Option<Device> {
-        match metal_device() {
-            Ok(d) => Some(d),
-            Err(e) => {
-                eprintln!("skipping {what}: no Metal device ({e})");
-                None
-            }
-        }
+    /// mapping on Metal. A machine without one skips, visibly and through the
+    /// one seam every skip goes through, so `XWEN_REQUIRE_HF_CACHE=1` makes it
+    /// a failure here as everywhere else.
+    fn device_or_skip() -> Option<Device> {
+        crate::test_support::metal_or_skip()
     }
 
     /// A fresh directory per test, so one test's fixture never shadows another's.
@@ -1147,8 +1141,7 @@ mod tests {
     /// one weight representation across both routes, both arms drop to ~3e-5.
     #[test]
     fn chunked_prefill_and_decode_match_a_single_prefill() {
-        let Some(device) = device_or_skip("chunked_prefill_and_decode_match_a_single_prefill")
-        else {
+        let Some(device) = device_or_skip() else {
             return;
         };
 
@@ -1199,7 +1192,7 @@ mod tests {
     #[test]
     fn the_merged_tensor_layout_computes_what_the_separate_one_does() {
         use crate::qwen4exp::tiny_gguf::{Layout, write_tiny_qwen4exp_qwen4};
-        let Some(device) = device_or_skip("the_merged_tensor_layout") else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         let run = |layout: Layout, tag: &str| -> (Vec<f32>, Vec<Vec<f32>>, usize) {
@@ -1235,8 +1228,7 @@ mod tests {
     /// the property a wider prefill chunk rests on.
     #[test]
     fn a_prefill_split_into_wide_chunks_matches_one_chunk() {
-        let Some(device) = device_or_skip("a_prefill_split_into_wide_chunks_matches_one_chunk")
-        else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         let mut s = 0x9e3779b97f4a7c15u64;
@@ -1325,9 +1317,7 @@ mod tests {
     /// caches (D15).
     #[test]
     fn checkpoint_and_rollback_reproduce_the_rolled_back_decode() {
-        let Some(device) =
-            device_or_skip("checkpoint_and_rollback_reproduce_the_rolled_back_decode")
-        else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         for fixture in [Fixture::Exact, Fixture::Mixed] {
@@ -1376,9 +1366,7 @@ mod tests {
     /// generation — so this comparison is the only thing that sees it.
     #[test]
     fn a_partial_commit_leaves_every_state_on_the_accepted_prefix() {
-        let Some(device) =
-            device_or_skip("a_partial_commit_leaves_every_state_on_the_accepted_prefix")
-        else {
+        let Some(device) = device_or_skip() else {
             return;
         };
 
@@ -1511,8 +1499,7 @@ mod tests {
     /// magnitude (asserted on the last line).
     #[test]
     fn a_batched_verify_rolls_back_to_every_accepted_prefix() {
-        let Some(device) = device_or_skip("a_batched_verify_rolls_back_to_every_accepted_prefix")
-        else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         let base = 8usize;
@@ -1646,9 +1633,7 @@ mod tests {
     /// by a restore, so a later forward of the same span is an ordinary one.
     #[test]
     fn a_checkpoint_does_not_outlive_the_cache_it_was_taken_on() {
-        let Some(device) =
-            device_or_skip("a_checkpoint_does_not_outlive_the_cache_it_was_taken_on")
-        else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         let base = 8usize;
@@ -1689,7 +1674,7 @@ mod tests {
     /// the drafted-against-plain gate rests on, for any accept length.
     #[test]
     fn a_rowwise_verify_is_plain_decode_to_the_bit() {
-        let Some(device) = device_or_skip("a_rowwise_verify_is_plain_decode_to_the_bit") else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         let base = 8usize;
@@ -1828,8 +1813,7 @@ mod tests {
     /// route counter.
     #[test]
     fn verify_rows_on_the_row_route_are_plain_decode_steps() {
-        let Some(device) = device_or_skip("verify_rows_on_the_row_route_are_plain_decode_steps")
-        else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         let base = 7usize;
@@ -1931,9 +1915,7 @@ mod tests {
     /// against the other, and every state would be self-consistently wrong.
     #[test]
     fn a_rollback_is_refused_against_a_checkpoint_it_was_not_armed_for() {
-        let Some(device) =
-            device_or_skip("a_rollback_is_refused_against_a_checkpoint_it_was_not_armed_for")
-        else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         let (mut model, dir) = tiny_model("ckpt_pairing", &device, 128);
@@ -1973,8 +1955,7 @@ mod tests {
     /// bit (D16 — and the cheap dev-time equivalence check the port doc names).
     #[test]
     fn below_budget_qsa_is_bit_identical_to_dense_attention() {
-        let Some(device) = device_or_skip("below_budget_qsa_is_bit_identical_to_dense_attention")
-        else {
+        let Some(device) = device_or_skip() else {
             return;
         };
 
@@ -2023,7 +2004,7 @@ mod tests {
             );
             return;
         };
-        let Some(device) = device_or_skip("real_flash_next_file_loads_and_prefills") else {
+        let Some(device) = device_or_skip() else {
             return;
         };
 
@@ -2216,7 +2197,7 @@ mod tests {
         else {
             return;
         };
-        let Some(device) = device_or_skip("real_qwen4_35b_file_loads_and_prefills") else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         let gguf = crate::gguf::open(&path, &device).unwrap();
@@ -2288,8 +2269,7 @@ mod tests {
     /// logits rather than checking that nothing errored.
     #[test]
     fn a_snapshot_restores_the_whole_qwen4exp_conversation() {
-        let Some(device) = device_or_skip("a_snapshot_restores_the_whole_qwen4exp_conversation")
-        else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         for fixture in [Fixture::Exact, Fixture::Mixed] {
@@ -2340,9 +2320,7 @@ mod tests {
     /// fail.
     #[test]
     fn an_exported_image_pages_a_qwen4exp_conversation_back_in() {
-        let Some(device) =
-            device_or_skip("an_exported_image_pages_a_qwen4exp_conversation_back_in")
-        else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         let (mut model, dir) = tiny_model("page_out_in", &device, 128);
@@ -2395,9 +2373,7 @@ mod tests {
     /// on the snapshot path.
     #[test]
     fn an_image_from_another_geometry_is_refused_by_the_half_that_disagrees() {
-        let Some(device) =
-            device_or_skip("an_image_from_another_geometry_is_refused_by_the_half_that_disagrees")
-        else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         let (mut model, dir) = tiny_model("shape_mismatch_a", &device, 64);
@@ -2474,7 +2450,7 @@ mod tests {
     /// the forced kill switch folds nothing.
     #[test]
     fn the_mix_folds_into_the_up_gemm_and_changes_no_bit() {
-        let Some(device) = device_or_skip("the_mix_folds_into_the_up_gemm") else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         let tokens: Vec<u32> = (0..48u32)
@@ -2547,7 +2523,7 @@ mod tests {
     ///   fails here whatever the logits say.
     #[test]
     fn carrier_write_backs_fold_into_the_next_gate_and_leave_the_same_carrier() {
-        let Some(device) = device_or_skip("carrier_write_backs_fold_into_the_next_gate") else {
+        let Some(device) = device_or_skip() else {
             return;
         };
         let tokens: Vec<u32> = (0..48u32)
