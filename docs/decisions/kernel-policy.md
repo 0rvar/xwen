@@ -676,3 +676,57 @@ coordinating agent's call and not the owner's, made because the fold is exact an
 peak footprint is not above; the owner can overrule it, and reverting 354a75e takes it
 out whole. It is the last prefill lever above the stop rule on this checkpoint
 (354a75e, 2026-12-08, [record](../records/qwen4-35b-prefill-hc-up-mix.md)).
+
+**Qwen4-35B-A3B prefills in 4096-token chunks while its cache holds at most 16,384 tokens.**
+This amends "The prefill chunk is per architecture" above for one checkpoint and leaves
+it in force for every other. The 2026-08-30 reading that 4096 loses was taken on
+Flash-Next under candle's steel attention, whose mask and score tile grow with the chunk
+squared. Since 03325f1 the `qwen4exp` checkpoints prefill attention on the tensor
+kernel, which builds neither, so the reason given then no longer holds for them.
+Measured on Qwen4-35B-A3B on a shared machine, `pmset -g` reading
+` lowpowermode         2`, valid paired quads only: 4096 against 2048 is +7.6% of prefill
+at 3851 tokens (six quads) and +7.4% at 15,864 (two), and the peak footprint beyond the
+mapped weights moves from 11.9 to 14.1 GB. The bound is measured per stretch of cache:
+each 8k below 16,384 is worth 3 to 5% of a 16k prefill, and widening the stretch from
+16,384 to 32,768 as well reads -0.49%, +0.13% and -0.91%. Chunks of 8192 and 16,384 buy
+no more than 4096 and cost 5 to 17 GB. Why the wider chunk wins is not established; the
+routed-expert tiles are fuller (0.79 of their rows used against 0.65) and that is a
+candidate. The width is per checkpoint, `Model::wide_prefill_chunk`, and is granted by
+the identity the load resolves: an official Qwen4-35B-A3B takes it, and a file only
+assumed to be one keeps 2048, the width being fitted to the registry file's memory.
+Every-position logits are bit-identical to the 2048 walk at 3851 and 16,415 tokens; a
+prompt the 2048 walk ended in one row differs in that row by 0.008 of a logit at most.
+**Flash-Next keeps 2048 pending measurement.** Its one reading at 4096 on the tensor
+kernel is +7 to +11% at 3851 tokens with no valid quad and 5.1 GB more, in a session
+stopped on swap growth, and it is a ledger item
+(ff87aa3, c41418d and d714f7c, 2026-12-12, [record](../records/qwen4-35b-prefill-round2.md)).
+
+**A DeltaNet forward of more than 16 rows issues its z projection after the scan.**
+The z projection reads only the block's input, so it can be issued on either side of the
+scan with the same result, and both orders run the same kernels on the same inputs.
+Issued after, prefill on Qwen4-35B-A3B is +3.5% at 3851 tokens (three valid quads) and
++0.9% at 15,864 (two); the 35B-A3B graph reads +1.9%, Qwen3.8-27B is level, and
+Flash-Next reads positive with no valid quad. It loses on none of the four, so it is on
+for all of them, with `XWEN_GDN_Z_FIRST_CLASSIC=1` restoring the old order. The gain is
+measured and its mechanism is not established: the scan leaves GPU capacity idle, which
+was the reason to try the order, but the saving is about 10 microseconds a row at 3851
+tokens and 3 at 15,864, and an overlap alone predicts the same per row at both. Two
+rules came out of review. The reorder stops at 16 rows, the widest verify span of either
+drafter kind, so decode and drafted decode keep the order they were measured in. And the
+cache or the verify trail is committed only after the z projection has been issued, in
+both orders, so a failed forward leaves the layer at its entry position
+(5a921d9, c41418d and d714f7c, 2026-12-12, [record](../records/qwen4-35b-prefill-round2.md)).
+
+**The Qwen4-35B-A3B prefill ledger was reopened on outside evidence, and closed again.**
+The paragraph above that calls the up-mix fold "the last prefill lever above the stop
+rule on this checkpoint" was written from the list the arc had been working down. An
+outside estimate said a third of prefill GPU time sat outside the matmuls and that the
+matmul rows ran well under the tensor gemm's 45 TFLOP/s. A per-kernel profile confirmed
+it in outline (35.1% outside the matmuls, matmul rows at 30.9 TFLOP/s) and corrected it
+in one place, the f16 projections being at 45 already. Two levers above the rule came
+out of it, both changes of schedule and neither a kernel: the wide chunk and the z
+reorder, +9.5% together at 3851 tokens. Everything else priced was negative or under
+1.5% and is listed in the record with its number. The rule this leaves: a ledger is
+closed against the list it was built from, and a profile that names every row above 1%
+by its FLOP rate is what a closing statement has to rest on
+(2026-12-12, [record](../records/qwen4-35b-prefill-round2.md)).

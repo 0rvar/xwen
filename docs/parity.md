@@ -420,7 +420,8 @@ others.
 `XWEN_PREFILL_CHUNK=<n>` appears in no row and is not a kernel switch at all: it is the
 prefill chunk every surface feeds the model in (`XwenModel::prefill_chunk`: per
 architecture since 2026-08-30 — 2048 on the MoE checkpoints, 512 on the dense ones; a
-flat 512 before), and the logits-dump ppl pass reads the same accessor so that the ppl
+flat 512 before; since ff87aa3 an official Qwen4-35B-A3B takes 4096 while its cache
+holds at most 16,384 tokens, `XwenModel::prefill_chunk_at`), and the logits-dump ppl pass reads the same accessor so that the ppl
 tier scores the chunk shape generate really runs. It moves numbers only through
 chunk-boundary accumulation order, not arithmetic, but a candidate dumped at a different
 chunk than its reference is comparing two shapes the report does not name, so
@@ -481,6 +482,7 @@ report does not name.
 | `XWEN_MOE_SHEXP_ADD_CLASSIC=1` | computes the MoE classic tail `routed + sigmoid(gate) * shared` as candle's broadcast multiply and add instead of the one-pass kernel `ops::gated_residual_rows`, the default since 96e45e7 wherever the shared expert is gated. `XWEN_MOE_GLUE_CLASSIC` closes the fold too, and a block holding `ReferenceExperts` never takes it. Flint (ungated shared expert) and the dense files never reach it | a timing arm, NOT a control: contraction and reassociation are pinned off in the kernel, so both arms compute the SAME BITS (tested; Qwen4-35B-A3B at 3851 tokens, every position) |
 | `XWEN_HC_WRITE_NORM_CLASSIC=1` | keeps a prefill hyper-connection write-back and the next gate's norm as two launches (`hc_write`, then the read) instead of the one-pass kernels `kernel_hc_write_norm` and `kernel_hc_write_norm_inject`, the default from `XWEN_HC_SPLIT_MAX_N` rows (32) up on both `qwen4exp` checkpoints since 652e873. A one-row step never folds, and the write ahead of a PLE layer is alone on both arms | a real kill switch for the fold and a TIMING arm: bit-identical to the default at every position (Qwen4-35B-A3B at 3851 tokens, Flash-Next at 600), so an A/B with it proves nothing about output. `logits-dump` reports `hc_write_norm` from counters: `mixed 158/160` by default on Qwen4-35B-A3B at 3851 and `classic` under the switch. Stripped by name |
 | `XWEN_HC_UP_MIX_CLASSIC=1` | keeps a prefill hyper-connection up projection and `hc_mix` as two launches instead of the one-dispatch kernels of `hc_up_mix.metal` (`kernel_hc_up_mix_q8_0`, `kernel_hc_up_mix_bf16`), the default on both `qwen4exp` checkpoints since 354a75e wherever the up route is the dense Q8_0 gemm or the split-activation gemm, the geometry tiles, the operands bind and the device gives a thread at most 64 elements of the tile. A read of 8 rows or fewer never folds on either arm, and the fused decode gate is not touched. `XWEN_HC_GEMM_QMATMUL=up` or `both` closes the fold too; `down` does not | a real kill switch for the fold and a TIMING arm: bit-identical to the default at every position (Qwen4-35B-A3B at 3851 tokens, Flash-Next at 600), so an A/B with it proves nothing about output. `logits-dump` reports `hc_up_mix` from counters, `fused` by default and `classic` under the switch, and `hc_routes` counts a folded up projection as `gemm_mix` or `bf16_split_mix`. Stripped by name |
+| `XWEN_GDN_Z_FIRST_CLASSIC=1` | issues the DeltaNet z projection (`attn_gate`) before the scan at every width, the order every forward ran before 5a921d9. By default a forward of more than 16 rows issues it after the scan (`ops::gdn_z_first`); decode and verify spans of up to 16 rows take the old order on both arms. Every GDN checkpoint | a TIMING arm: both orders run the same kernels on the same inputs, so it is bit-identical to the default at every position (Qwen4-35B-A3B and Qwen3.8-27B at 3851 tokens) and an A/B with it proves nothing about output. No provenance field. `parity-gate.ts` does not strip it by name |
 | `XWEN_HC_GEMM_QMATMUL=down\|up\|both` | keeps the named hyper-connection bottleneck projection(s) (`hc_*_down` [320,10240] and `hc_*_up` [10240,320], q8_0) on `QMatMul` at prefill instead of the dense gemm; unset routes both above `dense_mm_min_seq`, from the fused hc read only. The hc planes are dense_mm-only (`QLinear::without_mv_ext`, decisions.md), so at 2..=8 tokens no hc path opens the mv_ext window; that leaves those tokens bitwise on QMatMul only when the fused decode gate is off (`XWEN_HC_CLASSIC`, `XWEN_HC_GATE_CLASSIC`, or `XWEN_HC_GATE_FUSED_MAX_N` below the token count) — by default 1..=8 tokens take the gate, which computes both projections itself and reads neither through `QLinear` | two arms because `up` is a ten-NK-step shape whose win is a measurement; the same precision class and the same `XWEN_DENSE_MM_CLASSIC` pin as the shexp row (~3.7e-4 rel_l2 at both shapes, same test). Not gradeable until qwen4exp has a tier. Provenance `hc_gemm` (schema v9, grandfather "classic"; values classic/fused/down-only/up-only). Stripped by name |
 | `XWEN_DUP_STAGE=<names>` / `XWEN_DUP_REPS=<n>` | duplicate-dispatch probe: re-encodes the named stages' kernel launches `XWEN_DUP_REPS` extra times (default 1) on every multi-token call, dropping the copies' results, so the prefill wall-clock difference against a plain run is that stage's GPU time IN SITU, divided by the rep count. `<names>` is a comma-separated list of `experts`, `experts_down`, `router_proj`, `moe_glue`, `shexp`, `hc`, `hc_gemm`, `gdn`, `gdn_scan`, `sdpa` (the multi-token attention kernel, both architectures), `qsa_score`, `qsa_mask` (the QSA block scoring, and the device mask plus its f16 copy); an unknown name is a hard error at the first probed dispatch, never an ignored entry. NOTE on `shexp` with the fused shared expert (`XWEN_MOE_SHEXP_CLASSIC` unset, token count within `XWEN_MOE_SHEXP_FUSED_MAX_N`): the shared expert's DOWN projection is inside `kernel_moe_epilogue_shexp`, so its cost is priced under `moe_glue`, not `shexp`, and `shexp` covers only the gate/up/SwiGLU/logit kernel; a probe above the ceiling still sees the classic five-dispatch split. Decode (`n == 1`) never repeats unless `XWEN_DUP_DECODE` is also set, which prices a decode stage by the same difference (with more room under the lower bound: a decode chain leaves the GPU idle more often). Read the delta as a LOWER bound for a stage that leaves the GPU idle: the copies write fresh buffers and candle's encoder barriers only on hazards, so they can overlap the original. At decode that bound is the rule rather than the corner case (measured 2026-09-06, log.md): a delta above zero is a FLOOR for the stage and a delta of about zero means it overlaps its own copy, never that it is free, so the probe cannot price a latency-bound decode stage | a measurement INSTRUMENT, not a kill switch: the wrapped launchers are pure functions of tensors the caller already holds, the first (real) result is the one returned, and every copy is discarded, so the arithmetic is identical set or unset. Unlike the profilers it adds no syncs. Stripped by `parity-gate.ts` via an `XWEN_DUP_` prefix match, and by `flashnext-replay.ts`'s blanket `XWEN_*` strip; a stray one would only multiply a gate run's prefill time |
 
@@ -1256,6 +1258,17 @@ audio specials 248070-248076. These comparisons are a hand run. The comparison s
 in the tree, and nothing asserts on the script's output, so the committed gate is the
 replay below.
 
+**The chunk on this checkpoint since ff87aa3.** An official Qwen4-35B-A3B prefills in
+4096-token chunks while its cache holds at most 16,384 tokens, so the command above
+dumps the 3851-token prompt in one forward where it used to take two. `logits-dump`
+reads the logits back in 2048-row slices, and its sidecar key `prefill_chunk` is the
+configured width: 4096 by default here, the pinned value under `XWEN_PREFILL_CHUNK`, the
+architecture's on every other file. It is the width a prefill from position 0 starts
+with and not a per-prompt fact. A reference dumped before ff87aa3 says 2048 and compares
+equal to the bit at 3851 and at 16,415 tokens. The replay gate prefills each fixture in
+one forward, so it never runs a chunk walk and these dumps are what cover the wide chunk
+([record](records/qwen4-35b-prefill-round2.md)).
+
 **Which control arms are real.** On this checkpoint `XWEN_QSA_CLASSIC=1` and
 `XWEN_QSA_HOST_MASK=1` are bit-identical to the default, and so is
 `XWEN_PREFILL_CHUNK=512` at 3851 tokens and `XWEN_MV_EXT_CLASSIC=1` at one-token
@@ -1321,6 +1334,16 @@ counts every multi-row gate read on every path and reads `fused`, `classic`,
 In `hc_routes` a folded up projection is counted under its own route, `gemm_mix` for
 the Q8_0 kernel and `bf16_split_mix` for the bf16 one, and `hc_gemm` and `hc_bf16` read
 as they did ([record](records/qwen4-35b-prefill-hc-up-mix.md)).
+
+Two changes since ff87aa3. `XWEN_PREFILL_CHUNK=512` in the first list was bit-identical
+on the kernels of that day and is not a contract: a width decides which rows share a
+forward, and a row that lands alone runs the one-row kernels. `XWEN_PREFILL_CHUNK=2048`
+is now different chunking from the default here. It is equal to the bit at every
+position at 3851 and 16,415 tokens, where both walks end in a multi-row chunk. At 2049
+tokens the 2048 walk ends in one row, and that row differs by 0.0079 of a logit at most
+with the same argmax. And `XWEN_GDN_Z_FIRST_CLASSIC=1` (5a921d9) is bit-identical on
+every GDN checkpoint by construction, so it joins the first list as a timing arm
+([record](records/qwen4-35b-prefill-round2.md)).
 
 **The noise floor of the hard rule on this checkpoint (2026-12-08).** Nine fixtures of
 256 steps, the three committed ones and six more, graded under the

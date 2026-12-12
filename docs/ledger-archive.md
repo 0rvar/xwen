@@ -3432,6 +3432,10 @@ blocks use of the feature; item (a) is the one with a known trigger.
 
 [Opened 2026-12-08 by the third lever of the Qwen4-35B-A3B perf arc, prefill attention on a Metal-4 tensor kernel at 03325f1 (log.md "Qwen4 prefill attention on a Metal-4 tensor kernel"; records/qwen4-35b-prefill-attention.md). Nothing has closed under this title yet; its one open item is in TODO.md "Prefill performance".]
 
+## Qwen4-35B-A3B prefill round 2 (2026-12-12)
+
+[Opened 2026-12-12 by the second prefill round on Qwen4-35B-A3B, the wide chunk and the z projection behind the scan at d714f7c (log.md "Qwen4 prefill round 2"; records/qwen4-35b-prefill-round2.md). Nothing has closed under this title yet; its one open item is in TODO.md "Prefill performance".]
+
 ## Retired: Image generation
 
 [Retired 2026-09-08: its basis was the profiler's buffer-pool eviction and not the f32 store. The bf16 store was built on the branch `zimage-ffn` (5e7a6ea), is bit-exact, and measured parity within 5% with an unstable sign; the f32-store gemm runs 37-45 TFLOP/s isolated, w2's own class, and bandwidth caps the lever at ~0.2 s per image (decisions.md "The bf16 SwiGLU store is REFUTED"). A half intermediate for w2 is disqualified by a measured activation max of 284,507 against f16's 65,504. Reopen if a future MPP release adds a converting cooperative-tensor store or documents the tile lane layout so a vectorized epilogue can skip the index math, or with a per-row scaled activation folded into w2's gemm, which is a different arc.]

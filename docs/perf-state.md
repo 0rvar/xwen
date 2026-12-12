@@ -49,6 +49,7 @@ reasoning behind the choice that produced it lives in [decisions](decisions.md).
 | Qwen4-35B-A3B | prefill @880 / @3851 / @131,411 | 2681-2695 / 2776-2792 / 1018 tok/s (chunk 2048) | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
 | Qwen4-35B-A3B | prefill since 03325f1, RELATIVE only | +10.0% @3851, +21.2% @16,415 and +33.1% @65,509 against 2d8529a by paired A/B on a shared machine; no absolute figure, the row above is the last one measured and a quiet re-measure is due | 2026-12-08, 03325f1 | `lowpowermode         2` |
 | Qwen4-35B-A3B | prefill since 354a75e, RELATIVE only | on top of the row above at 3851 tokens, each paired against the commit before it: +8.3 to +8.8% (61c4c81 with 96e45e7), +1.8 to +2.6% (652e873), +1.1 to +2.0% (354a75e); about +24% since 2d8529a by arithmetic, not a measurement; the prefill ledger is closed and the quiet re-measure is due ("The prefill ledger is closed after 354a75e", below) | 2026-12-08, 354a75e | `lowpowermode         2` |
+| Qwen4-35B-A3B | prefill since d714f7c, RELATIVE only | on top of the row above, one binary with each lever switched off: +9.5% @3851 (3 valid quads, +9.0 to +10.0), +8.7% @15,864 (1 valid quad) and +1.8% @596; the 4096 chunk alone +7.6% @3851 and +7.4% @15,864, the z reorder alone +3.5% and +0.9%; no absolute figure and the quiet re-measure is still due ("The ledger was reopened on 2026-12-11", below) | 2026-12-12, d714f7c | `lowpowermode         2` |
 | Qwen3.8-Flash-Next | plain decode @596 | 52.9 tok/s | 2026-09-06, 24c4069; its `XWEN_ROUTER_MV_CLASSIC` arm read 50.5 in the same rounds, so +4.8%, ahead in all three | not recorded |
 | Qwen3.8-Flash-Next | plain decode by context | 46 tok/s below the 2048 indexer budget, 44-45 at 3.8k-32k | 2026-08-30, after the QSA block-key cache, fused gather and device-side selection | `powermode 0` |
 | Qwen3.8-Flash-Next | plain decode, 2..8-token forwards | 149.7 tok/s at chunk 8, 108.9 at 4, 68.1 at 2; the `XWEN_HC_GATE_CLASSIC` arm read 93.2 / 69.5 / 38.6, so +57-76% | 2026-09-06, every forward forced to n tokens with `XWEN_PREFILL_CHUNK` | not recorded |
@@ -812,6 +813,26 @@ crossover; and the 16k rows for 652e873 and 354a75e. Until then every figure for
 levers is a paired relative delta and is read that way.
 [Record](records/qwen4-35b-prefill-hc-up-mix.md), "The prefill ledger is closed".
 
+**The ledger was reopened on 2026-12-11, and two levers shipped by d714f7c.** An outside
+estimate put a third of prefill GPU time outside the matmuls and the matmul rows well
+under 45 TFLOP/s. A per-kernel profile at 3851 tokens read 35.1% outside the matmuls and
+the matmul rows at 30.9 TFLOP/s, a 234 ms gap of 1150. Paired on one binary under load,
+`pmset -g` reading ` lowpowermode         2`, relative only until a quiet re-measure:
+the 4096-token chunk below 16,384 tokens of cache is +7.6% of prefill at 3851 tokens
+(six valid quads, +6.8 to +8.8) and +7.4% at 15,864 (two); the z projection behind the
+scan is +3.5% at 3851 (three valid quads) and +0.9% at 15,864 (two); both together are
++9.5% at 3851 (three valid quads), +8.7% at 15,864 (one) and +1.8% at 596 (three). The
+peak footprint beyond the mapped weights is 14.1 GB at 3851 tokens where it was 11.9.
+The first decoded token after a wide chunk costs about 1.5 ms more, once. After both,
+the profile reads 984 ms at 3851 tokens: matmul rows 61.7% at 38.9 TFLOP/s with an 82 ms
+gap to 45, and 38.3% outside the matmuls, unmoved. What is left by row: routed experts
+45 ms of gap, the hyper-connection gemms about 60 ms, the scan 143 ms and bound by its
+own dependency. Everything else priced this round was negative or under 1.5%. On the
+other GDN checkpoints the z reorder reads +1.9% on the 35B-A3B graph (three valid quads)
+and level on Qwen3.8-27B; Flash-Next has no valid quad. The quiet re-measure list above
+stands and gains these two levers at 3851 and 16k.
+[Record](records/qwen4-35b-prefill-round2.md).
+
 The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
 "Levers, ranked".
 
@@ -820,6 +841,10 @@ The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
 Narrative, protocol and the tables that produced these figures live in the log and its
 records, not here:
 
+- [records/qwen4-35b-prefill-round2.md](records/qwen4-35b-prefill-round2.md),
+  the 2026-12-12 wide prefill chunk and the z projection behind the scan: the profile
+  that reopened the ledger, the bound measured per stretch of cache, and everything
+  priced negative.
 - [records/qwen4-35b-prefill-hc-up-mix.md](records/qwen4-35b-prefill-hc-up-mix.md),
   the 2026-12-08 mix folded into the up gemm at prefill: the paired A/B under load, why
   it is half the estimate, and the closing of the prefill ledger.

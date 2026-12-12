@@ -851,6 +851,9 @@ prefill, bitwise, with the table of every prefill profile row above 1%.
 [records/qwen4-35b-prefill-hc-up-mix.md](docs/records/qwen4-35b-prefill-hc-up-mix.md)
 is the seventh: the hyper-connection mix as the up gemm's epilogue at prefill, bitwise,
 and the statement that the prefill ledger is closed.
+[records/qwen4-35b-prefill-round2.md](docs/records/qwen4-35b-prefill-round2.md)
+is the round that reopened it: a 4096-token prefill chunk below 16,384 tokens, the
+DeltaNet z projection issued behind the scan, and everything else priced.
 Ground truth is llama.cpp `src/models/qwen4exp.cpp` at aace1f5 and the GGUF's own
 metadata and tensor table, in that order; transformers' `modular_qwen4_moe.py` is a thin
 subclass of `qwen4_exp` and is for intent.
@@ -992,6 +995,36 @@ The seams, so a change lands in one place:
   gate has not been run on them, its file not being cached; Qwen3.8-27B is held
   bitwise at 600 tokens (decisions.md "Two prefill chains are folded into one kernel
   each", [record](docs/records/qwen4-35b-prefill-gemm-and-folds.md)).
+- **This checkpoint prefills in 4096-token chunks while its cache holds at most 16,384
+  tokens, since ff87aa3**, and it is the only one that does. The width is
+  `Model::wide_prefill_chunk` (`WidePrefillChunk { width, below }` in `src/hub.rs`) and
+  it reaches a model through the identity the load resolved:
+  `Identity::wide_prefill_chunk` grants it to an `Official` Qwen4-35B-A3B and to nothing
+  `Assumed`, and `XwenModel::load_identified` carries it. Plain `XwenModel::load` has no
+  identity and stays at 2048, which is what tests and `spec-verify-bench` get. The walks
+  are pure functions on `Arch` (`wide_chunk_at`, `span_chunk_widths`,
+  `oneshot_chunk_widths`), and every surface asks `XwenModel::prefill_chunk_at`,
+  `prefill_span_chunks` or `oneshot_chunks`; a new prefill loop asks one of those and
+  never `Arch::prefill_chunk_default`. Four things a change will break silently. The
+  bound is on the cache AFTER the forward lands, so a resume at position p goes wide
+  only while p + 4096 <= 16,384; above it the measured gain is zero. A file only
+  assumed to be this checkpoint must keep 2048, the width being fitted to the registry
+  file's memory. Admission prices the wide chunk: `WIDE_CHUNK_SCRATCH_FLOOR` is 15 GiB,
+  fitted to four measured peaks and held 5% above each by a test, and a PINNED width is
+  priced at every position of the window, so pinning 4096 at the default window is
+  refused. And `logits-dump` reads logits back in 2048-row slices; its sidecar key
+  `prefill_chunk` is the configured width, 4096 here, whatever the prompt's length
+  (decisions.md "Qwen4-35B-A3B prefills in 4096-token chunks while its cache holds at
+  most 16,384 tokens", [record](docs/records/qwen4-35b-prefill-round2.md)).
+- **A DeltaNet forward of more than 16 rows issues its z projection after the scan,
+  since 5a921d9**, on every GDN checkpoint and not this one alone (`ops::gdn_z_first`,
+  `LinearAttnBlock::forward_fused_ordered`). Both orders run the same kernels on the
+  same inputs. Two rules: the 16-row gate keeps decode and every verify span on the
+  order they were measured in, and the cache or the verify trail is committed only
+  after the z projection is issued, in both orders, so a failed forward leaves the
+  layer at its entry position. The 3.6 files' parity gate has not been run on it, the
+  files not being cached; Qwen3.8-27B is held bitwise at 3851 tokens (decisions.md "A
+  DeltaNet forward of more than 16 rows issues its z projection after the scan").
 - **The oracle is `reference/llama.cpp-qwen4` at aace1f5**, a third submodule so the
   other pins' floors never move; `bash scripts/build-llamacpp.sh
   reference/llama.cpp-qwen4` builds it. The check is `bun scripts/flashnext-replay.ts
@@ -1096,6 +1129,19 @@ Traps that are silent:
   counts a folded up projection as `gemm_mix` or `bf16_split_mix`, so a script that
   sums the `gemm` and `bf16_split` routes misses the up projections since 354a75e
   ([record](docs/records/qwen4-35b-prefill-hc-up-mix.md)).
+  **Corrected 2026-12-12 (ff87aa3):** the sentence above that calls
+  `XWEN_PREFILL_CHUNK=512` bit-identical was true of the kernels it was measured on
+  and is not a contract. A chunk width changes which rows share a forward, and a row
+  that lands alone runs the one-row kernels. `XWEN_PREFILL_CHUNK=2048` is now different
+  chunking from this checkpoint's default. It is bit-identical at every position at
+  3851 and 16,415 tokens, where both walks end in a multi-row chunk; at 2049 tokens
+  the 2048 walk ends in one row and that row differs by 0.0079 of a logit at most,
+  with the same argmax. So it is the timing arm for the wide chunk, and a control only
+  on a prompt whose partitions were dumped.
+  `XWEN_GDN_Z_FIRST_CLASSIC=1` (5a921d9) is bit-identical on every checkpoint by
+  construction, the two orders running the same kernels on the same inputs, so it is a
+  timing arm and an A/B with it proves nothing about output
+  ([record](docs/records/qwen4-35b-prefill-round2.md)).
 - **The fused hyper-connection decode gate runs on all 81 gates since 4597170, and it
   is a second table row, not a general partition.** Until then it never ran here while
   the dump said `"hc_gate":"fused"`: the down kernel was fitted to Flash-Next's carrier
@@ -1272,7 +1318,7 @@ Prefill: **35B 3081-3090 at 3803 tokens** and **Flash-Next 1140 at 3851** (2026-
 2026-09-05), **Flash-Next 428-456 at 131424** (2026-09-06, sparse-tile attention; 231 that
 morning), **Qwen4-35B-A3B 2776-2792 at 3851** and 1018 at 131,411 (2026-12-07; those are five levers old, 03325f1 putting prefill attention
 on a tensor kernel for +10.0% at 3851, +21.2% at 16k and +33.1% at 65k on top by paired
-A/B on a shared machine, 61c4c81 with 96e45e7 another +8.3 to +8.8% at 3851 on top of that, 652e873 about +2% more and 354a75e +1.6% more, about +24% since 2d8529a by arithmetic, the prefill ledger closed and relative only until a quiet re-measure), the dense **27B 702 at 880 tokens** (2026-07-29; recorded as "at 925" until
+A/B on a shared machine, 61c4c81 with 96e45e7 another +8.3 to +8.8% at 3851 on top of that, 652e873 about +2% more and 354a75e +1.6% more, about +24% since 2d8529a by arithmetic, the prefill ledger closed and relative only until a quiet re-measure; reopened 2026-12-11, and by d714f7c a 4096-token chunk below 16,384 tokens with the z projection behind the scan is +9.5% more at 3851 and +8.7% at 15,864, relative only as well), the dense **27B 702 at 880 tokens** (2026-07-29; recorded as "at 925" until
 2026-09-06, which is the bench fixture's NAME and not its token count). Read a drafted or an A/B figure
 only against the arm measured in its own session.
 

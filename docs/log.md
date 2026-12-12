@@ -4,6 +4,28 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-12 — Qwen4 prefill round 2: a 4096 chunk below 16,384 tokens and the z projection behind the scan, +9.5% at 3851 tokens
+
+[5a921d9](https://github.com/0rvar/xwen/commit/5a921d9),
+[ff87aa3](https://github.com/0rvar/xwen/commit/ff87aa3),
+[c41418d](https://github.com/0rvar/xwen/commit/c41418d) and
+[d714f7c](https://github.com/0rvar/xwen/commit/d714f7c). Relative figures only, the
+machine being shared: paired ABBA quads on one pinned binary, each lever switched off by
+its own switch, `pmset -g` reading ` lowpowermode         2`. The closed prefill ledger
+was reopened on an outside estimate, and a per-kernel profile bore it out. Two changes of
+schedule shipped. Qwen4-35B-A3B prefills in 4096-token chunks while its cache holds at
+most 16,384 tokens: +7.6% at 3851 tokens and +7.4% at 15,864, peak footprint 11.9 to
+14.1 GB, with the bound measured per stretch of cache. A DeltaNet forward of more than 16
+rows issues its z projection after the scan: +3.5% at 3851 on this checkpoint, +1.9% on
+the 35B-A3B graph, level on Qwen3.8-27B. Together +9.5% at 3851 (three valid quads) and
++8.7% at 15,864 (one). Logits are bit-identical at every position on the prompts dumped;
+a prompt whose old walk ended in one row differs in that row by 0.008 of a logit. Review
+moved the cache commit behind the z projection, tied the width to the load's one
+identity, and raised this checkpoint's admission scratch to 15 GiB, the old 8 GiB having
+been under the measured peak. Flash-Next at 4096 read +7 to +11% with no valid quad and
+is a ledger item. One new switch, `XWEN_GDN_Z_FIRST_CLASSIC`, a timing arm.
+[Record](records/qwen4-35b-prefill-round2.md), [figures](perf-state.md), [decisions](decisions.md).
+
 ## 2026-12-08 — Qwen4 prefill: the hyper-connection mix in the up gemm's kernel, +1.6% at 3851 tokens, bitwise, and the prefill ledger closed
 
 [354a75e](https://github.com/0rvar/xwen/commit/354a75e). Relative figures only, the

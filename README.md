@@ -910,7 +910,8 @@ inside its own window rather than past its rope table.
 `--prefill-chunk <tokens>` / `prefill_chunk` is how many prompt tokens go into one prefill
 forward. Unset, the width follows the conversation: the architecture's fitted chunk (2048
 on the MoE checkpoints, 512 on the dense ones) up to 49,152 tokens of context, halved for
-each doubling past that, down to 512. A forward's GPU transients are proportional to the
+each doubling past that, down to 512. Qwen4-35B-A3B alone starts wider, at 4096 while the
+conversation holds at most 16,384 tokens, and takes the architecture's widths after. A forward's GPU transients are proportional to the
 chunk times the cache length while the room left for them by the weights and the KV cache
 is fixed, so a constant chunk is what runs out of working set deep in a long conversation.
 Setting a value pins one width at every position, which is worth doing to measure

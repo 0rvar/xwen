@@ -259,14 +259,23 @@ are record lines. The prefill ledger for Qwen4-35B-A3B is closed. MTP drafting a
 the next live item and ggml-org's re-converted sidecar is out. Nothing is promoted into
 the freed place. The Front is eight.]
 
+[Amended 2026-12-12, after prefill round 2 on Qwen4-35B-A3B (log.md "Qwen4 prefill round
+2: a 4096 chunk below 16,384 tokens and the z projection behind the scan, +9.5% at 3851
+tokens"): the closed prefill ledger was reopened on an outside estimate and two levers
+shipped, +9.5% together at 3851 tokens. One item comes out of it and is promoted to 6,
+the wide chunk on Flash-Next, which read +7 to +11% with no valid quad; the Front had
+room, so nothing is demoted. The expert gemm item at 5 carries a dated line with this
+checkpoint's padding figures. The Front is nine.]
+
 1. **Drafting reads below plain on the 35B-A3B after the router gemv** (Drafting, measured): the default path of the 35B loses 8% at 1k tokens deepening to 37% at 16k, and 4% on a 256-token code prompt, in two independent measurements; the retune sweep either refits `p_min`/depth or flips the default off, and either way is worth more than any entry below
 2. **MTP drafting for Qwen4-35B-A3B on the qwen4exp trunk** (Drafting, unpriced): the largest estimate on the model, +20% on the head ggml-org ships today (llama.cpp's M5 figure) and +35-50% on Qwen's 12-07 head by unsloth's own table, under a plain decode of 85.6 tok/s; the sidecar is ggml-org's alone by the owner's decision and was re-converted from the 12-07 head on 2026-12-07 (repo commit a13293c9, not in the local cache yet), the head graph and the qwen4exp tap contract do not exist, and 35B-A3B drafting reading below plain is the counter-evidence
 3. **Threadgroup-count-against-bytes audit of every decode dispatch** (Decode performance, unpriced): the instrument that would have found the router gemv (+10.3% on the 35B, +4.8% on Flash-Next); occupancy is the third decode cost class and nothing else names the next lever
 4. **Hyper-connection carrier: 672 dispatches/token (35% of all launches), the largest population** (Decode performance, measured): (e) the 8-token decode tail after a ragged prefill read 47.9-52.1 tok/s fused against 55.4-57.6 split, all nine pairs, no valid recheck: a possible ~10% regression on the default path; (a) is a further -96 dispatches, +2%
 5. **Expert gemm efficiency: 14-43% of wall, bracketed by two in-situ A/Bs** (Prefill performance, measured): prefill runs at ~45% of its ~2500 tok/s gemm-only ceiling and 38% of its wall is unpriced; pricing it is an hour and decides the second prefill lever
-6. **Reduce candle's CPU-side locking per dispatch** (Research candidates, measured): 1740 dispatches x 2.4 us is ~4.2 ms of a 19-21 ms token and it attacks the floor every fusion here buys against; the first step is a cheap CPU-vs-wall read
-7. **The 3.6 and 3.8 graphs still prefill attention on candle's steel kernel with a materialized mask** (Prefill performance, measured): attention is 77-81% of the 35B's 128k prefill (156-161 s of 200) on steel, and the head-256 tensor kernel that replaces it shipped for the qwen4exp checkpoints at +10% to +33% of prefill; opening it is one predicate plus the parity gate with the 3.6 files cached
-8. **A time-per-image figure for Qwen-Image 2.1** (Image generation, small): perf-state.md has the section and no figure, every timing so far being low power mode on an unpinned build; the owner is rendering with the model, the direct-conv arm it waited on landed in 1e028be, and an hour with a pinned binary settles how much of the 5.3-6.1 s a step at 1024x1024 is the power mode
+6. **Flash-Next at a 4096-token prefill chunk below 16,384 tokens** (Prefill performance, measured): +7.2 to +10.7% of prefill at 3851 tokens on the default checkpoint, all six wide runs ahead and no valid quad, for 5.1 GB more peak; a quiet session with the swap watched settles it and the 16k row, and the change is one registry arm
+7. **Reduce candle's CPU-side locking per dispatch** (Research candidates, measured): 1740 dispatches x 2.4 us is ~4.2 ms of a 19-21 ms token and it attacks the floor every fusion here buys against; the first step is a cheap CPU-vs-wall read
+8. **The 3.6 and 3.8 graphs still prefill attention on candle's steel kernel with a materialized mask** (Prefill performance, measured): attention is 77-81% of the 35B's 128k prefill (156-161 s of 200) on steel, and the head-256 tensor kernel that replaces it shipped for the qwen4exp checkpoints at +10% to +33% of prefill; opening it is one predicate plus the parity gate with the 3.6 files cached
+9. **A time-per-image figure for Qwen-Image 2.1** (Image generation, small): perf-state.md has the section and no figure, every timing so far being low power mode on an unpinned build; the owner is rendering with the model, the direct-conv arm it waited on landed in 1e028be, and an hour with a pinned binary settles how much of the 5.3-6.1 s a step at 1024x1024 is the power mode
 
 ## Decode performance
 
@@ -533,6 +542,10 @@ the freed place. The Front is eight.]
    Folded in 2026-09-06: the one named gemm-side candidate is BaseRT-M5's shape (arXiv
    2607.00501), gate/up + SiLU kept on the cooperative-tensor accumulators in `mm_id`; the
    gate/up pair was priced at 28-32% of prefill wall by the probe on 2026-09-05.
+   2026-12-12, on Qwen4-35B-A3B: a 64-row tile is 0.65 full at chunk 2048 and 0.79 at
+   4096, and per computed FLOP the kernel runs 33-35 TFLOP/s against dense's 37-41. Tail
+   tiles in a second launch read -1%. Left: 45 ms of a 984 ms forward, 2.5-3.5% at most.
+   [Record](docs/records/qwen4-35b-prefill-round2.md), "Routed-expert padding".
   From: Flash-Next perf ledger, re-ranked from the measured budgets (2026-09-05, step 4).
 
 - [ ] [measured] **GDN prefill (`mixer_delta`, ranked 2nd at 20% by the profiler, unpriced).** No
@@ -542,6 +555,21 @@ the freed place. The Front is eight.]
    of the profiler's 20%. **MoE glue (router, activation, epilogue) is 0.40 s (11.5%)
    by the same probe and ranks above this item; the shared expert is 0.3% and drops off.**
   From: Flash-Next perf ledger, re-ranked from the measured budgets (2026-09-05, step 4).
+
+- [ ] [measured] **Flash-Next at a 4096-token prefill chunk below 16,384 tokens.**
+  Qwen4-35B-A3B takes the wide chunk since ff87aa3 for +7.6% of prefill at 3851 tokens.
+  Flash-Next runs the same graph and attention kernel and keeps 2048. Its one reading,
+  default against `XWEN_PREFILL_CHUNK=4096` at 3851 tokens with `--max-ctx 8192`: +8.9%,
+  +10.7% and +7.2% over three quads, none valid (runs of one arm 2 to 5% apart), all six
+  wide runs ahead of all six default. Peak footprint 20.2 to 25.25 GB, which by
+  arithmetic leaves 7.6 GB of the 107.5 GiB working set over the 82.53 GB trunk where
+  the default leaves 12.7. Swap in use grew 5664 to 8160 MB across the session with no
+  failure, and it was stopped there. The 16k row was not read.
+  Next: a quiet session with nothing else resident, valid quads at 3851 and at 16k with
+  `--max-ctx 32768`, the peak at both, swap sampled per run. Shipping it is a
+  `Model::wide_prefill_chunk` arm, which admission prices at its bound (2026-12-12).
+  [Record](docs/records/qwen4-35b-prefill-round2.md), "Flash-Next at 4096: measured, not shipped".
+  From: Qwen4-35B-A3B prefill round 2 (2026-12-12).
 
 - [ ] [measured] **The 3.6 and 3.8 graphs still prefill attention on candle's steel kernel with a materialized mask.**
   `flash_tc.metal` is the head-256 causal tensor kernel the flash item asked for, and

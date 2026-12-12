@@ -347,3 +347,16 @@ kernel is closer to exact. A precision change at prefill is graded by the gate's
 rule and by a host reference of the plane's own product on inputs captured from a real
 run. This is the instrument the candle-gemm lever has to use
 (2026-12-08, [record](../records/qwen4-35b-prefill-attention.md)).
+
+**The per-checkpoint prefill chunk refuted on 2026-12-07 is taken, on the evidence that
+paragraph asked for.** "The Q8_0 head and a per-checkpoint prefill chunk are REFUTED as
+levers on Qwen4-35B-A3B" above named its own reopening condition, a rate above 2048's at
+another chunk. Its reading (4096 at 2439 to 2617 tok/s against 2048 at 2776, at 3851
+tokens) was taken on 0cd7a8b, a day before prefill attention on this graph moved to the
+tensor kernel. On that kernel 4096 reads +7.6% over 2048 at 3851 tokens and +7.4% at
+15,864, so the checkpoint has a registry field after all, `Model::wide_prefill_chunk`,
+4096 below 16,384 tokens of cache. The Q8_0 head half of that paragraph stands, and so
+does the taper: past 16,384 the wide chunk gains nothing and the architecture's widths
+apply. The decision and its figures are in decisions.md "Qwen4-35B-A3B prefills in
+4096-token chunks while its cache holds at most 16,384 tokens"
+(ff87aa3, 2026-12-12, [record](../records/qwen4-35b-prefill-round2.md)).
