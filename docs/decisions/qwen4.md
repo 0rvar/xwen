@@ -360,3 +360,36 @@ does the taper: past 16,384 the wide chunk gains nothing and the architecture's 
 apply. The decision and its figures are in decisions.md "Qwen4-35B-A3B prefills in
 4096-token chunks while its cache holds at most 16,384 tokens"
 (ff87aa3, 2026-12-12, [record](../records/qwen4-35b-prefill-round2.md)).
+
+**Qwen4-35B-A3B drafts by default with ggml-org's MTP head, at `p_min` 0.5 and depth 3.**
+This closes "There is no drafting on Qwen4-35B-A3B yet" above. The sidecar is
+`mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, ggml-org's re-conversion from Qwen's 2026-12-07
+weights, so the owner's "ggml throughout" holds and nothing was fitted on another file.
+The owner's rule for the default was that every valid prompt reads at or above plain. Two
+paired rounds over twenty frozen prompts, code and chat at 60 to 163, about 4000 and 15,000 to 20,000
+prompt tokens, 256 greedy tokens each, a prompt valid when its two plain runs are within
+3%: 18 valid prompts in each round, none below plain, +0.8% at worst in round 1 and +0.6%
+in round 2, class medians +2.5 to +15.0% and +3.1 to +14.5%. The margin on short chat is
+thin, and with pausing off nothing protects a prompt outside the set. Depth 3 was fitted
+over depths 1 to 4: code wants 3 and depth 4 loses on chat at every floor. The floor went
+to 0.3 on a two-prompt grid and came back to 0.5 on the wide set, where 0.5 wins five
+classes of six with pausing off and the worst prompt at 0.3 is below plain in three
+classes. A zero-flag CLI run fetches and attaches the sidecar, serve prefetches it at
+startup when this checkpoint is the served one, and a request never downloads it
+([5083d9c](https://github.com/0rvar/xwen/commit/5083d9c), 2026-12-12; `pmset -g` reading ` lowpowermode         2`, shared
+machine, relative figures; [record](../records/qwen4-35b-mtp-drafting.md)).
+
+**A Qwen4 verify span runs attention row by row, and every other block stays batched.**
+A forward of 2 to 8 rows under the checkpoint armed for exactly that span runs each QSA
+layer and its indexer through the one-token decode path. On the prefill route a 2-row
+verify at 3800 tokens cost 1.81 plain steps, because above the indexer's budget that
+route masks the whole cache; on the row route it costs 1.31. DeltaNet, the experts, the
+hyper-connection gates, the PLE read and the lm head were left batched on purpose: about
+11 of a plain step's 12 ms is outside attention, so running them as steps makes a k-row
+verify cost k plain steps, and that is the exact arm, kept for the gate only. The price
+of the batch form is that a verified row is its decode step to rounding and not to the
+bit. The first difference is at layer 1, in the two Q8_0 PLE projections, and a router
+near tie widens it; the indexer's budget is not the cause, a first reading that said so
+having compared a quiet stretch of text with an ordinary one. Bitwise rows would need
+multi-row decode kernels for four block families, priced at equal cost and not built
+([35d01ca](https://github.com/0rvar/xwen/commit/35d01ca), 2026-12-11, and the 2026-12-12 study; [record](../records/qwen4-35b-mtp-drafting.md)).

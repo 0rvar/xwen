@@ -232,13 +232,21 @@ the file is really in the HF cache, and an uncached one is a 400 pointing at
 **Qwen4-35B-A3B joined on 2026-12-07** as the second `qwen4exp` checkpoint:
 `ggml-org/Qwen4-35B-A3B-GGUF`, `Qwen4-35B-A3B-Q8_0-0000{1,2,3}-of-00003.gguf`, 49.0 GB
 on disk, alias `qwen4-35b`. Shard 1 is metadata only. 34.9 GB of weights are resident;
-the 11.5 GB IQ4_NL n-gram table is mapped and never uploaded. It is not the default, is
-not auto-fetched and has no drafter wired, on Flash-Next's terms (its section is below).
+the 11.5 GB IQ4_NL n-gram table is mapped and never uploaded. It is not the default and is
+not auto-fetched, on Flash-Next's terms (its section is below). **It drafts by default
+since 2026-12-12** with ggml-org's `mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, from repo
+commit a13293c9: a zero-flag CLI run fetches and attaches it, serve prefetches it at
+startup when this checkpoint is the served one, and a request never downloads it.
 Other repos/files (hub.rs): `ggml-org/Qwen3.6-27B-GGUF`,
 `ggml-org/Qwen3.6-35B-A3B-GGUF` and `ggml-org/Qwen3.8-27B-GGUF`, Q4_K_M. Sizes: 19.1 GB
 (27B), 20.4 GB (35B), 19.0 GB (3.8-27B). Q8_0: 28.6 / 36.9 / 28.6 GB. Drafter sidecars,
-one per checkpoint and TWO kinds: `dflash-*-BF16.gguf` on the 3.6 pair (3.5 GB / 0.8 GB)
-and `mtp-Qwen3.8-27B-Q8_0.gguf` on the 3.8 (3.2 GB). Every drafter accessor on `Model`
+one per checkpoint and THREE kinds: `dflash-*-BF16.gguf` on the 3.6 pair (3.5 GB / 0.8 GB),
+`mtp-Qwen3.8-27B-Q8_0.gguf` on the 3.8 (3.2 GB) and `mtp-Qwen4-35B-A3B-Q8_0.gguf` on
+Qwen4-35B-A3B (2.0 GB), whose head is a different graph from the 3.8's. A sidecar is
+ensured BEFORE its model on every surface, because fetching it can move `refs/main`, and
+a cache miss links every cached file that is the same blob at the new commit before it
+moves the ref (decisions.md "A cache miss carries the cached files forward, and a sidecar
+is ensured before its model"). Every drafter accessor on `Model`
 is `Option`, and Flash-Next is the checkpoint that exercises it: it ships none, so the
 default run decodes plain and says so. MTP sidecars also exist for both 3.6 checkpoints
 and are unused (they have DFlash
@@ -854,6 +862,9 @@ and the statement that the prefill ledger is closed.
 [records/qwen4-35b-prefill-round2.md](docs/records/qwen4-35b-prefill-round2.md)
 is the round that reopened it: a 4096-token prefill chunk below 16,384 tokens, the
 DeltaNet z projection issued behind the scan, and everything else priced.
+[records/qwen4-35b-mtp-drafting.md](docs/records/qwen4-35b-mtp-drafting.md) is the
+drafting arc: the MTP head, the verify row route, the equivalence gate's two arms and
+the default.
 Ground truth is llama.cpp `src/models/qwen4exp.cpp` at aace1f5 and the GGUF's own
 metadata and tensor table, in that order; transformers' `modular_qwen4_moe.py` is a thin
 subclass of `qwen4_exp` and is for intent.
@@ -1025,6 +1036,37 @@ The seams, so a change lands in one place:
   layer at its entry position. The 3.6 files' parity gate has not been run on it, the
   files not being cached; Qwen3.8-27B is held bitwise at 3851 tokens (decisions.md "A
   DeltaNet forward of more than 16 rows issues its z projection after the scan").
+- **The MTP head is `Qwen4MtpHead`, `src/qwen4exp/mtp.rs`, and it is not the 3.8 head
+  with other weights** (2026-12-12). It is one trunk-style layer stored at `blk.40`,
+  built from the trunk's own QSA attention, indexer, MoE and hyper-connection blocks,
+  reusing the target's `token_embd` and `output`. `DrafterKind::Qwen4Mtp` is the third
+  drafter kind, and the chain loop is shared with the 3.8 head through `ChainHead` in
+  `src/drafter.rs`. Four forms fail silently when wrong, and the tests assert wrong graphs
+  outside the bars: the hidden input is the 8192-wide CARRIER before the tail
+  mixer, not the post-norm hidden; `hnorm` is ONE RMS over the whole row; `eh_proj` runs
+  per stream with the embedding in the low half; and a chain step feeds the head's own
+  carrier forward while the lm head reads `nextn.hc_head`'s mix. The head writes no
+  cache image (`image_kind()` is `None`), so on serve a rewind below what it holds, or a
+  page-out and page-in, ENDS drafting for that conversation until a prefill from zero.
+  Its memory is admitted at load (896 bytes a position, 0.23 GB at the full context) and
+  at each K/V growth, and a refused growth caps the head and the reply goes on plain. Its
+  draft context defaults to the whole usable context, `Model::draft_ctx_default`, where
+  the other drafters keep 8192. Head syncs after plain steps are owed and paid in one
+  batched forward (`SyncBacklog` in `decode_loop_mtp`), on the 3.8 head too; a new exit
+  from that loop must flush.
+- **A verify span of 2 to 8 rows runs QSA attention row by row since 35d01ca**,
+  `verify_span_route` in `src/qwen4exp/stack.rs`: under the checkpoint armed for exactly
+  that span, each QSA layer and its indexer take the one-token decode path, and every
+  other block stays batched. A wider span, an unarmed one or `XWEN_VERIFY_ATTN_CLASSIC=1`
+  stays on the prefill route. Three things a change will break silently. The route
+  opens on `armed_span`, which `kv_checkpoint` sets and rollback, cache reset, snapshot
+  restore and `import_full_kv` clear; a new path that replaces the cache must clear it
+  too. A batched row is its decode step to ROUNDING, never to the bit: the first
+  difference is at layer 1's PLE projections, a router near tie widens it, a row that
+  parts moves the later rows of its span, and the indexer's budget is not the cause. And
+  the rollback copies the kept DeltaNet state out of the trail (db86a0d, every GDN
+  checkpoint); installing it by handle keeps two trails resident
+  ([record](docs/records/qwen4-35b-mtp-drafting.md)).
 - **The oracle is `reference/llama.cpp-qwen4` at aace1f5**, a third submodule so the
   other pins' floors never move; `bash scripts/build-llamacpp.sh
   reference/llama.cpp-qwen4` builds it. The check is `bun scripts/flashnext-replay.ts
@@ -1216,6 +1258,23 @@ Traps that are silent:
   (1207)"; the trunk shards are byte-identical, and Qwen's 12-08 commit c93e56b changes
   only its README. So the pending sentence is history. The local HF cache is still on
   snapshot d41263c4 and holds no sidecar: fetch the new one before building.
+  **Corrected 2026-12-12:** the heading of this trap is history too. The Q8_0 sidecar from
+  a13293c9 is wired and on by default (the seam bullets above), and the cache holds it.
+- **Four switches came with drafting, and they are not the same kind.**
+  `XWEN_VERIFY_ROWWISE=1` is different code: the exact arm, an armed span forwarded as
+  one-token decode steps on every architecture, bitwise plain decode at a plain step per
+  row. It is read by VALUE, so `=0` and empty are off. `XWEN_VERIFY_ATTN_CLASSIC=1` is
+  different code on a verify span and the same code on plain decode and prefill, so an
+  A/B with it on either of those proves nothing. `XWEN_MTP_SYNC_EAGER=1` is a timing arm,
+  one head-sync row per plain step, and with the pause controller on it can change which
+  rounds pause. `XWEN_PICK_TRACE=<file>` is an instrument and changes no output.
+  `scripts/parity-gate.ts` strips none of the four from its environment;
+  `scripts/flashnext-replay.ts` strips every `XWEN_*`.
+- **A drafted greedy run is not byte-identical to a plain one on this checkpoint, and
+  that is inside the gate.** The batch verify arm forks where plain held a pick by a few
+  tenths of a logit: code at token 37, held by 0.254. Compare text only under
+  `XWEN_VERIFY_ROWWISE=1`, or grade a fork by plain's margin the way
+  `scripts/spec-equivalence.ts` does.
 
 ## The candle situation
 
@@ -1246,10 +1305,23 @@ trajectory as a witness. A mismatch is also excused when the witness held the de
 less than the band, there is no fixed cap, and the run fails when xwen is off the
 trajectory on more steps than the witness by over `2 * sqrt(xwen + cpu)`, summed over the
 fixtures (26 against 23 with an allowance of 14 on 0cd7a8b, 25 against 23 with 13.9 on
-4597170, both 2026-12-07). Every arm records its top 20 candidates on this checkpoint
+4597170, both 2026-12-07; 24 against 23 with 13.7 on 88b809b, 2026-12-12, under both
+controls with no hard step). Every arm records its top 20 candidates on this checkpoint
 since 4597170, so a pick below fifth place has a gap; no rule changed, `--bin` grades a
 pinned build and `--candidate KEY=VAL` an opt-in (docs/parity.md "The Qwen4
 track", decisions.md "The Qwen4 replay gate grades xwen against llama.cpp's CPU backend").
+
+**Drafting has its own gate, `bun scripts/spec-equivalence.ts`, and it runs two arms**
+(2026-12-12). In greedy mode every prompt runs plain, under the exact arm
+(`XWEN_VERIFY_ROWWISE=1`) and under the batch arm that ships. The exact arm must be
+byte-identical to plain. The batch arm passes when identical, and a fork is excused only
+when plain held its pick at the first differing token by less than 0.5 logit, the replay
+gate's band; excuses are printed and not capped. Each run proves which arm it took from
+`--stats`, each arm must show a full, a partial and a zero accept, and a run with no
+comparison exits nonzero. A default-list checkpoint that is not cached is SKIPPED with a
+line, so a green run names what it did not check: the 3.6 pair has not been run under
+these rules. Sampled mode is a diagnostic and is not exact (docs/parity.md "The drafting
+equivalence gate").
 
 **A green `cargo test` does not mean the cache-backed tests ran.** A great many read the
 real checkpoints and self-skip when the HF cache lacks them. Every one of those skips goes
@@ -1309,7 +1381,9 @@ and **Flash-Next 52.9 at 596 tokens** (it ships no drafter, so it decodes plain;
 **Qwen4-35B-A3B 87.9 at 596 tokens** and 82.8 at 3851, 80.0 at 65k and 76.8 at 131k
 (2026-12-12, 88b809b, plain, a quiet re-measure; drafted by its MTP head at the registry
 defaults 98.8 on the code fixture and 107.0 on chat, +10.6% and +19.6% over plain in the
-same rounds, +17.6 to +17.7% on two 4k prompts). Before that 85.6 and 81.1 (2026-12-07,
+same rounds, +17.6 to +17.7% on two 4k prompts; on by default since 5083d9c, having read
+at or above plain on every valid prompt of twenty in two paired rounds, +0.6% at worst
+and class medians +2.5 to +15.0%, relative only). Before that 85.6 and 81.1 (2026-12-07,
 4597170, plain, no drafter wired; 77.3 and 73.6 for 0cd7a8b in the same rounds, the fused hyper-connection
 gate being +10.7% and +10.2%), against a bytes-only ceiling of 141-148 with the
 hyper-connection planes read as 16-bit. Those absolutes are one lever old: 2d8529a (the
@@ -1340,7 +1414,11 @@ ceilings that rank the remaining levers are in perf-state.md.
 
 ## Drafting (SHIPPED and ON BY DEFAULT; all three checkpoints as of 2026-08-15)
 
-TWO drafter kinds, one verify machinery. `--no-draft` opts out; a zero-flag run fetches
+TWO drafter kinds, one verify machinery. **Amended 2026-12-12: three kinds and a fourth
+checkpoint.** Qwen4-35B-A3B drafts by default with its own MTP head, `Qwen4MtpHead` in
+`src/qwen4exp/mtp.rs`, a chain head like the 3.8's and a different graph (its seam and
+traps are in the Qwen4-35B-A3B section above). The heading's "all three" is the count as
+of 2026-08-15. `--no-draft` opts out; a zero-flag run fetches
 and loads the checkpoint's own sidecar. **Except on the 35B-A3B as of 2026-09-06**, where
 the default is off: its drafted arm now reads below plain at every length (-8% at 1k
 tokens, -37% at 16k), the router gemv having lifted plain decode by 10.3% past the level
@@ -1400,17 +1478,35 @@ Both have the same root and the same fix.
 
 Controller constants: `p_min` PER-CHECKPOINT via `Model::draft_p_min_default()` and depth
 PER-KIND via `Model::draft_max_default()`, both in src/hub.rs; `pause_margin` stays a
-shared 1.0. Values and the acceptance they buy are in
+shared 1.0. **Amended 2026-12-12:** depth and the pause margin are per checkpoint as
+well, read from the checkpoint's drafter entry. `Model::draft_pause_margin_default()` is
+0 on Qwen4-35B-A3B, where the controller measured slower than never pausing, and 1.0 on
+every other checkpoint; the flag and serve's `draft.pause_margin` are unset by default
+and resolve at attach. Qwen4-35B-A3B's values are `p_min` 0.5 and depth 3. The
+controller over-pauses on Qwen3.8-27B too and was not changed (TODO.md). Values and the
+acceptance they buy are in
 [docs/perf-state.md](docs/perf-state.md). `p_min` here is a FULL-VOCAB probability and deliberately NOT llama.cpp's top-10-renormalized one
 (decisions.md), so any cross-check against llama.cpp must run both sides at `p_min` 0 or
 it is comparing two different gates. The standing retune tool is `bun
 scripts/retune-draft.ts` (two-stage, no cell reuse between stages, P9's qualification
 criterion, print-only; `--depth-grid` crosses depth with p_min in stage 1) — if you
-change `hub.rs`'s arms you must also update the script's `SHIPPED_P_MIN` and
-`SHIPPED_DRAFT_MAX` tables, or the next sweep grades against a status quo that no longer
-ships. `bun scripts/spec-equivalence.ts` covers all three checkpoints; its GREEDY mode is
-the gate, and its sampled mode diverges on the shipped 3.6 checkpoints too (near ties,
+change `hub.rs`'s arms you must also update the script's `SHIPPED_P_MIN`,
+`SHIPPED_DRAFT_MAX` and `SHIPPED_MARGINS` tables, or the next sweep grades against a
+status quo that no longer
+ships. `bun scripts/spec-equivalence.ts` covers all four drafting checkpoints; its GREEDY
+mode is the gate, and since 2026-12-12 it runs an exact arm held to byte identity beside
+the batch arm held to a 0.5-logit band (Verification workflow, above). Its sampled mode
+is a diagnostic and diverges on the shipped 3.6 checkpoints too (near ties,
 not a regression — see [docs/perf-state.md](docs/perf-state.md)).
+
+**A drafter never costs a request** (2026-12-12). A sidecar nobody asked for that cannot
+be fetched, a failed attach and a refused growth of the Qwen4 head's K/V are each one
+line and plain decoding; only `--draft official` by name fails on a missing sidecar. A
+drafted one-shot prefill asks admission for its whole transient plus the head's share,
+once, before the warm-up; the plain one-shot loops ask for nothing, their only figure
+being 96 bytes per chunk token per cache token, unmeasured on the sparse-tile route
+(decisions.md "A drafter never costs a request", "A drafted one-shot prefill is admitted
+for its whole transient, and the plain loops are not admitted").
 
 ## serve (INHERITED, partially adapted)
 
@@ -1466,6 +1562,18 @@ DIFFERENT file, so an official name resolves the hub file while the file's own i
 resolves the local one. Speculation is per checkpoint (`DraftMode::{Off,Official,
 Custom}`), resolved at load, so a sidecar-less default checkpoint no longer disables
 drafting for the others.
+
+Three serve behaviours changed with Qwen4 drafting on 2026-12-12. A checkpoint that is
+not auto-fetched and leaves the cache between the listing and the load is the usual 400
+naming `xwen fetch`, a typed `UnselectableCheckpoint` out of `checkpoint_paths`, where
+it was a 500. A server whose served checkpoint is Qwen4-35B-A3B prefetches the sidecar
+at startup, as one serving the 27B pair does; inside a request nothing is downloaded for
+a checkpoint that is not auto-fetched, so an uncached sidecar is a logged line naming
+`xwen fetch` and plain decoding. And a sidecar fetch that fails when nobody asked for a
+drafter is a line and plain decoding at startup, where it used to stop the server. Host
+admission prices drafter planes by the ATTACHED drafter's kind and rate, nothing for the
+Qwen4 head, and a config that pins `draft.ctx` below a served checkpoint's default says
+so in one startup line.
 
 The two dense Qwen3-4B language models joined serve and batch on 2026-09-07, which is
 what forced the vocabulary to become per target (`src/serve/vocab.rs`, the trap list in

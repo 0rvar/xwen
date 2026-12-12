@@ -483,6 +483,10 @@ report does not name.
 | `XWEN_HC_WRITE_NORM_CLASSIC=1` | keeps a prefill hyper-connection write-back and the next gate's norm as two launches (`hc_write`, then the read) instead of the one-pass kernels `kernel_hc_write_norm` and `kernel_hc_write_norm_inject`, the default from `XWEN_HC_SPLIT_MAX_N` rows (32) up on both `qwen4exp` checkpoints since 652e873. A one-row step never folds, and the write ahead of a PLE layer is alone on both arms | a real kill switch for the fold and a TIMING arm: bit-identical to the default at every position (Qwen4-35B-A3B at 3851 tokens, Flash-Next at 600), so an A/B with it proves nothing about output. `logits-dump` reports `hc_write_norm` from counters: `mixed 158/160` by default on Qwen4-35B-A3B at 3851 and `classic` under the switch. Stripped by name |
 | `XWEN_HC_UP_MIX_CLASSIC=1` | keeps a prefill hyper-connection up projection and `hc_mix` as two launches instead of the one-dispatch kernels of `hc_up_mix.metal` (`kernel_hc_up_mix_q8_0`, `kernel_hc_up_mix_bf16`), the default on both `qwen4exp` checkpoints since 354a75e wherever the up route is the dense Q8_0 gemm or the split-activation gemm, the geometry tiles, the operands bind and the device gives a thread at most 64 elements of the tile. A read of 8 rows or fewer never folds on either arm, and the fused decode gate is not touched. `XWEN_HC_GEMM_QMATMUL=up` or `both` closes the fold too; `down` does not | a real kill switch for the fold and a TIMING arm: bit-identical to the default at every position (Qwen4-35B-A3B at 3851 tokens, Flash-Next at 600), so an A/B with it proves nothing about output. `logits-dump` reports `hc_up_mix` from counters, `fused` by default and `classic` under the switch, and `hc_routes` counts a folded up projection as `gemm_mix` or `bf16_split_mix`. Stripped by name |
 | `XWEN_GDN_Z_FIRST_CLASSIC=1` | issues the DeltaNet z projection (`attn_gate`) before the scan at every width, the order every forward ran before 5a921d9. By default a forward of more than 16 rows issues it after the scan (`ops::gdn_z_first`); decode and verify spans of up to 16 rows take the old order on both arms. Every GDN checkpoint | a TIMING arm: both orders run the same kernels on the same inputs, so it is bit-identical to the default at every position (Qwen4-35B-A3B and Qwen3.8-27B at 3851 tokens) and an A/B with it proves nothing about output. No provenance field. `parity-gate.ts` does not strip it by name |
+| `XWEN_VERIFY_ROWWISE=1` | the EXACT verify arm: an armed verify span is forwarded as one-token decode steps (`forward_span_as_steps`), on every architecture, so its logits and post-rollback state are bitwise plain decode's and a drafted greedy run is byte-identical to `--no-draft`. Read by VALUE (`1`, `true`, `t`, `yes`, `y`; empty and `0` are off) and latched at load, which prints one line. Different code from the default batch arm, at a plain step per row; the equivalence gate's strict arm, never a shipping configuration |
+| `XWEN_VERIFY_ATTN_CLASSIC=1` | keeps a 2..8-row armed verify span's QSA attention and indexer on the multi-row prefill route on the `qwen4exp` checkpoints, instead of the row-by-row decode path that is the default since 35d01ca. Different code on a verify span (drift against the decode step 0.0006 / 0.334 / 0.956 median / p99 / max over plain's top five logits, against 0.0004 / 0.185 / 0.735 by default); plain decode and prefill never reach it, so an A/B on either proves nothing |
+| `XWEN_MTP_SYNC_EAGER=1` | syncs a chain head (the 3.8 and Qwen4 MTP heads) with one row after every plain step, the form before 3afe3aa, instead of paying owed rows as one batched forward before the next drafting round. A timing arm: 0.82-0.85 ms a row against 0.14-0.20 batched on Qwen4-35B-A3B. Drafted text with auto-pause off was held identical across the change on Qwen3.8-27B; with the controller on, pause counts can differ |
+| `XWEN_PICK_TRACE=<file>` | instrument: appends one JSON line per draw, the pick and the 20 largest values of its row after controls (logits on greedy, probabilities on sampled). Output is unaffected. `spec-equivalence.ts` sets it per run and drops an inherited one |
 | `XWEN_HC_GEMM_QMATMUL=down\|up\|both` | keeps the named hyper-connection bottleneck projection(s) (`hc_*_down` [320,10240] and `hc_*_up` [10240,320], q8_0) on `QMatMul` at prefill instead of the dense gemm; unset routes both above `dense_mm_min_seq`, from the fused hc read only. The hc planes are dense_mm-only (`QLinear::without_mv_ext`, decisions.md), so at 2..=8 tokens no hc path opens the mv_ext window; that leaves those tokens bitwise on QMatMul only when the fused decode gate is off (`XWEN_HC_CLASSIC`, `XWEN_HC_GATE_CLASSIC`, or `XWEN_HC_GATE_FUSED_MAX_N` below the token count) — by default 1..=8 tokens take the gate, which computes both projections itself and reads neither through `QLinear` | two arms because `up` is a ten-NK-step shape whose win is a measurement; the same precision class and the same `XWEN_DENSE_MM_CLASSIC` pin as the shexp row (~3.7e-4 rel_l2 at both shapes, same test). Not gradeable until qwen4exp has a tier. Provenance `hc_gemm` (schema v9, grandfather "classic"; values classic/fused/down-only/up-only). Stripped by name |
 | `XWEN_DUP_STAGE=<names>` / `XWEN_DUP_REPS=<n>` | duplicate-dispatch probe: re-encodes the named stages' kernel launches `XWEN_DUP_REPS` extra times (default 1) on every multi-token call, dropping the copies' results, so the prefill wall-clock difference against a plain run is that stage's GPU time IN SITU, divided by the rep count. `<names>` is a comma-separated list of `experts`, `experts_down`, `router_proj`, `moe_glue`, `shexp`, `hc`, `hc_gemm`, `gdn`, `gdn_scan`, `sdpa` (the multi-token attention kernel, both architectures), `qsa_score`, `qsa_mask` (the QSA block scoring, and the device mask plus its f16 copy); an unknown name is a hard error at the first probed dispatch, never an ignored entry. NOTE on `shexp` with the fused shared expert (`XWEN_MOE_SHEXP_CLASSIC` unset, token count within `XWEN_MOE_SHEXP_FUSED_MAX_N`): the shared expert's DOWN projection is inside `kernel_moe_epilogue_shexp`, so its cost is priced under `moe_glue`, not `shexp`, and `shexp` covers only the gate/up/SwiGLU/logit kernel; a probe above the ceiling still sees the classic five-dispatch split. Decode (`n == 1`) never repeats unless `XWEN_DUP_DECODE` is also set, which prices a decode stage by the same difference (with more room under the lower bound: a decode chain leaves the GPU idle more often). Read the delta as a LOWER bound for a stage that leaves the GPU idle: the copies write fresh buffers and candle's encoder barriers only on hazards, so they can overlap the original. At decode that bound is the rule rather than the corner case (measured 2026-09-06, log.md): a delta above zero is a FLOOR for the stage and a delta of about zero means it overlaps its own copy, never that it is free, so the probe cannot price a latency-bound decode stage | a measurement INSTRUMENT, not a kill switch: the wrapped launchers are pure functions of tensors the caller already holds, the first (real) result is the one returned, and every copy is discarded, so the arithmetic is identical set or unset. Unlike the profilers it adds no syncs. Stripped by `parity-gate.ts` via an `XWEN_DUP_` prefix match, and by `flashnext-replay.ts`'s blanket `XWEN_*` strip; a stray one would only multiply a gate run's prefill time |
 
@@ -1481,6 +1485,62 @@ which blocks are kept, so the table shows xwen with selection matching the oracl
 selection and not how far a wrong selection would move it. Nothing past 3851 tokens is
 compared, and the checkpoint is capped at 262,144 tokens of its trained 1,048,576 for
 that reason among others. Serve and batch were not run on the checkpoint.
+
+## The drafting equivalence gate
+
+`bun scripts/spec-equivalence.ts` checks that drafting does not change what a checkpoint
+says. It is separate from the oracle gates above: it compares xwen with itself, drafted
+against `--no-draft`, and needs no llama.cpp build. Default list `27b,35b,3.8-27b,qwen4-35b`;
+`--models` takes any spelling the binary takes and refuses a path. A default-list
+checkpoint whose model or sidecar is not cached is skipped with a line, one named with
+`--models` is not, and a run in which no comparison ran exits nonzero. It builds release
+first and refuses to start beside another model process.
+
+Two modes, auto-pause off in both (`--draft-pause-margin 0`):
+
+- **Greedy is the gate**, 128 tokens at `--draft-p-min 0.3`, over a code and a chat prompt
+  and, on `qwen4-35b`, a 3851-token document so that rounds run past the indexer's
+  2048-token budget. Every prompt runs three ways: plain, the exact arm
+  (`XWEN_VERIFY_ROWWISE=1`) and the batch arm, which is what ships.
+- Sampled mode runs under the exact arm at `--draft-p-min 0` and is a diagnostic. It is
+  not exact: the verified rows' softmax runs on the host and plain's on the device, so a
+  draw within a last place of a cumulative boundary can differ. A divergence prints what
+  each run gave both picks at the fork; equal rows mean the sampler stream slipped, rows
+  that differ in the last place mean the boundary case.
+
+Pass rules:
+
+1. The exact arm's text is byte-identical to plain, with no excuse.
+2. The batch arm passes when identical. A fork is excused when plain held its pick at
+   the first differing token by less than 0.5 logit (`BATCH_BAND`, the replay gate's
+   band), read from the `XWEN_PICK_TRACE` files of the two runs. It fails at or above
+   the band, or when the drafted pick is outside plain's top 20. Excuses are not capped;
+   each prints its fork and margin and the last line counts them.
+3. Each run must have drafted and verified, and its `verify arms` line from `--stats`
+   must show the asked arm only, or the run is `WRONG ARM`.
+4. Per checkpoint and per arm the greedy prompts must show a full, a partial and a zero
+   accept, and on `qwen4-35b` a round whose deepest position is past 2048, or the run is
+   `NO COVERAGE`.
+
+The batch arm cannot be held to identity. A span forward and a one-token forward are
+different kernels, and on Qwen4-35B-A3B a near-tie router pick moves a logit by tenths.
+On the tree at [5476de7](https://github.com/0rvar/xwen/commit/5476de7) plus the default
+flip, `--models qwen4-35b,3.8-27b` exits 0 with 14 comparisons and two excused:
+`qwen4-35b` greedy code forks at token 37 where plain held by 0.254, and `3.8-27b` greedy
+chat at token 67, held by 0.014. Coverage on `qwen4-35b`: 68 full, 36 partial and 19 zero
+accepts on the exact arm, 66, 39 and 22 on the batch arm, deepest position 4018. The 3.6
+pair has not been run under these rules, its files not being cached
+(decisions.md "The equivalence gate is an exact arm held strictly and the batch arm held
+to a 0.5-logit band").
+
+The Qwen4 batch arithmetic is also graded row by row against decode steps, and the head
+against llama.cpp, by nine ignored real-checkpoint tests in `src/qwen4exp/mtp.rs`
+(`verify_rows_are_plain_steps*`, `a_batched_verify_rolls_back*`,
+`the_head_matches_llama_cpp*`). They need the cached checkpoint, the sidecar and the
+oracle dumps of `scripts/qwen4-mtp-ref.ts` (`XWEN_QWEN4_MTP_REF_DIR`) and fail without
+them. `scripts/parity-gate.ts` does not strip the four verify and sync switches in the
+table above from its environment, and `scripts/flashnext-replay.ts` strips every
+`XWEN_*`.
 
 ## Limitations
 

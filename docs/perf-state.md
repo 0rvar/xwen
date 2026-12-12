@@ -559,7 +559,9 @@ wall; both are ranked in the record and ledgered in [TODO.md](../TODO.md).
 The heading is older than the figures and stays as written, since headings are never
 renamed. Qwen4-35B-A3B at Q8_0 is a tok/s target as of 2026-12-07 (decisions.md
 "Qwen4-35B-A3B is a design target"), and its first figures were measured the same day.
-There is no drafter wired, so every row is plain decode. Method, raw rounds and the
+There is no drafter wired, so every row is plain decode (true of the rows in this
+section; the checkpoint drafts by default since 2026-12-12, see "Qwen4-35B-A3B drafted by
+its MTP head" below). Method, raw rounds and the
 profile are in [records/qwen4-35b-perf-baseline.md](records/qwen4-35b-perf-baseline.md).
 
 **Current decode, since the fused hyper-connection gate
@@ -720,7 +722,8 @@ none of them measured:
    and attention gemv rate: no estimate that survived a measurement.
 
 Plain decode on this model is therefore near what small kernel work will give, and the
-large lever left is MTP drafting ([TODO.md](../TODO.md)).
+large lever left is MTP drafting ([TODO.md](../TODO.md)). That lever shipped on
+2026-12-12; its figures are under "Qwen4-35B-A3B drafted by its MTP head" below.
 [Record](records/qwen4-35b-decode-kernels.md), "Priced, not built".
 
 **Decode ceiling, as the baseline measured it on 0cd7a8b.** A token reads **4.13 GB of weights** by the tensor table plus about
@@ -880,6 +883,42 @@ four rounds with the arm order reversed every other round, plain beside it:
 
 The first drafted code run, 92.2, was the first drafted run of the session. The two
 long prompts are not in the tree.
+
+### Qwen4-35B-A3B drafted by its MTP head
+
+The registry defaults, fitted 2026-12-11 and 12 and on by default since
+[5083d9c](https://github.com/0rvar/xwen/commit/5083d9c):
+
+| Default | Value | Where |
+| --- | --- | --- |
+| `p_min` | 0.5, a full-vocabulary probability | `Model::draft_p_min_default` |
+| depth | 3 | `Model::draft_max_default` |
+| pause margin | 0, never pausing; 1.0 on every other checkpoint | `Model::draft_pause_margin_default` |
+| draft context | 262,144, the whole usable context; 8192 on every other drafter | `Model::draft_ctx_default` |
+
+The absolute rows are the table above. What the defaults buy across prompts is relative
+only: two paired rounds over twenty frozen prompts, 256 greedy tokens, thinking on, one
+ABBA round per prompt per round, on a shared machine with `pmset -g` reading
+` lowpowermode         2`. A prompt is valid when its two plain runs are within 3% and
+every run decoded 256 tokens. Median and worst valid prompt per class, round 1 then
+round 2:
+
+| Class | Prompt tokens | Valid | Median over plain | Worst over plain |
+| --- | --- | --- | --- | --- |
+| short code | 85-163 | 4, 4 | +15.0%, +14.5% | +4.4%, +4.6% |
+| short chat | 60-66 | 3, 3 | +2.5%, +3.1% | +0.8%, +0.6% |
+| 4k code | 3741-4538 | 4, 4 | +5.1%, +6.8% | +4.5%, +3.8% |
+| 4k chat | 3678-4919 | 4, 4 | +7.4%, +8.8% | +3.6%, +6.0% |
+| 16k code | 14,904-17,821 | 2, 1 | +13.9%, +13.3% | +11.3%, +11.4% |
+| 16k chat | 18,027-19,855 | 1, 2 | +10.6%, +11.9% | +4.9%, +5.8% |
+
+Acceptance at the defaults: 62% of drafted rounds accept in full, 22% in part and 16% not
+at all, and per prompt 60 to 85% of drafted tokens are accepted (137 of 231 to 177 of
+209 in round 2). The same floor and depth at margin 1.0 read class medians of +2.4 to
++10.0% in round 1 with a worst prompt at -3.6%. A verify forward costs 1.28, 1.57 and
+1.79 plain steps for 2, 3 and 4 rows at 600 tokens and 1.31, 1.62 and 1.96 at 3800. The
+per-prompt table, the 0.3 floor and the controller readings are in
+[the record](records/qwen4-35b-mtp-drafting.md).
 
 Flash-Next on the same binary, three rounds: plain decode 54.0 tok/s at 596 tokens
 (52.9 on 24c4069, with +1.0% paired since) and prefill 1824 tok/s at 3851 (1140 on

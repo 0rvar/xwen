@@ -389,3 +389,72 @@ more than one context length, since a short-prompt-only sweep sees less than hal
 loss) whose drafted arm reads above plain from 1k through 16k. If it does, this arm goes
 back to true with the refitted values; if it does not, the item is retired and the sidecar
 stays a flag (2026-09-06).
+
+**The auto-pause margin is per checkpoint, and it is 0 on Qwen4-35B-A3B.** This amends
+"`draft_p_min` is PER-CHECKPOINT" and "The auto-pause controller costs 3-6% on a
+checkpoint it never pauses" above, both of which kept one shared `pause_margin` of 1.0.
+On Qwen4-35B-A3B the controller costs more than it saves. Over twenty frozen prompts in
+two rounds, never pausing is ahead of plain on every valid prompt (+0.8% and +0.6% at
+worst) and ahead of margin 1.0 in five classes of six, while margin 1.0 pauses 60 to 95%
+of rounds on most prompts and reads below plain on five valid prompts in round 1 and
+three in round 2, -3.6% and -3.3% at worst. It is bistable as well: one 20k prompt paused
+0 of 80 rounds in one run and 179 of 205 in the next. `Model::draft_pause_margin_default`
+reads the checkpoint's drafter entry, 0 for Qwen4-35B-A3B and 1.0 for every other. The
+flag and serve's `draft.pause_margin` are unset by default and resolve at attach, so a
+given value pins one margin for every checkpoint a server loads. The controller itself
+was not changed, and it is not simply wrong: three prompts read 2 to 4 points faster at
+1.0 than at 0. Qwen3.8-27B shows the same symptom, pausing 129 of 171 code rounds at its
+defaults, and keeps 1.0 because its one reading at margin 0 is -0.9% on code and +6.9%
+on chat; the redesign is a ledger item ([58a0fa6](https://github.com/0rvar/xwen/commit/58a0fa6), 2026-12-12, `pmset -g` reading
+` lowpowermode         2`; [record](../records/qwen4-35b-mtp-drafting.md), "The pause controller").
+
+**The equivalence gate is an exact arm held strictly and the batch arm held to a 0.5-logit band.**
+`XWEN_VERIFY_ROWWISE=1` forwards a verify span as one-token decode steps, which is
+bitwise plain decode, so drafted greedy text under it must be byte-identical to
+`--no-draft` on every drafting checkpoint. That arm costs a plain step per extra row and
+does not ship. The batch arm ships, and it cannot be bitwise: a span forward and a
+one-token forward are different kernels that reassociate their f32 sums differently, and
+on Qwen4-35B-A3B a near-tie router pick moves a logit by tenths, so its batched text can
+part on rounding alone. Qwen3.8-27B's batch arm forks on a near tie too. So the batch arm
+passes when identical, and a fork is excused when plain held its pick at the first
+differing token by less than 0.5 logit, the replay gate's band, read from the pick traces
+both runs write. At or above the band, or with no readable margin, it fails. There is no
+cap on excuses. Each run proves from `--stats` which arm it took, and each arm must show
+a full, a partial and a zero accept. A greedy mode that ran only the exact arm landed
+first and left the default path ungated, which is why both run. On the arc's
+final tree two forks are excused, at 0.254 on Qwen4-35B-A3B and 0.014 on Qwen3.8-27B
+([abd5036](https://github.com/0rvar/xwen/commit/abd5036), [552181b](https://github.com/0rvar/xwen/commit/552181b), [88b809b](https://github.com/0rvar/xwen/commit/88b809b), [3635c48](https://github.com/0rvar/xwen/commit/3635c48), 2026-12-12;
+[record](../records/qwen4-35b-mtp-drafting.md), "The exact arm and the equivalence gate").
+
+**A drafter never costs a request.** Drafting is an optimisation, so nothing about a
+drafter fails work the target could do without it. A sidecar nobody asked for that
+cannot be fetched is one line and plain decoding, at serve startup and in `generate`,
+`chat` and `batch`; `--draft official` by name still fails, because there the drafter was
+the request. A failed attach on serve is a line and plain decoding. A refused K/V growth
+of the Qwen4 MTP head caps the head at the planes it has, prints one line, and the loop
+decodes plain past it as it does past `--draft-ctx`. A checkpoint that is not
+auto-fetched never has its sidecar downloaded inside a request. Default-on for
+Qwen4-35B-A3B is what made the first of these bite: without it an unreachable hub would
+have stopped a server that could serve ([2b1e634](https://github.com/0rvar/xwen/commit/2b1e634), [44e85ee](https://github.com/0rvar/xwen/commit/44e85ee), [261ddbb](https://github.com/0rvar/xwen/commit/261ddbb),
+[bfebde3](https://github.com/0rvar/xwen/commit/bfebde3), 2026-12-12).
+
+**A drafted one-shot prefill is admitted for its whole transient, and the plain loops are not admitted.**
+The drafted CLI prefill walks the same untiered chunks the plain one does, the plain
+prefill figures having been measured on that walk. It asks admission once, ahead of the
+warm-up and the prefill timer, for the walk's widest forward plus the head's share of it,
+one attention layer against the trunk's count. An earlier form asked for the peak minus
+the load's scratch, and nothing reserves that scratch. The plain one-shot loops ask for
+nothing, as before this arc. The only figure for those forwards is 96 bytes per chunk
+token per cache token, which was never measured on the sparse-tile route, and an ask
+made with it could refuse a 131k-token Flash-Next prefill that runs today. The head's
+share is an estimate and no refusal has been exercised. Reopen the plain loops when a
+one-shot prefill fails on memory ([ca4f9e1](https://github.com/0rvar/xwen/commit/ca4f9e1), [9c5903b](https://github.com/0rvar/xwen/commit/9c5903b), 2026-12-12).
+
+**A rollback that keeps DeltaNet state copies it out of the trail.** Installing the kept
+state by handle left it a view into the span's one state buffer, so two trails stayed
+resident across a drafting streak, about 0.5 GB on Qwen4-35B-A3B at depth 3 and 1.5 GB on
+Qwen3.8-27B by arithmetic. The copy costs 0.78 to 0.90 ms a keeping rollback on
+Qwen4-35B-A3B and 1 to 3 points of drafted decode. Keeping a fully accepted span by
+handle from a buffer of its own was built and measured under 1%, and was not shipped
+([db86a0d](https://github.com/0rvar/xwen/commit/db86a0d), 2026-12-11; [record](../records/qwen4-35b-mtp-drafting.md), "One trail resident, and its three
+points").

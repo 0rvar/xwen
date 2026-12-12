@@ -93,3 +93,20 @@ to half: 10,917 of 4,022,272,000 projection values below the subnormal floor on 
 set and 10,876 on Z-Image's, none above 65504, both reproduced independently. So the
 gemv-versus-gemm difference on this checkpoint is a 1.1e-5 flush, not an overflow, and
 that is a bounded fact to read parity numbers against rather than a hazard (2026-09-06).
+
+**A cache miss carries the cached files forward, and a sidecar is ensured before its model.**
+Fetching Qwen4-35B-A3B's 2 GB sidecar moved `refs/main` to a snapshot that did not hold
+the 49 GB trunk. A miss now asks the hub for main's commit and the file's etag, links
+every cached file that is the same blob at that commit, downloads only when the blob is
+absent, and moves `refs/main` last. The ref is read verbatim and accepted only as a bare
+commit name. The drafter is ensured before the model in `xwen fetch`, in the CLI's
+generator build and in serve's `checkpoint_paths`, so the model resolves against the
+final ref; with the old order a cache holding the trunk on an old snapshot and no sidecar
+exited 0 and the next run could not find the trunk. Only the files of the snapshot
+`refs/main` named before the fetch can fail it: a file only an older snapshot holds is
+left with a printed line, since a failed request about a stale candidate should not fail
+a fetch whose file arrived. A place in the new snapshot that holds a pointer to something
+else, a dangling one included, is a failed carry. A cached file that is another blob
+upstream is left behind and named. Tested against a loopback fake hub and not against
+the real one ([85bb6d9](https://github.com/0rvar/xwen/commit/85bb6d9), [efcea89](https://github.com/0rvar/xwen/commit/efcea89), [1f5cd80](https://github.com/0rvar/xwen/commit/1f5cd80), 2026-12-12;
+[record](../records/qwen4-35b-mtp-drafting.md), "The hub and serve").

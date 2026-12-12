@@ -3367,6 +3367,32 @@ blocks use of the feature; item (a) is the one with a known trigger.
   [Record](records/qwen4-35b-correctness.md), "The slow-path planes".
   From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
 
+[Shipped 2026-12-12 (f06d265 through 5083d9c), moved verbatim: the head, the qwen4exp verify contract and the default all landed, on ggml-org's a13293c9 sidecar. Qwen4-35B-A3B drafts by default at p_min 0.5, depth 3 and no auto-pause, at or above plain on every valid prompt of twenty in two paired rounds (+0.6% at worst, class medians +2.5 to +15.0%) and +10.6 to +19.6% on the short fixtures in a quiet window, which is under the item's +35-50% estimate (log.md "Qwen4-35B-A3B drafts by default with its MTP head"; records/qwen4-35b-mtp-drafting.md). What stays open is two new items in TODO.md "Drafting" under "Qwen4-35B-A3B MTP drafting (2026-12-12)": the pause controller and the DFlash2 evaluation.]
+
+- [x] [unpriced] **MTP drafting for Qwen4-35B-A3B on the qwen4exp trunk.**
+  The owner asked for the model's perf fruit on 2026-12-07 and drafting is the largest
+  one upstream reports: the Hugging Face launch post gives +22% generation speed on an M5
+  at Q4 with 3 drafts. ggml-org ships `mtp-Qwen4-35B-A3B-{BF16,Q8_0,Q4_0}.gguf` (3.76 /
+  2.01 / 1.09 GB): one full QSA attention layer with its indexer, a 256-expert MoE and
+  hyper-connections at `blk.40`, `nextn.{eh_proj, enorm, hnorm, hc_head_*}`, and its own
+  `token_embd` and `output`. Unlike Flash-Next's head this one has a llama.cpp
+  implementation (`qwen4exp.cpp` at aace1f5, `--spec-type draft-mtp`). Missing here:
+  the speculative tap contract on the qwen4exp stack (the same gap as the Flash-Next item
+  below), the head, and a hidden input normalized over the full hc width (upstream
+  #33778). Qwen pushed new MTP weights on 2026-12-07 and every published sidecar predates
+  them, so the first step is checking for a re-converted sidecar or converting one.
+  2026-12-07, evening: unsloth re-converted (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB);
+  its table reads 1.51-1.63x on the new head against 1.31-1.34x on the old (B200, Q4), so
+  est. +35-50% here. Promoted to the Front. [Baseline](records/qwen4-35b-perf-baseline.md).
+  2026-12-07, night: the owner decided the sidecar is ggml-org's ONLY ("ggml throughout"),
+  so unsloth's file is not registered and not measured. First step: check ggml-org for the
+  12-07 head; build against its current sidecar meanwhile and refit when it lands.
+  [Decisions](decisions/qwen4.md), "There is no drafting on Qwen4-35B-A3B yet".
+  2026-12-08: ggml-org re-converted (a13293c9, from Qwen's e45bb95); the local cache is on
+  d41263c4 with no sidecar. Next: fetch `mtp-Qwen4-35B-A3B-Q8_0.gguf`, then the tap contract
+  in src/qwen4exp/stack.rs and the head beside src/mtp.rs, graded against llama.cpp at `p_min` 0.
+  From: Deferred from the Qwen4-35B-A3B correctness arc (2026-12-07).
+
 ## Qwen4-35B-A3B perf baseline (2026-12-07)
 
 [Opened 2026-12-07 by the first pinned figures and the decode and prefill profile of Qwen4-35B-A3B at 0cd7a8b (log.md "Qwen4-35B-A3B's first figures"; records/qwen4-35b-perf-baseline.md). Nothing has closed under it yet; its open items are the three low-occupancy decode kernels in TODO.md "Decode performance" and the candle f32 gemms and the strided copies in "Prefill performance". The levers it priced on items older than itself are dated lines there: the hyper-connection gate, MTP drafting and the prefill flash kernel.]
@@ -3435,6 +3461,10 @@ blocks use of the feature; item (a) is the one with a known trigger.
 ## Qwen4-35B-A3B prefill round 2 (2026-12-12)
 
 [Opened 2026-12-12 by the second prefill round on Qwen4-35B-A3B, the wide chunk and the z projection behind the scan at d714f7c (log.md "Qwen4 prefill round 2"; records/qwen4-35b-prefill-round2.md). Nothing has closed under this title yet; its one open item is in TODO.md "Prefill performance".]
+
+## Qwen4-35B-A3B MTP drafting (2026-12-12)
+
+[Opened 2026-12-12 by the arc that wired ggml-org's MTP head for Qwen4-35B-A3B and turned drafting on by default at 5083d9c (log.md "Qwen4-35B-A3B drafts by default with its MTP head"; records/qwen4-35b-mtp-drafting.md). Nothing has closed under this title yet; its two open items are in TODO.md "Drafting".]
 
 ## Retired: Image generation
 

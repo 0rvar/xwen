@@ -633,3 +633,16 @@ span. Live throughput uses those completed measurements. Batch phase rates remai
 unreliable under shared generator accounting, so the table shows counts and total
 duration. Image events track accepted and rejected submissions through terminal
 cleanup, with phase times from completed runs. [Scope and limits](../records/serve-activity.md).
+
+**A checkpoint that left the cache is a 400, and a served Qwen4-35B-A3B prefetches its sidecar at startup (2026-12-12).**
+A checkpoint that is not auto-fetched is listed and selectable only while cached. One
+that leaves the cache between the listing and the load used to surface as a 500, the
+backstop in `checkpoint_paths` refusing with an untyped error. It is a typed refusal now
+and the client gets the usual 400 naming `xwen fetch`. Since Qwen4-35B-A3B drafts by
+default, `xwen serve` fetches its sidecar at startup when it is the served checkpoint, as
+it does for the 27B pair, and a fetch that fails there is a line and plain decoding.
+Inside a request nothing is downloaded for it: a cached sidecar attaches, and an uncached
+one is a logged line naming `xwen fetch`. On this checkpoint a rewind below what the head
+holds, or a page-out and page-in, ends drafting for that conversation, the head writing
+no cache image ([4b8ed35](https://github.com/0rvar/xwen/commit/4b8ed35), [2b1e634](https://github.com/0rvar/xwen/commit/2b1e634), [5083d9c](https://github.com/0rvar/xwen/commit/5083d9c);
+decisions.md "A drafter never costs a request").

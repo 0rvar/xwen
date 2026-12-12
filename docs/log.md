@@ -4,6 +4,22 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-12 — Qwen4-35B-A3B drafts by default with its MTP head, at or above plain on every valid prompt of twenty
+
+[f06d265](https://github.com/0rvar/xwen/commit/f06d265) through [5083d9c](https://github.com/0rvar/xwen/commit/5083d9c). ggml-org's `mtp-Qwen4-35B-A3B-Q8_0.gguf` is
+wired as a third drafter kind and is on by default at `p_min` 0.5, depth 3 and no
+auto-pause. Over twenty frozen prompts in two paired rounds, `pmset -g` reading
+` lowpowermode         2` on a shared machine, the drafted arm is at or above plain on
+all 18 valid prompts of each round, +0.8% and +0.6% at worst, class medians +2.5 to
++15.0%; the absolute rows are in the quiet re-measure below. A verify span of 2 to 8 rows
+runs attention row by row (1.31 plain steps for 2 rows at 3800 tokens, from 1.81), head
+syncs are batched, and the pause margin is per checkpoint, 0 here. The equivalence gate
+holds an exact row-wise arm to byte identity and excuses a batch-arm fork inside a
+0.5-logit band. A sidecar fetch carries the cached trunk forward, and a drafter that
+cannot be had never fails a request. Not run: the gate on the 3.6 pair, whose files are
+not cached.
+[Record](records/qwen4-35b-mtp-drafting.md), [figures](perf-state.md), [decisions](decisions.md).
+
 ## 2026-12-12 — Quiet re-measure on 88b809b: Qwen4-35B-A3B 87.9 tok/s plain at 596 tokens, 3853 tok/s prefill at 3851, drafted +10.6 to +19.6%
 
 [88b809b](https://github.com/0rvar/xwen/commit/88b809b), one pinned binary, one model process at a time,
