@@ -1216,7 +1216,7 @@ mod tests {
     #[test]
     #[ignore = "needs the cached checkpoint and an oracle dump"]
     fn a_batched_verify_rolls_back_to_every_accepted_prefix_on_the_real_checkpoint() {
-        rollbacks_land_on_the_accepted_prefix(TRAJECTORIES[0], 200, 0.999, 1e-4, 0.95);
+        rollbacks_land_on_the_accepted_prefix(TRAJECTORIES[0], 200, 0.999, 1e-4, 0.95, 4e-4);
     }
 
     /// The same with the span past the indexer's budget, where a decode step
@@ -1231,6 +1231,7 @@ mod tests {
             ABOVE_COS_BAR,
             ABOVE_KL_BAR,
             ABOVE_WRONG_BAR,
+            ABOVE_WRONG_KL,
         );
     }
 
@@ -1240,6 +1241,7 @@ mod tests {
         cos_bar: f64,
         kl_bar: f64,
         wrong_bar: f64,
+        wrong_kl: f64,
     ) {
         let device = Device::new_metal(0).expect("a Metal device");
         let trunk = hub::cached_model(Model::Qwen4_35BA3B)
@@ -1269,6 +1271,7 @@ mod tests {
         let start = model.take_cache_snapshot().unwrap();
 
         let (mut worst, mut worst_kl, mut nearest_wrong) = (1f64, 0f64, 0f64);
+        let mut nearest_wrong_kl = f64::INFINITY;
         let mut outside = Vec::new();
         for span in 2..=5usize {
             for commit in 0..=span {
@@ -1317,7 +1320,11 @@ mod tests {
                     let wrong = probe(&mut model, base + commit, base + commit - 1);
                     let w = grade(&wrong, &want, vocab);
                     nearest_wrong = nearest_wrong.max(w.cos_min);
-                    if w.cos_min > wrong_bar {
+                    nearest_wrong_kl = nearest_wrong_kl.min(w.kl_max);
+                    // Outside on both measures: on a text that repeats itself
+                    // a prefix one token short keeps a high cosine, and the
+                    // divergence is what still tells it from the right one.
+                    if w.cos_min > wrong_bar || w.kl_max < wrong_kl {
                         outside.push(format!(
                             "span {span} commit {commit}: a prefix one token short reads {w:?}"
                         ));
@@ -1327,11 +1334,13 @@ mod tests {
         }
         eprintln!(
             "{name} from {base}: lowest cosine after a rollback {worst:.6}, largest KL \
-             {worst_kl:.2e}; nearest wrong prefix {nearest_wrong:.3}"
+             {worst_kl:.2e}; nearest wrong prefix cosine {nearest_wrong:.3}, KL \
+             {nearest_wrong_kl:.2e}"
         );
         assert!(
             outside.is_empty(),
-            "outside cosine {cos_bar} or KL {kl_bar}, or a wrong prefix above {wrong_bar}:\n{}",
+            "outside cosine {cos_bar} or KL {kl_bar}, or a wrong prefix above cosine {wrong_bar} \
+             or below KL {wrong_kl}:\n{}",
             outside.join("\n")
         );
     }
@@ -1347,9 +1356,9 @@ mod tests {
     /// a decode step are different kernels, and on this checkpoint a near-tie
     /// in a top-8 router moves a top-five logit by tenths. What this holds is
     /// that it is rounding and nothing positional: the typical row within a
-    /// few hundredths of a logit, a late row of a span no worse than its first,
-    /// and no argmax overturned where plain decode's margin was outside the
-    /// replay gate's band.
+    /// few thousandths of a logit at every place in a span, the rows that
+    /// parted on a near tie within the bars, and no argmax overturned where
+    /// plain decode's margin was outside the replay gate's band.
     ///
     /// The drift it prints is the other half of why a drafted run is not
     /// token-identical to a plain one here: the same rows against a run that
@@ -1359,28 +1368,23 @@ mod tests {
     #[test]
     #[ignore = "needs the cached checkpoint and an oracle dump"]
     fn verify_rows_are_plain_steps_to_rounding_on_the_real_checkpoint() {
-        verify_rows_against_plain_steps(&TRAJECTORIES, 64, 240, ROW_MEDIAN_BAR, ROW_P99_BAR);
+        verify_rows_against_plain_steps(&TRAJECTORIES, 64, 240, ROW_BARS);
     }
 
     /// The same rows past the indexer's budget.
     #[test]
     #[ignore = "needs the cached checkpoint and the long oracle dump"]
     fn verify_rows_are_plain_steps_above_the_indexers_budget() {
-        verify_rows_against_plain_steps(
-            &[LONG],
-            BUDGET + 52,
-            240,
-            ABOVE_ROW_MEDIAN_BAR,
-            ABOVE_ROW_P99_BAR,
-        );
+        verify_rows_against_plain_steps(&[LONG], BUDGET + 52, 240, LONG_ROW_BARS);
     }
 
-    /// The long text again with the span below the budget, so what the text
-    /// costs can be read apart from what the depth costs.
+    /// The long text again with the span below the budget, on a stretch where
+    /// few rows part from their plain step: it reads inside the short
+    /// fixtures' bars and is held to them.
     #[test]
     #[ignore = "needs the cached checkpoint and the long oracle dump"]
     fn verify_rows_are_plain_steps_on_the_long_text_below_the_budget() {
-        verify_rows_against_plain_steps(&[LONG], 600, 240, ABOVE_ROW_MEDIAN_BAR, ABOVE_ROW_P99_BAR);
+        verify_rows_against_plain_steps(&[LONG], 600, 240, ROW_BARS);
     }
 
     /// Bars for a verify row against the plain step from the same state, as
@@ -1388,21 +1392,50 @@ mod tests {
     /// 2026-12-11 over 1920 rows: median 0.0004, p99 0.19, largest 0.74. The
     /// median bar is what a wrong kernel or a misplaced row breaks; the p99
     /// bar is the width of this checkpoint's router near-ties.
-    const ROW_MEDIAN_BAR: f32 = 0.002;
-    const ROW_P99_BAR: f32 = 0.4;
+    const ROW_BARS: RowBars = RowBars {
+        median: 0.002,
+        p99: 0.4,
+        max: 2.0,
+    };
+
+    /// What a run of verify rows is held to, as the largest difference over
+    /// plain's top five logits: the typical row, the width of the rows that
+    /// parted from their step on a near tie, and a ceiling no near tie
+    /// reaches and a misplaced row passes at once.
+    #[derive(Clone, Copy)]
+    struct RowBars {
+        median: f32,
+        p99: f32,
+        max: f32,
+    }
     /// Hard mismatches allowed: a row whose argmax is not the plain step's
     /// although plain held its pick by the band or more. None was seen in 1920
     /// rows; the largest single delta seen is above the band, so one can occur
     /// on rounding alone and two in a run is the first count that is not that.
     const ROW_HARD_ALLOWED: usize = 1;
-    /// The row bars with the span past the indexer's budget. Read on
-    /// 2026-12-12 over 960 rows from position 2100: median 0.0016, p99 0.87,
-    /// largest 2.14, no argmax change; the same text from position 600 reads
-    /// 0.0006 and 0.093. Rows after a span's first carry the width (p90 0.14
-    /// to 0.23 against the first row's 0.0045), so a batched row past the
-    /// budget is further from its plain step than one below it.
-    const ABOVE_ROW_MEDIAN_BAR: f32 = 0.004;
-    const ABOVE_ROW_P99_BAR: f32 = 1.5;
+    /// The row bars on the long text from position 2100. Read on 2026-12-12
+    /// over 960 rows: median 0.0016, p99 0.87, largest 2.14, no argmax change.
+    /// The same text from position 600 reads 0.0006 and 0.093 and takes the
+    /// short fixtures' bars.
+    ///
+    /// The indexer's budget is not what separates the two. Spans of five rows
+    /// every 20 positions from 600 to 3820 read alike on both sides of it: rows
+    /// after a span's first at median 0.0015 and p99 0.98 below the budget (288
+    /// rows) and 0.0017 and 0.76 above it (356), a quarter of them parting from
+    /// their plain step by more than rounding on either side; the stretch from
+    /// 600 is a quiet one. Handing a batched row the blocks its plain step
+    /// kept moves none of those figures, so the indexer's cut is one more near
+    /// tie beside the routers' and not a second rule.
+    ///
+    /// Rows after a span's first carry the width because a row that parts
+    /// leaves DeltaNet state and keys the later rows of its span read: a first
+    /// row parts on one span in twenty to one in ten, a later row on one in
+    /// four.
+    const LONG_ROW_BARS: RowBars = RowBars {
+        median: 0.004,
+        p99: 1.5,
+        max: 4.0,
+    };
     /// The rollback bars past the budget, on a text that repeats itself, where
     /// a prefix one token short reads close: cosine 0.9949 at worst for the
     /// right prefix with KL at most 1.9e-7, and 0.956 for the nearest wrong
@@ -1410,14 +1443,9 @@ mod tests {
     const ABOVE_COS_BAR: f64 = 0.99;
     const ABOVE_KL_BAR: f64 = 1e-5;
     const ABOVE_WRONG_BAR: f64 = 0.98;
+    const ABOVE_WRONG_KL: f64 = 4e-5;
 
-    fn verify_rows_against_plain_steps(
-        names: &[&str],
-        base: usize,
-        tokens: usize,
-        median_bar: f32,
-        p99_bar: f32,
-    ) {
+    fn verify_rows_against_plain_steps(names: &[&str], base: usize, tokens: usize, bars: RowBars) {
         let device = Device::new_metal(0).expect("a Metal device");
         let trunk = hub::cached_model(Model::Qwen4_35BA3B)
             .expect("the Qwen4-35B-A3B checkpoint is not in the Hugging Face cache");
@@ -1523,14 +1551,30 @@ mod tests {
                 quantile(&mut at, 0.9)
             );
         }
+        let max = every[every.len() - 1];
         assert!(
-            median <= median_bar,
-            "median top-five delta {median}, bar {median_bar}"
+            median <= bars.median,
+            "median top-five delta {median}, bar {}",
+            bars.median
         );
-        assert!(p99 <= p99_bar, "p99 top-five delta {p99}, bar {p99_bar}");
+        assert!(
+            p99 <= bars.p99,
+            "p99 top-five delta {p99}, bar {}",
+            bars.p99
+        );
+        assert!(
+            max <= bars.max,
+            "largest top-five delta {max}, bar {}",
+            bars.max
+        );
+        // The TYPICAL row at each place in a span is rounding, like the first:
+        // each later place's median within three times the first's. The tail
+        // is another matter and the p99 bar's: a later row inherits the state
+        // of any earlier row of its span that parted on a near tie.
         assert!(
             medians.iter().all(|m| *m <= 3.0 * medians[0].max(0.0005)),
-            "a late row of a span is worse than its first: {medians:?}"
+            "the median row at a later place in a span is over three times the first place's: \
+             {medians:?}"
         );
         // The replay gate's form, with the plain step as the trajectory: a
         // mismatch is excused when plain held its pick by less than the band,

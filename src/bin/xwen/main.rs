@@ -2260,8 +2260,17 @@ fn main() -> Result<()> {
                         spec.deepest_spec_pos,
                     );
                     if spec.sync_rows > 0 {
+                        let batched = if spec.sync_batched_rows > 0 {
+                            format!(
+                                "; {} of them in batches at {:.2}ms/row",
+                                spec.sync_batched_rows,
+                                spec.sync_batched_ms / spec.sync_batched_rows as f64,
+                            )
+                        } else {
+                            String::new()
+                        };
                         eprintln!(
-                            "         head sync: {} rows in {:.1}ms ({:.2}ms/row), outside the rounds",
+                            "         head sync: {} rows in {:.1}ms ({:.2}ms/row{batched}), outside the rounds",
                             spec.sync_rows,
                             spec.sync_ms,
                             spec.sync_ms / spec.sync_rows as f64,

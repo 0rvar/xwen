@@ -262,6 +262,10 @@ pub struct SpecStats {
     /// its own, and the rows they wrote. Outside every round's time.
     pub sync_ms: f64,
     pub sync_rows: usize,
+    /// The part of `sync_ms` and `sync_rows` that went in syncs of two rows or
+    /// more, where a row's cost is the row's and not a launch's.
+    pub sync_batched_ms: f64,
+    pub sync_batched_rows: usize,
 }
 
 impl SpecStats {
@@ -296,16 +300,28 @@ impl SpecStats {
     fn note_sync(&mut self, ms: f64, rows: usize) {
         self.sync_ms += ms;
         self.sync_rows += rows;
+        if rows >= 2 {
+            self.sync_batched_ms += ms;
+            self.sync_batched_rows += rows;
+        }
     }
 
-    /// What one owed head row has cost so far in this reply, in milliseconds:
-    /// the deferred syncs' time over the rows they wrote, and zero until the
-    /// first one has run.
+    /// What one more owed head row costs a run that is decoding plainly, in
+    /// milliseconds: the batched syncs' time over the rows they wrote.
+    ///
+    /// A paused run owes its rows in batches, so a plain step's share is a
+    /// row of a batch. A sync of one row is a different thing: it is a whole
+    /// launch for one row, several times a batched row on the shipped heads, and
+    /// it happens because a DRAFTED round is about to read the head. Charging
+    /// it to the plain steps would make plain decode look dearer than it is
+    /// exactly while the controller is deciding whether to pause. Until a
+    /// batch has gone in there is nothing to read the cost off and the charge
+    /// is zero, which is at most one backlog of plain steps.
     fn sync_ms_per_row(&self) -> f64 {
-        if self.sync_rows == 0 {
+        if self.sync_batched_rows == 0 {
             0.0
         } else {
-            self.sync_ms / self.sync_rows as f64
+            self.sync_batched_ms / self.sync_batched_rows as f64
         }
     }
 
@@ -3332,11 +3348,11 @@ impl Generator {
             );
             stats.note_accept_shape(matched, drafts.len(), committed.len(), n_past);
             if accounted {
-                // A plain step that left a head row owing is charged that row's
-                // share of the batched sync it will go in with, so the plain
-                // comparator carries what keeping the head in step costs, spread
-                // evenly over the steps that owe it and not on whichever round
-                // the flush happens to follow.
+                // A plain step that left a head row owing is charged a row of
+                // a batched sync, so the plain comparator carries what keeping
+                // the head in step costs a paused run, spread evenly over the
+                // steps that owe it and not on whichever round the flush
+                // happens to follow.
                 let owed_ms = if owes_sync {
                     stats.sync_ms_per_row()
                 } else {
@@ -5137,6 +5153,15 @@ mod tests {
         assert_eq!(s.spec_draft_ms, 9.0);
         assert_eq!(s.full_accept_rounds, 1);
         assert_eq!(s.full_accept_tokens, 4);
+        // A plain step is charged a batched row, never a one-row launch.
+        assert_eq!(s.sync_ms_per_row(), 0.0);
+        s.note_sync(0.8, 1);
+        assert_eq!(s.sync_ms_per_row(), 0.0);
+        s.note_sync(4.0, 32);
+        s.note_sync(0.9, 1);
+        s.note_sync(1.0, 8);
+        assert_eq!(s.sync_ms_per_row(), 5.0 / 40.0);
+        assert_eq!((s.sync_rows, s.sync_ms), (42, 0.8 + 4.0 + 0.9 + 1.0));
         // The accept shapes: all, some and none of a draft, and no draft.
         s.note_accept_shape(3, 3, 4, 100);
         s.note_accept_shape(1, 3, 2, 2100);
