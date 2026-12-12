@@ -918,7 +918,9 @@ impl XwenModel {
     /// Admit what a DRAFTED one-shot prefill of `len` tokens takes: the whole
     /// transient of its widest forward ([`drafted_oneshot_ask`]), on top of
     /// what the host holds now. `head_layers` is how many attention layers a
-    /// chain head syncs beside each chunk, zero for a drafter that has none.
+    /// chain head syncs beside each chunk, zero for a drafter that has none,
+    /// and `head_ctx` the positions that head holds, past which it syncs
+    /// nothing.
     ///
     /// The load prices the tiered walk a server feeds
     /// ([`peak_prefill_transient_bytes`]) and reserves nothing: admission is a
@@ -927,7 +929,12 @@ impl XwenModel {
     /// one-shot walk does not tier, so the ask is its own peak and not a
     /// difference against the load's. Call it where the prompt's length is
     /// known and before any chunk goes in, a warm-up's included.
-    pub fn admit_oneshot_prefill(&self, len: usize, head_layers: usize) -> Result<()> {
+    pub fn admit_oneshot_prefill(
+        &self,
+        len: usize,
+        head_layers: usize,
+        head_ctx: usize,
+    ) -> Result<()> {
         if !crate::memory::is_managed() || !self.cfg.arch.tapers_prefill_chunk() {
             return Ok(());
         }
@@ -941,6 +948,7 @@ impl XwenModel {
             len,
             attn_layers,
             head_layers,
+            head_ctx,
         );
         if need > 0 {
             crate::memory::admit_additional("one-shot prefill", need)?;
@@ -2292,7 +2300,10 @@ fn flint_scratch_bytes(arch: Arch, n_kv: usize) -> u64 {
 /// `chunk x cache length` product as [`peak_prefill_transient_bytes`], over the
 /// walk the one-shot paths feed, which keeps the architecture's fitted width at
 /// every position (`XwenConfig::oneshot_chunk_widths`). Its last forward is
-/// its widest.
+/// its widest. What a drafted run is admitted for is [`drafted_oneshot_ask`],
+/// which is this figure when no head syncs beside the trunk; the tests hold
+/// the two together.
+#[cfg(test)]
 fn oneshot_peak_transient_bytes(
     arch: crate::config::Arch,
     wide: Option<crate::hub::WidePrefillChunk>,
@@ -2309,13 +2320,18 @@ fn oneshot_peak_transient_bytes(
 }
 
 /// What a drafted one-shot prefill of `len` tokens is admitted for: the
-/// trunk's widest forward ([`oneshot_peak_transient_bytes`]), plus a chain
-/// head's sync of the same chunk over the same cache.
+/// most any one chunk of the walk takes, the trunk's forward
+/// ([`oneshot_peak_transient_bytes`] is its peak) plus a chain head's sync of
+/// the rows of that chunk the head holds.
 ///
 /// The head's forward is issued behind the trunk's and its transients sit in
 /// the same pool until the next drain. It is `head_layers` attention layers
 /// where the trunk's estimate covers `attn_layers`, so it is priced as that
-/// share of the trunk's figure, rounded up.
+/// share of a trunk forward over the same rows, rounded up. The head takes
+/// rows only below `head_ctx`, its own context: a chunk that straddles it is
+/// priced for the rows under it, and one wholly past it adds nothing, so a
+/// head with a short `--draft-ctx` is not charged for the deep chunks it
+/// never sees.
 fn drafted_oneshot_ask(
     arch: crate::config::Arch,
     wide: Option<crate::hub::WidePrefillChunk>,
@@ -2323,10 +2339,21 @@ fn drafted_oneshot_ask(
     len: usize,
     attn_layers: usize,
     head_layers: usize,
+    head_ctx: usize,
 ) -> u64 {
-    let trunk = oneshot_peak_transient_bytes(arch, wide, pinned, len);
-    let head = (trunk * head_layers as u64).div_ceil(attn_layers.max(1) as u64);
-    trunk + head
+    let mut pos = 0usize;
+    let mut peak = 0u64;
+    for chunk in arch.oneshot_chunk_widths(wide, pinned, len) {
+        let start = pos;
+        pos += chunk;
+        let trunk = crate::memory::prefill_transient_bytes(chunk, pos);
+        let head_rows = pos.min(head_ctx).saturating_sub(start);
+        let head = (crate::memory::prefill_transient_bytes(head_rows, start + head_rows)
+            * head_layers as u64)
+            .div_ceil(attn_layers.max(1) as u64);
+        peak = peak.max(trunk + head);
+    }
+    peak
 }
 
 #[cfg(test)]
@@ -2705,13 +2732,31 @@ mod tests {
         // A drafted one-shot prefill is admitted for the whole of that, and a
         // chain head of one attention layer beside a trunk of ten adds a tenth.
         let trunk = oneshot_peak_transient_bytes(Arch::Qwen4Exp, None, None, 131_072);
+        let whole = usize::MAX;
         assert_eq!(
-            drafted_oneshot_ask(Arch::Qwen4Exp, None, None, 131_072, 10, 0),
+            drafted_oneshot_ask(Arch::Qwen4Exp, None, None, 131_072, 10, 0, whole),
             trunk
         );
         assert_eq!(
-            drafted_oneshot_ask(Arch::Qwen4Exp, None, None, 131_072, 10, 1),
+            drafted_oneshot_ask(Arch::Qwen4Exp, None, None, 131_072, 10, 1, whole),
             trunk + trunk.div_ceil(10)
+        );
+        // A head whose context ends before the prompt does syncs none of the
+        // deep chunks, where the peak is, so the ask is the trunk's alone.
+        assert_eq!(
+            drafted_oneshot_ask(Arch::Qwen4Exp, None, None, 131_072, 10, 1, 8192),
+            trunk
+        );
+        // The chunk that straddles the head's context is priced for the rows
+        // under it: a 2048-token prompt in one chunk, a head of 1000 rows.
+        assert_eq!(
+            drafted_oneshot_ask(Arch::Qwen4Exp, None, None, 2048, 10, 1, 1000),
+            per * 2048 * 2048 + (per * 1000 * 1000).div_ceil(10)
+        );
+        // No head rows at all is the plain walk's figure.
+        assert_eq!(
+            drafted_oneshot_ask(Arch::Qwen4Exp, None, None, 2048, 10, 1, 0),
+            per * 2048 * 2048
         );
 
         // An architecture that does not taper feeds a constant chunk, so its

@@ -3724,7 +3724,7 @@ impl Generator {
         // Asked once, ahead of the warm-up, which feeds the same walk. A block
         // drafter syncs no attention layer beside the trunk's chunk.
         model
-            .admit_oneshot_prefill(tokens.len(), 0)
+            .admit_oneshot_prefill(tokens.len(), 0, 0)
             .map_err(DraftedPrefillRefused::new)?;
 
         // Benchmark warm-up (XWEN_BENCH): page weights + compile pipelines on a
@@ -4165,9 +4165,11 @@ impl Generator {
 
         // Asked once, ahead of the warm-up and of the prefill timer, so a wait
         // for memory is never read as prefill time. The head syncs one
-        // attention layer over each chunk, beside the trunk's forward.
+        // attention layer over each chunk it has room for, beside the trunk's
+        // forward.
+        let head_ctx = self.drafter.as_ref().map_or(0, DrafterOps::max_ctx);
         self.model
-            .admit_oneshot_prefill(tokens.len(), 1)
+            .admit_oneshot_prefill(tokens.len(), 1, head_ctx)
             .map_err(DraftedPrefillRefused::new)?;
 
         // Benchmark warm-up (XWEN_BENCH): page weights + compile pipelines on a
