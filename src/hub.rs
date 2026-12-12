@@ -584,11 +584,17 @@ const QWEN4_35B_A3B: Checkpoint = Checkpoint {
         p_min: 0.5,
         depth: 3,
         // Never pause. Read 2026-12-12 over twenty frozen prompts (code and
-        // chat at about 80, 4000 and 16,000 prompt tokens): at margin 0 the
-        // arm is ahead of plain decode on every prompt, +0.8% at worst, and
-        // its class medians are +2.5 to +15.0%; at the shared 1.0 it pauses
-        // 60 to 95% of the rounds on most prompts, reads -3.6% at worst and
-        // +2.4 to +10.0% by class.
+        // chat at about 80, 4000 and 16,000 prompt tokens). Greedy: at margin
+        // 0 the arm is at or above plain decode on every valid prompt in two
+        // rounds of 18, +0.8% and +0.6% at worst, and its class medians are
+        // +2.5 to +15.0%; at the shared 1.0 it pauses 60 to 95% of the rounds
+        // on most prompts, reads -3.6% at worst and +2.4 to +10.0% by class.
+        // At the default sampling 1.0 is the better margin with thinking on
+        // (below plain on 8 of 13 prompts, -3.8% at worst, against 10 of 13
+        // and -13.1% at margin 0) and the worse one with thinking off, where
+        // it halves what short code gains (class median +9.5% against
+        // +19.0%). Neither keeps every prompt at or above plain, and a margin
+        // is changed only when it is better in both modes.
         pause_margin: 0.0,
     }),
     // 40 layers, full attention every fourth. The ssm keys mislead as they do
@@ -1557,6 +1563,22 @@ impl Model {
     /// is the experiment that decides whether this arm goes back to true.
     /// See docs/decisions/speculative-decoding.md and docs/log.md, 2026-09-06.
     ///
+    /// False on Qwen4-35B-A3B, on two readings of 2026-12-12 over the frozen
+    /// wide set (code and chat at about 80, 4000 and 16,000 prompt tokens, 256
+    /// tokens a reply, `p_min` 0.5, depth 3, never pausing). Greedy, the
+    /// drafted arm was at or above plain on every valid prompt in two rounds
+    /// of 18, +0.8% and +0.6% at worst, class medians +2.5 to +15.0%, and the
+    /// default went on for a day on that. But a run that says nothing does
+    /// not decode greedy. At the default sampling with thinking on (1.0 /
+    /// 0.95 / 20) the same arm read below plain on 12 of 17 valid prompts,
+    /// -14.5% at worst, its drafts accepted 48 to 71% of the time where greedy
+    /// accepts 80% and up. With thinking off (0.7 / 0.80 / 20, presence
+    /// penalty 1.5) short code read +11.9 to +29.2% and two of three short
+    /// chat prompts -7.9% and -9.7%. The rule for on is every valid prompt at
+    /// or above plain in both modes, so it is off, and `--draft official` is
+    /// the opt-in. A pause margin of 1.0 does not rescue it
+    /// ([`Model::draft_pause_margin_default`]).
+    ///
     /// False for a checkpoint that cannot be drafted for at all, which has
     /// nothing for silence to turn on.
     pub const fn draft_default_on(self) -> bool {
@@ -1564,8 +1586,8 @@ impl Model {
             Model::Qwen27B | Model::Qwen3827B => true,
             Model::Qwen35BA3B | Model::Qwen35BA3BUncensored => false,
             Model::Qwen38FlashNext => false,
-            // Off until its drafted arm reads at or above plain on code and on
-            // chat in one paired session.
+            // Off until its drafted arm reads at or above plain on every prompt
+            // at the default sampling, thinking on and off.
             Model::Qwen4_35BA3B => false,
             Model::Qwen34B
             | Model::Qwen34BInstruct2507
@@ -1586,7 +1608,9 @@ impl Model {
     /// named the wrong one would be worse than no line.
     pub fn draft_default_off_message(self, opt_in: &str) -> String {
         let why = match self {
-            Model::Qwen4_35BA3B => "its MTP head is not fitted against plain decode yet",
+            Model::Qwen4_35BA3B => {
+                "it read below plain on most prompts at the default sampling on 2026-12-12"
+            }
             _ => "it read below plain on 2026-09-06",
         };
         format!(
@@ -1946,8 +1970,9 @@ impl Model {
     /// speculation pauses while a drafted round costs more per committed token
     /// than a plain step times this, and 0 never pauses.
     ///
-    /// 1.0 everywhere but Qwen4-35B-A3B, where the controller costs more than
-    /// it saves and the margin is 0 (the registry entry has the reading). A
+    /// 1.0 everywhere but Qwen4-35B-A3B, where on greedy runs the controller
+    /// costs more than it saves and the margin is 0 (the registry entry has
+    /// the readings, the sampled one included). A
     /// checkpoint that ships no sidecar takes the shared 1.0: only a custom
     /// `--draft` reaches this for one, and nothing was fitted for it.
     ///
@@ -3384,7 +3409,7 @@ mod tests {
         assert_eq!(Model::Qwen38FlashNext.draft_ctx_default(), 8192);
         assert!(
             m.draft_default_off_message("pass --draft official")
-                .contains("not fitted")
+                .contains("below plain on most prompts at the default sampling")
         );
         // The graph's other checkpoint has no head loaded against it.
         assert!(!Model::Qwen38FlashNext.supports_drafting());

@@ -286,7 +286,10 @@ struct DraftArgs {
     /// since 2026-09-06: its drafted arm now reads below plain at every length,
     /// the router gemv having lifted plain decode past what the drafting
     /// defaults were fitted against, so `--draft official` is what turns it on
-    /// there, and not on qwen4-35b, whose MTP head attaches on the same flag.
+    /// there. Not on qwen4-35b either, whose MTP head attaches on the same
+    /// flag: greedy it reads at or above plain (+0.6% at worst over 18 prompts,
+    /// class medians +2.5 to +15.0%), and at the default sampling below plain
+    /// on most prompts (2026-12-12).
     /// See docs/decisions.md, "Speculative decoding".
     #[arg(long)]
     no_draft: bool,
@@ -313,8 +316,8 @@ struct DraftArgs {
     /// (which rounds batch-verify depends on wall-clock timing, and batched
     /// rounds differ from plain at near-ties); `0` disables auto-pause (always
     /// draft) and restores fully deterministic fixed-seed behavior. The
-    /// default is per-model: 1.0, and 0 on qwen4-35b, where pausing measured
-    /// slower than never pausing on every prompt class.
+    /// default is per-model: 1.0, and 0 on qwen4-35b, where greedy runs
+    /// measured pausing slower than never pausing on every prompt class.
     #[arg(long)]
     draft_pause_margin: Option<f32>,
     /// Positions the drafter's KV cache is sized for (capped at --max-ctx),

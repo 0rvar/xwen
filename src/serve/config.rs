@@ -423,8 +423,8 @@ pub enum DraftMode {
     Off,
     /// Nothing said anything about drafting, so each checkpoint follows its own
     /// default ([`crate::hub::Model::draft_default_on`]) when it loads: the 27B
-    /// and the 3.8-27B attach their sidecars, the 35B-A3B decodes plain with a
-    /// line saying so.
+    /// and the 3.8-27B attach their sidecars, the 35B-A3B and Qwen4-35B-A3B
+    /// decode plain with a line saying so.
     ///
     /// Distinct from [`DraftMode::Official`] precisely because those two arms
     /// differ. Collapsing them would make a server that named the official
@@ -1750,12 +1750,15 @@ slots = {slots}
 # measured well above plain (+46 to +52% and +44 to +45% on code), and off for
 # Qwen3.6-35B-A3B since 2026-09-06, whose drafted arm now reads below plain at
 # every length — the router gemv lifted plain decode past what the drafting
-# defaults were fitted against. Setting `enabled = {draft_enabled}` here asks for the
-# official drafter on EVERY checkpoint this server loads, the 35B-A3B included;
+# defaults were fitted against. Off for Qwen4-35B-A3B too: its MTP head reads at
+# or above plain on greedy runs and below plain on most prompts at the default
+# sampling (2026-12-12). Setting `enabled = {draft_enabled}` here asks for the
+# official drafter on EVERY checkpoint this server loads, those two included;
 # `enabled = false` decodes plain on all of them. Either way the sidecar is
 # fetched into the Hugging Face cache on first use (3.5 GB on the 27B, 0.8 GB on
-# the 35B-A3B, 3.2 GB on the 3.8-27B); `path` names a custom drafter GGUF
-# instead, of either kind.
+# the 35B-A3B, 3.2 GB on the 3.8-27B); the 2.0 GB Qwen4-35B-A3B head is the
+# exception, fetched at startup when that checkpoint is the one served and never
+# inside a request. `path` names a custom drafter GGUF instead, of either kind.
 # enabled = {draft_enabled}
 # path = "/path/to/custom-drafter.gguf"
 
