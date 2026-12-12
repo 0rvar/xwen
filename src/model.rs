@@ -915,28 +915,35 @@ impl XwenModel {
         )
     }
 
-    /// Admit what a one-shot prefill of `len` tokens can take beyond the scratch
-    /// the load was admitted with.
+    /// Admit what a DRAFTED one-shot prefill of `len` tokens takes: the whole
+    /// transient of its widest forward ([`drafted_oneshot_ask`]), on top of
+    /// what the host holds now. `head_layers` is how many attention layers a
+    /// chain head syncs beside each chunk, zero for a drafter that has none.
     ///
     /// The load prices the tiered walk a server feeds
-    /// ([`peak_prefill_transient_bytes`]). The one-shot paths do not tier, so
-    /// deep into a long prompt their forwards are wider than anything that walk
-    /// holds, and the difference is asked for here, where the prompt's length
-    /// is known, before the first chunk goes in.
-    pub fn admit_oneshot_prefill(&self, len: usize) -> Result<()> {
+    /// ([`peak_prefill_transient_bytes`]) and reserves nothing: admission is a
+    /// reading of the host at one moment, and the pool allocates scratch only
+    /// when a forward runs, so none of it is in use when this is asked. The
+    /// one-shot walk does not tier, so the ask is its own peak and not a
+    /// difference against the load's. Call it where the prompt's length is
+    /// known and before any chunk goes in, a warm-up's included.
+    pub fn admit_oneshot_prefill(&self, len: usize, head_layers: usize) -> Result<()> {
         if !crate::memory::is_managed() || !self.cfg.arch.tapers_prefill_chunk() {
             return Ok(());
         }
-        let need = oneshot_peak_transient_bytes(
+        let attn_layers = (0..self.cfg.n_layer)
+            .filter(|il| self.cfg.is_full_attn(*il))
+            .count();
+        let need = drafted_oneshot_ask(
             self.cfg.arch,
             self.wide_prefill,
             crate::ops::prefill_chunk_override(),
             len,
+            attn_layers,
+            head_layers,
         );
-        let covered =
-            language_scratch_bytes(&self.cfg, self.wide_prefill, self.kv_slots, self.max_ctx);
-        if need > covered {
-            crate::memory::admit_additional("one-shot prefill", need - covered)?;
+        if need > 0 {
+            crate::memory::admit_additional("one-shot prefill", need)?;
         }
         Ok(())
     }
@@ -2290,6 +2297,27 @@ fn oneshot_peak_transient_bytes(
     peak
 }
 
+/// What a drafted one-shot prefill of `len` tokens is admitted for: the
+/// trunk's widest forward ([`oneshot_peak_transient_bytes`]), plus a chain
+/// head's sync of the same chunk over the same cache.
+///
+/// The head's forward is issued behind the trunk's and its transients sit in
+/// the same pool until the next drain. It is `head_layers` attention layers
+/// where the trunk's estimate covers `attn_layers`, so it is priced as that
+/// share of the trunk's figure, rounded up.
+fn drafted_oneshot_ask(
+    arch: crate::config::Arch,
+    wide: Option<crate::hub::WidePrefillChunk>,
+    pinned: Option<usize>,
+    len: usize,
+    attn_layers: usize,
+    head_layers: usize,
+) -> u64 {
+    let trunk = oneshot_peak_transient_bytes(arch, wide, pinned, len);
+    let head = (trunk * head_layers as u64).div_ceil(attn_layers.max(1) as u64);
+    trunk + head
+}
+
 #[cfg(test)]
 thread_local! {
     /// `(pos, rows)` of every [`XwenModel::forward`] on this thread while a
@@ -2653,6 +2681,17 @@ mod tests {
         assert_eq!(
             oneshot_peak_transient_bytes(Arch::Qwen4Exp, Some(wide), Some(512), 102_400),
             per * 512 * 102_400
+        );
+        // A drafted one-shot prefill is admitted for the whole of that, and a
+        // chain head of one attention layer beside a trunk of ten adds a tenth.
+        let trunk = oneshot_peak_transient_bytes(Arch::Qwen4Exp, None, None, 131_072);
+        assert_eq!(
+            drafted_oneshot_ask(Arch::Qwen4Exp, None, None, 131_072, 10, 0),
+            trunk
+        );
+        assert_eq!(
+            drafted_oneshot_ask(Arch::Qwen4Exp, None, None, 131_072, 10, 1),
+            trunk + trunk.div_ceil(10)
         );
 
         // An architecture that does not taper feeds a constant chunk, so its

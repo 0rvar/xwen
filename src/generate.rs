@@ -1940,7 +1940,12 @@ impl Generator {
             self.model.reset_stack_profile();
         }
 
-        self.model.admit_oneshot_prefill(tokens.len())?;
+        // No admission for this walk. Its forwards past the taper are wider
+        // than the tiered walk the load was priced for, and the only figure
+        // there is for them, 96 bytes per chunk token per cache token, was
+        // never measured against the sparse-tile route this loop runs on: an
+        // ask made with it could refuse a 131k-token prefill that runs today.
+        // The drafted one-shot paths ask (`XwenModel::admit_oneshot_prefill`).
         // ---- Prefill: feed the prompt in chunks, advancing the absolute pos.
         self.model.set_phase(Phase::Prefill);
         let prefill_start = Instant::now();
@@ -3634,6 +3639,10 @@ impl Generator {
         // rounds past it run plain.
         let draft_ctx = drafter.max_ctx();
 
+        // Asked once, ahead of the warm-up, which feeds the same walk. A block
+        // drafter syncs no attention layer beside the trunk's chunk.
+        model.admit_oneshot_prefill(tokens.len(), 0)?;
+
         // Benchmark warm-up (XWEN_BENCH): page weights + compile pipelines on a
         // throwaway prefill (target and drafter both), then reset. Never affects
         // output. Mirrors the plain-decode path so spec timings are steady-state.
@@ -3655,7 +3664,6 @@ impl Generator {
             model.reset_stack_profile();
         }
 
-        model.admit_oneshot_prefill(tokens.len())?;
         // ---- Prefill: feed the prompt in chunks. After each chunk, fuse the
         // target taps through the drafter's encoder and inject them into the
         // drafter's KV cache at the same absolute positions.
@@ -4071,6 +4079,11 @@ impl Generator {
         self.reset_drafter()?;
         let device = self.model.device().clone();
 
+        // Asked once, ahead of the warm-up and of the prefill timer, so a wait
+        // for memory is never read as prefill time. The head syncs one
+        // attention layer over each chunk, beside the trunk's forward.
+        self.model.admit_oneshot_prefill(tokens.len(), 1)?;
+
         // Benchmark warm-up (XWEN_BENCH): page weights + compile pipelines on a
         // throwaway prefill (target and head both), then reset. Never affects
         // output. Mirrors the plain-decode path so spec timings are steady-state.
@@ -4157,7 +4170,6 @@ impl Generator {
             ..
         } = self;
         let device = model.device().clone();
-        model.admit_oneshot_prefill(tokens.len())?;
         let mut pos = 0usize;
         // The chunks the plain one-shot prefill feeds, so a drafted reply and
         // a plain one start decoding from the same state at every prompt
