@@ -277,7 +277,8 @@ impl Qwen4MtpHead {
             }
             Err(refused) => {
                 crate::host_log::host_line(format!(
-                    "xwen: the MTP head stays at {slots} positions and drafting stops there,                      decoding plain past it: {refused:#}"
+                    "xwen: the MTP head stays at {slots} positions and drafting stops there, \
+                     decoding plain past it: {refused:#}"
                 ));
                 self.max_ctx = slots;
             }
