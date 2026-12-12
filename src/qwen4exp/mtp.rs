@@ -88,6 +88,24 @@ pub struct MtpStep {
 /// from here as the conversation grows.
 const INITIAL_KV_SLOTS: usize = 1024;
 
+/// How far a head whose K/V planes hold `slots` rows may write when asked for
+/// room up to `upto` under a context of `max_ctx`: `Ok` with the rows the
+/// planes must hold, after `admit` agreed to the planes a growth allocates
+/// (asked with their slot count), or `Err` with its refusal, on which the head
+/// stays at `slots`. `admit` is not asked when the planes already reach.
+fn admitted_ctx(
+    slots: usize,
+    upto: usize,
+    max_ctx: usize,
+    admit: impl FnOnce(usize) -> Result<()>,
+) -> Result<usize> {
+    let needed = upto.min(max_ctx);
+    if needed > slots {
+        admit(crate::model::kv_growth_capacity(slots, needed, max_ctx))?;
+    }
+    Ok(needed)
+}
+
 /// Bytes the head allocates whole at load for a context of `max_ctx`
 /// positions: its indexer's raw and block key planes and its rope table, two
 /// f32 per rotated pair.
@@ -134,7 +152,11 @@ pub struct Qwen4MtpHead {
     cache: LayerCache,
     indexer_cache: IndexerCache,
     committed: usize,
+    /// Positions the head may hold now: the loaded context, or the length of
+    /// its K/V planes after a growth the host refused (`reserve`).
     max_ctx: usize,
+    /// The context the head was loaded with, which a reset goes back to.
+    loaded_ctx: usize,
     /// The target's carrier at position `committed - 1`, `[1, hc_count *
     /// hidden]`; zeros at `committed == 0`.
     carry: Tensor,
@@ -213,6 +235,7 @@ impl Qwen4MtpHead {
             indexer_cache,
             committed: 0,
             max_ctx,
+            loaded_ctx: max_ctx,
             carry: Tensor::zeros((1, hc_count * cfg.hidden), DType::F32, device)?,
             device: device.clone(),
             hc_count,
@@ -227,6 +250,39 @@ impl Qwen4MtpHead {
 
     pub fn max_ctx(&self) -> usize {
         self.max_ctx
+    }
+
+    /// Make room for rows up to position `upto`, or as far toward it as the
+    /// head's context goes, growing the K/V planes when they are short.
+    ///
+    /// A growth the host has no memory for is not an error. The head keeps the
+    /// planes it has, its context becomes their length, and one line says so:
+    /// a drafter only ever speeds a reply up, so it stops drafting there and
+    /// the reply goes on plain. [`Self::max_ctx`] is the answer afterwards,
+    /// and [`Self::reset`] gives the loaded context back, a new conversation
+    /// being a new question to the host.
+    pub fn reserve(&mut self, upto: usize) -> Result<()> {
+        let slots = self.cache.full_slots();
+        let cfg = &self.cfg;
+        let room = admitted_ctx(slots, upto, self.max_ctx, |grown| {
+            if !crate::memory::is_managed() {
+                return Ok(());
+            }
+            // The new planes coexist with the old ones until the copy completes.
+            crate::memory::admit_additional("MTP head KV growth", kv_bytes(cfg, grown))
+        });
+        match room {
+            Ok(needed) => {
+                self.cache.ensure_full_capacity(needed, self.max_ctx)?;
+            }
+            Err(refused) => {
+                crate::host_log::host_line(format!(
+                    "xwen: the MTP head stays at {slots} positions and drafting stops there,                      decoding plain past it: {refused:#}"
+                ));
+                self.max_ctx = slots;
+            }
+        }
+        Ok(())
     }
 
     /// A sanity ceiling on chain depth, the Qwen 3.8 head's: there is no
@@ -270,6 +326,7 @@ impl Qwen4MtpHead {
         self.indexer_cache.reset();
         self.committed = 0;
         self.carry = carry;
+        self.max_ctx = self.loaded_ctx;
         Ok(())
     }
 
@@ -311,6 +368,9 @@ impl Qwen4MtpHead {
         fusion: Fusion,
     ) -> Result<MtpStep> {
         let (seq, _) = embed.dims2()?;
+        // A caller sizes its batch from `max_ctx` after asking for the room
+        // (`reserve`), so a batch past it here was sized without asking.
+        self.reserve(pos + seq)?;
         ensure!(
             pos + seq <= self.max_ctx,
             "step: positions {pos}..{} exceed the head's context {}",
@@ -323,13 +383,6 @@ impl Qwen4MtpHead {
             self.cache.len(),
             self.indexer_cache.len()
         );
-        let slots = self.cache.full_slots();
-        if pos + seq > slots && crate::memory::is_managed() {
-            // The new planes coexist with the old ones until the copy completes.
-            let grown = crate::model::kv_growth_capacity(slots, pos + seq, self.max_ctx);
-            crate::memory::admit_additional("MTP head KV growth", kv_bytes(&self.cfg, grown))?;
-        }
-        self.cache.ensure_full_capacity(pos + seq, self.max_ctx)?;
 
         // The fusion's output is the head's carrier. Nothing below re-adds
         // `embed` or `h`.
@@ -2044,6 +2097,35 @@ mod tests {
     fn a_sidecar_made_for_the_target_passes_its_checks() {
         let (target, sidecar) = tiny_pair("fits");
         Qwen4MtpHead::check_sidecar(&sidecar, &target).unwrap();
+    }
+
+    /// A growth the host refuses caps the head where its planes end, and is
+    /// asked for only when the planes are short of the rows wanted.
+    #[test]
+    fn a_refused_growth_leaves_the_head_at_its_slots() {
+        let never = |_: usize| -> Result<()> { panic!("no growth, nothing to admit") };
+        assert_eq!(admitted_ctx(1024, 1000, 8192, never).unwrap(), 1000);
+        assert_eq!(admitted_ctx(1024, 1024, 8192, never).unwrap(), 1024);
+        // A context no longer than the planes is never a growth either.
+        assert_eq!(admitted_ctx(1024, 5000, 1024, never).unwrap(), 1024);
+
+        // One row past the planes doubles them, and the ask is for the
+        // doubled planes, capped at the context.
+        let mut asked = None;
+        let grown = admitted_ctx(1024, 1025, 8192, |slots| {
+            asked = Some(slots);
+            Ok(())
+        });
+        assert_eq!((grown.unwrap(), asked), (1025, Some(2048)));
+        let mut asked = None;
+        let capped = admitted_ctx(1024, 4000, 1500, |slots| {
+            asked = Some(slots);
+            Ok(())
+        });
+        assert_eq!((capped.unwrap(), asked), (1500, Some(1500)));
+
+        let refused = admitted_ctx(1024, 1025, 8192, |_| anyhow::bail!("no memory"));
+        assert_eq!(refused.unwrap_err().to_string(), "no memory");
     }
 
     #[test]

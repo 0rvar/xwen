@@ -3013,7 +3013,7 @@ impl Generator {
         // a chain that pays a forward per step (mtp.rs, `max_chain_len`).
         let draft_max = params.draft_max.min(head.max_chain_len());
         let target_max_ctx = model.max_ctx();
-        let draft_ctx = head.max_ctx();
+        let configured_draft_ctx = head.max_ctx();
 
         let decode_start = Instant::now();
         let mut stream = tokenizer.decode_stream();
@@ -3125,6 +3125,17 @@ impl Generator {
                 break;
             }
 
+            // The head is asked for the rows this round can write, the owed
+            // ones and a full chain, before anything is sized from its
+            // context: a head the host will not grow lowers it here, and from
+            // that position on the rounds below are plain ones.
+            head.reserve(n_past + 1 + draft_max)?;
+            let draft_ctx = head.max_ctx();
+            if draft_ctx < configured_draft_ctx {
+                // The head said why it stops short. The horizon line below
+                // names `--draft-ctx`, which is not what stopped it.
+                *drafter_horizon_logged = true;
+            }
             // Speculation needs the head's cache to describe exactly the tokens
             // the target's does, and a head cache position to write into.
             let spec_live =
@@ -4322,6 +4333,7 @@ fn mtp_sync_capped<H: ChainHead + ?Sized>(
         "mtp sync: {} tokens against {rows_available} hidden rows",
         tokens.len()
     );
+    head.reserve(pos + tokens.len())?;
     let rows = drafter_span_rows(head.committed_len(), head.max_ctx(), pos, tokens.len());
     if rows == 0 {
         return Ok(());
@@ -4417,6 +4429,7 @@ impl SyncBacklog {
                 "mtp sync backlog: {} rows start at position {start} but the head holds {before}",
                 tokens.len()
             );
+            head.reserve(start + tokens.len())?;
             let fit = drafter_span_rows(before, head.max_ctx(), start, tokens.len());
             mtp_sync_capped(model, head, tokens, hiddens, start)?;
             let after = head.committed_len();

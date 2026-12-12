@@ -288,7 +288,16 @@ pub(crate) struct ChainStep {
 /// beside the carrier the next step continues from.
 pub(crate) trait ChainHead {
     fn committed_len(&self) -> usize;
+    /// Positions the head can hold. Read it after [`Self::reserve`], which
+    /// can lower it.
     fn max_ctx(&self) -> usize;
+    /// Ask for room for rows up to position `upto` before sizing a batch from
+    /// [`Self::max_ctx`]. A head that grows its cache on demand does it here,
+    /// and one the host refuses the memory for lowers its context to what it
+    /// holds instead of failing: the reply goes on without drafts past it.
+    fn reserve(&mut self, _upto: usize) -> Result<()> {
+        Ok(())
+    }
     /// A sanity ceiling on chain depth, whatever `--draft-max` says.
     fn max_chain_len(&self) -> usize;
     /// The target's hidden at the last committed position, which a chain's
@@ -350,6 +359,9 @@ impl ChainHead for Qwen4MtpHead {
     }
     fn max_ctx(&self) -> usize {
         Qwen4MtpHead::max_ctx(self)
+    }
+    fn reserve(&mut self, upto: usize) -> Result<()> {
+        Qwen4MtpHead::reserve(self, upto)
     }
     fn max_chain_len(&self) -> usize {
         Qwen4MtpHead::max_chain_len(self)
