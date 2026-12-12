@@ -1457,7 +1457,19 @@ tree before the commit):
 | long-mixed | 237/256 | 19 | 0 | 17 |
 | total | 743/768 | 25 | 0 | 23 |
 
-The spread line reads xwen 25, CPU 23, allowance 13.9. The 0cd7a8b binary graded at
+Measured on 88b809b, 2026-12-12, a pinned build, PASS under both controls
+(`XWEN_ATTN_F32=1` and `XWEN_ATTN_TENSOR_CLASSIC=1`) with the same counts:
+
+| fixture | agree | excused | hard | witness off trajectory |
+| --- | --- | --- | --- | --- |
+| code-short | 254/256 | 2 | 0 | 0 |
+| text-mixed | 249/256 | 7 | 0 | 6 |
+| long-mixed | 241/256 | 15 | 0 | 17 |
+| total | 744/768 | 24 | 0 | 23 |
+
+The spread line reads xwen 24, CPU 23, allowance 13.7.
+
+The spread line of the 4597170 table reads xwen 25, CPU 23, allowance 13.9. The 0cd7a8b binary graded at
 top-20 gives the table above it unchanged. A 64-step count on this checkpoint
 is noise: it swings by about 3 on rounding alone, which is what the first arc's
 11-against-6 decode-against-prefill gap was. Over 1500 teacher-forced steps xwen's decode

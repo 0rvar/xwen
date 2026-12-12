@@ -4,6 +4,20 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-12 — Quiet re-measure on 88b809b: Qwen4-35B-A3B 87.9 tok/s plain at 596 tokens, 3853 tok/s prefill at 3851, drafted +10.6 to +19.6%
+
+[88b809b](https://github.com/0rvar/xwen/commit/88b809b), one pinned binary, one model process at a time,
+`pmset -g` reading ` lowpowermode         2`. The absolutes the paired rows since
+2026-12-07 were waiting for. Qwen4-35B-A3B plain decode 87.9 tok/s at 596 tokens, 82.8
+at 3851, 80.0 at 65k and 76.8 at 131k. Prefill 2678 at 596, 3853 at 3851, 3004 at
+15,864, 1768 at 65k and 1271 at 131k. Decode at 596 and 3851 is within 0.3% of the last
+absolute times the paired gains recorded since, and prefill at 3851 is 2.2% above it. Drafted by its MTP head at the registry defaults: 98.8 on
+the code fixture and 107.0 on chat, +10.6% and +19.6% over plain in the same rounds, and
++17.7% and +17.6% on two 4k prompts. The replay gate passes under both controls with no
+hard step, 24 steps off the trajectory against the witness's 23. Flash-Next reads 54.0
+plain at 596 and 1824 prefill at 3851.
+[Figures](perf-state.md), "Quiet re-measure on 88b809b".
+
 ## 2026-12-12 — Qwen4 prefill round 2: a 4096 chunk below 16,384 tokens and the z projection behind the scan, +9.5% at 3851 tokens
 
 [5a921d9](https://github.com/0rvar/xwen/commit/5a921d9),

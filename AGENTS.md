@@ -1304,9 +1304,13 @@ bar, which is the shape a reference arm's test should have.
 
 [docs/perf-state.md](docs/perf-state.md) is the single source for current figures; these
 are the headlines. Plain decode as of 2026-09-06, both at 24c4069: **35B-A3B 127.0 tok/s**
-and **Flash-Next 52.9 at 596 tokens** (it ships no drafter, so it decodes plain).
-**Qwen4-35B-A3B 85.6 at 596 tokens** and 81.1 at 3851 (2026-12-07, 4597170, plain, no
-drafter wired; 77.3 and 73.6 for 0cd7a8b in the same rounds, the fused hyper-connection
+and **Flash-Next 52.9 at 596 tokens** (it ships no drafter, so it decodes plain; 54.0 on
+88b809b, 2026-12-12).
+**Qwen4-35B-A3B 87.9 at 596 tokens** and 82.8 at 3851, 80.0 at 65k and 76.8 at 131k
+(2026-12-12, 88b809b, plain, a quiet re-measure; drafted by its MTP head at the registry
+defaults 98.8 on the code fixture and 107.0 on chat, +10.6% and +19.6% over plain in the
+same rounds, +17.6 to +17.7% on two 4k prompts). Before that 85.6 and 81.1 (2026-12-07,
+4597170, plain, no drafter wired; 77.3 and 73.6 for 0cd7a8b in the same rounds, the fused hyper-connection
 gate being +10.7% and +10.2%), against a bytes-only ceiling of 141-148 with the
 hyper-connection planes read as 16-bit. Those absolutes are one lever old: 2d8529a (the
 router by counting, a Q8_0 row-group gather) is +2.5% and +2.3% on top by paired A/B on
@@ -1315,8 +1319,10 @@ until a quiet re-measure. The
 dense pair as last fitted: **27B 24.8-25.3 plain, 37.5-38.2 drafted on code**
 (2026-08-08), **3.8-27B 23.7-24.8 plain, 34.4-35.7 drafted on code** (2026-08-15).
 Prefill: **35B 3081-3090 at 3803 tokens** and **Flash-Next 1140 at 3851** (2026-08-30 and
-2026-09-05), **Flash-Next 428-456 at 131424** (2026-09-06, sparse-tile attention; 231 that
-morning), **Qwen4-35B-A3B 2776-2792 at 3851** and 1018 at 131,411 (2026-12-07; those are five levers old, 03325f1 putting prefill attention
+2026-09-05; Flash-Next 1824 at 3851 on 88b809b, 2026-12-12), **Flash-Next 428-456 at 131424** (2026-09-06, sparse-tile attention; 231 that
+morning), **Qwen4-35B-A3B 3853 at 3851**, 3004 at 15,864, 1768 at 65k and 1271 at 131k
+(2026-12-12, 88b809b, a quiet re-measure, consistent with the paired gains that follow);
+before that 2776-2792 at 3851 and 1018 at 131,411 (2026-12-07; those are five levers old, 03325f1 putting prefill attention
 on a tensor kernel for +10.0% at 3851, +21.2% at 16k and +33.1% at 65k on top by paired
 A/B on a shared machine, 61c4c81 with 96e45e7 another +8.3 to +8.8% at 3851 on top of that, 652e873 about +2% more and 354a75e +1.6% more, about +24% since 2d8529a by arithmetic, the prefill ledger closed and relative only until a quiet re-measure; reopened 2026-12-11, and by d714f7c a 4096-token chunk below 16,384 tokens with the z projection behind the scan is +9.5% more at 3851 and +8.7% at 15,864, relative only as well), the dense **27B 702 at 880 tokens** (2026-07-29; recorded as "at 925" until
 2026-09-06, which is the bench fixture's NAME and not its token count). Read a drafted or an A/B figure

@@ -43,6 +43,9 @@ reasoning behind the choice that produced it lives in [decisions](decisions.md).
 | Qwen3.8-27B | prefill | no figure of its own; it runs the dense 27B graph | | |
 | Flint | plain decode, short / @3654 / @38,024 | 122.7-134.1 / 121.0-127.0 / 77.6-94.4 tok/s; detail below, "Flint, a design target with no figure yet" | 2026-10-26, 91ef40a, shared machine | `lowpowermode         2` |
 | Flint | prefill @3654 / @38,024 | 2817-2891 / 1067-1415 tok/s (chunk 2048) | 2026-10-26, 91ef40a, shared machine | `lowpowermode         2` |
+| Qwen4-35B-A3B | plain decode @596 / @3851 / @65,301 / @130,733 | 87.9 / 82.8 / 80.0 / 76.8 tok/s; supersedes the three decode rows below, which stay as the paired history; detail below, "Quiet re-measure on 88b809b" | 2026-12-12, 88b809b, quiet window | `lowpowermode         2` |
+| Qwen4-35B-A3B | prefill @596 / @880 / @3851 / @15,864 / @65,301 / @130,733 | 2678 / 3112 / 3853 / 3004 / 1768 / 1271 tok/s (chunk 4096 while the cache holds at most 16,384 tokens); supersedes the four prefill rows below | 2026-12-12, 88b809b, quiet window | `lowpowermode         2` |
+| Qwen4-35B-A3B | drafted decode at the registry defaults (MTP head, p_min 0.5, depth 3, no auto-pause) | code 98.8 tok/s (+10.6% over its own plain arm at 89.3), chat 107.0 (+19.6% over 89.5), a 4047-token code prompt 97.3 (+17.7% over 82.7), a 3678-token chat prompt 97.4 (+17.6% over 82.8) | 2026-12-12, 88b809b, quiet window, four interleaved rounds | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode @596 / @3851 | 85.6 / 81.1 tok/s, against 77.3 / 73.6 for 0cd7a8b in the same rounds (+10.7% / +10.2%); detail below, "Qwen4-35B-A3B, a design target with no figure yet" | 2026-12-07, 4597170 | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode since 2d8529a, RELATIVE only | +2.5% @596 and +2.3% @3851 against 4597170 by paired A/B on a shared machine; no absolute figure, the row above is the last one measured and a quiet re-measure is due | 2026-12-07, 2d8529a | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode @131,411, before the fused hc gate | 69.8 tok/s, not re-measured on 4597170 | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
@@ -50,6 +53,8 @@ reasoning behind the choice that produced it lives in [decisions](decisions.md).
 | Qwen4-35B-A3B | prefill since 03325f1, RELATIVE only | +10.0% @3851, +21.2% @16,415 and +33.1% @65,509 against 2d8529a by paired A/B on a shared machine; no absolute figure, the row above is the last one measured and a quiet re-measure is due | 2026-12-08, 03325f1 | `lowpowermode         2` |
 | Qwen4-35B-A3B | prefill since 354a75e, RELATIVE only | on top of the row above at 3851 tokens, each paired against the commit before it: +8.3 to +8.8% (61c4c81 with 96e45e7), +1.8 to +2.6% (652e873), +1.1 to +2.0% (354a75e); about +24% since 2d8529a by arithmetic, not a measurement; the prefill ledger is closed and the quiet re-measure is due ("The prefill ledger is closed after 354a75e", below) | 2026-12-08, 354a75e | `lowpowermode         2` |
 | Qwen4-35B-A3B | prefill since d714f7c, RELATIVE only | on top of the row above, one binary with each lever switched off: +9.5% @3851 (3 valid quads, +9.0 to +10.0), +8.7% @15,864 (1 valid quad) and +1.8% @596; the 4096 chunk alone +7.6% @3851 and +7.4% @15,864, the z reorder alone +3.5% and +0.9%; no absolute figure and the quiet re-measure is still due ("The ledger was reopened on 2026-12-11", below) | 2026-12-12, d714f7c | `lowpowermode         2` |
+| Qwen3.8-Flash-Next | plain decode @596 | 54.0 tok/s (54.1, 54.0, 53.9); supersedes the row below | 2026-12-12, 88b809b, quiet window, three rounds | `lowpowermode         2` |
+| Qwen3.8-Flash-Next | prefill @596 / @3851 | 1413 / 1824 tok/s (1399, 1416, 1413 and 1814, 1824, 1841; chunk 2048); supersedes the 1140 @3851 row below | 2026-12-12, 88b809b, quiet window, three rounds | `lowpowermode         2` |
 | Qwen3.8-Flash-Next | plain decode @596 | 52.9 tok/s | 2026-09-06, 24c4069; its `XWEN_ROUTER_MV_CLASSIC` arm read 50.5 in the same rounds, so +4.8%, ahead in all three | not recorded |
 | Qwen3.8-Flash-Next | plain decode by context | 46 tok/s below the 2048 indexer budget, 44-45 at 3.8k-32k | 2026-08-30, after the QSA block-key cache, fused gather and device-side selection | `powermode 0` |
 | Qwen3.8-Flash-Next | plain decode, 2..8-token forwards | 149.7 tok/s at chunk 8, 108.9 at 4, 68.1 at 2; the `XWEN_HC_GATE_CLASSIC` arm read 93.2 / 69.5 / 38.6, so +57-76% | 2026-09-06, every forward forced to n tokens with `XWEN_PREFILL_CHUNK` | not recorded |
@@ -832,6 +837,58 @@ other GDN checkpoints the z reorder reads +1.9% on the 35B-A3B graph (three vali
 and level on Qwen3.8-27B; Flash-Next has no valid quad. The quiet re-measure list above
 stands and gains these two levers at 3851 and 16k.
 [Record](records/qwen4-35b-prefill-round2.md).
+
+**Quiet re-measure on 88b809b (2026-12-12).** The absolutes the relative rows were
+waiting for. One pinned binary built from [88b809b](https://github.com/0rvar/xwen/commit/88b809b), one model
+process at a time under the GPU lock, `pmset -g` reading ` lowpowermode         2` on
+every row; high power is not claimed. `generate --raw --no-draft --stats` with
+`XWEN_BENCH=1`, 256 tokens decoded, rounds 45 s apart; the long rows are
+`scripts/longctx.ts`, raw, 192 tokens decoded, first repetition discarded. The window
+was shared for 18 minutes in the middle with another agent's runs, which took the lock
+in turn and never ran beside a row.
+
+| Figure | Median | Every run | Last absolute | Paired gains since |
+| --- | --- | --- | --- | --- |
+| plain decode @596 | **87.9 tok/s** | 87.6, 87.9, 87.9, 88.1, 87.8 | 85.6 (4597170) | +2.5%, so 87.7 expected |
+| plain decode @3851 | **82.8** | 82.8, 82.8, 83.1, 82.7 | 81.1 (4597170) | +2.3%, so 83.0 |
+| plain decode @65,301 | **80.0** | 79.9, 80.0 | 69.8 @65,509 (0cd7a8b) | +10.2% and +2.3% at 3851 |
+| plain decode @130,733 | **76.8** | 76.8, 76.7 | 69.8 @131,411 (0cd7a8b) | the same |
+| prefill @596 | **2678 tok/s** | 2678, 2702, 2661, 2681, 2663 | 2425-2440 (0cd7a8b) | |
+| prefill @880 | **3112** | 3101, 3088, 3123, 3125 | 2681-2695 (0cd7a8b) | |
+| prefill @3851 | **3853** | 3860, 3870, 3846, 3839 | 2776-2792 (0cd7a8b) | +24% by arithmetic, then +9.5%: 3770 expected |
+| prefill @15,864 | **3004** | 2964, 3044, 3051, 2922 | 1901-1931 @16,415 (0cd7a8b) | +21.2% (03325f1), then +8.7% (d714f7c), the levers between unread at 16k |
+| prefill @65,301 | **1768** | 1764, 1771 (36.9-37.0 s) | 1213-1214 @65,509 (0cd7a8b) | +33.1% (03325f1) |
+| prefill @130,733 | **1271** | 1275, 1267 (102.5-103.1 s) | 1018 @131,411 (0cd7a8b) | |
+
+The long prompts are a few hundred tokens shorter than the 2026-12-07 ones because the
+harness cuts them from the repo's docs, which have grown. One round was disturbed and
+its two rows are left out: the first 3851 and 15,864 runs read 2242 and 2183 tok/s of
+prefill with decode at 68.2 and 66.1, straight after the replay gates, and each was run
+once more. Peak footprint beyond the mapped weights is 11.7 GB at 596 tokens, and at
+3851 it read 14.1 GB in three runs and 11.7 in two, unexplained; `footprint` reads 16 GB
+at 65k and 19 GB at 131k.
+
+Drafted decode at the registry defaults (`--draft official`), chat-templated, greedy,
+four rounds with the arm order reversed every other round, plain beside it:
+
+| Prompt | Prompt tokens | Decoded | Plain, median and runs | Drafted, median and runs | Ratio | Accepted of drafted |
+| --- | --- | --- | --- | --- | --- | --- |
+| retune code | 82 | 128 | 89.3 (89.4, 89.1, 89.9, 89.2) | 98.8 (92.2, 98.7, 99.1, 98.9) | **+10.6%** | 76 of 114 |
+| retune chat | 58 | 128 | 89.5 (89.6, 89.5, 89.5, 89.0) | 107.0 (107.1, 107.2, 106.8, 106.9) | **+19.6%** | 82 of 126 |
+| m-code-complete | 4047 | 256 | 82.7 (82.8, 82.2, 82.8, 82.6) | 97.3 (96.5, 97.6, 97.0, 97.9) | **+17.7%** | 169 of 225 |
+| m-chat-summary | 3678 | 256 | 82.8 (82.5, 83.0, 82.7, 82.9) | 97.4 (95.5, 97.2, 97.6, 97.7) | **+17.6%** | 166 of 214 |
+
+The first drafted code run, 92.2, was the first drafted run of the session. The two
+long prompts are not in the tree.
+
+Flash-Next on the same binary, three rounds: plain decode 54.0 tok/s at 596 tokens
+(52.9 on 24c4069, with +1.0% paired since) and prefill 1824 tok/s at 3851 (1140 on
+2026-09-05, before the tensor attention kernel, the shared folds, the write-norm, the
+up-mix and the z reorder, none of which has a valid paired figure on this checkpoint).
+Peak footprint 18.7 to 21.2 GB.
+
+Not measured here: Qwen4-35B-A3B at 258k, the Mask/Sparse crossover, Flash-Next at 16k
+and above, and Flint.
 
 The levers those two budgets rank are in [TODO.md](../TODO.md) and the record's
 "Levers, ranked".
