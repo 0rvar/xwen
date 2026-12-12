@@ -611,12 +611,12 @@ fn checkpoint_paths(
         // checkpoint this server will not run (`super::checkpoint_selectable`).
         // What is left is a future caller that reaches here without passing it —
         // which must not become a 111 GB download nobody asked for, or a load
-        // that then fails every request.
-        ensure!(
-            super::checkpoint_selectable(size),
-            "{}",
-            super::unselectable_model_message(size)
-        );
+        // that then fails every request. It is also what a request meets when
+        // the checkpoint left the cache after its surface looked, so the
+        // refusal is the typed one: the client's 400, not a failed load.
+        if !super::checkpoint_selectable(size) {
+            return Err(UnselectableCheckpoint(super::unselectable_model_message(size)).into());
+        }
     }
     // The sidecar before the model: its fetch can move the repo's `refs/main`,
     // and the model path has to come from the snapshot the cache names once
@@ -7622,6 +7622,28 @@ mod tests {
         let text = format!("{:#}", failure.error);
         assert!(text.contains("xwen fetch --model qwen4-35b"), "{text}");
         assert!(!text.contains("loading the model failed"), "{text}");
+    }
+
+    /// A target this server will not run is refused before anything is
+    /// resolved, as the client's fault and in the surface's own words. The
+    /// encoder entry is unselectable whatever the cache holds, which keeps the
+    /// test off the disk.
+    #[test]
+    fn an_unselectable_target_is_a_request_fault_through_checkpoint_paths() {
+        let encoder = hub::Model::ZImageTurboEncoder;
+        assert!(!crate::serve::checkpoint_selectable(encoder));
+        let settings = crate::serve::testutil::settings();
+        let refused = checkpoint_paths(
+            &settings,
+            Target::official(encoder),
+            Target::official(hub::Model::Qwen27B),
+            &ServeLogger::discarding(),
+        )
+        .unwrap_err();
+        let failure = load_failure(refused);
+        assert!(failure.request_fault);
+        let text = format!("{:#}", failure.error);
+        assert_eq!(text, crate::serve::unselectable_model_message(encoder));
     }
 
     /// A checkpoint a request may download still does, announced on a miss and
