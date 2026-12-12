@@ -363,15 +363,20 @@ impl SpecStats {
     }
 
     /// What the sync ahead of a drafted round costs that round, in
-    /// milliseconds: its time, less what the plain steps that owed its rows
-    /// were already charged ([`Self::sync_ms_per_row`] each).
+    /// milliseconds: its time, less `charged_ms`, what the plain steps that
+    /// owed its rows were charged when they ran.
     ///
     /// A sync of one row is the usual case while drafting is active, one plain
     /// step or empty draft leaving one row owing, and a launch for one row is
     /// several batched rows' worth. Charged to nobody, it would make the
     /// drafted rounds look cheaper than they are.
-    fn lead_sync_charge(&self, ms: f64, rows: usize) -> f64 {
-        (ms - rows as f64 * self.sync_ms_per_row()).max(0.0)
+    ///
+    /// The subtraction is what the steps really paid, kept by the backlog,
+    /// and not a row price read now: this very sync has just moved the
+    /// average, and rows owed before any batch had priced one, or by rounds
+    /// the controller does not account, paid nothing.
+    fn lead_sync_charge(ms: f64, charged_ms: f64) -> f64 {
+        (ms - charged_ms).max(0.0)
     }
 
     /// Fraction of proposed drafts the target accepted (0.0 if none proposed).
@@ -3225,9 +3230,9 @@ impl Generator {
             // about to draft is why the head is read now.
             let mut lead_sync_ms = 0.0;
             if drafter_ran || !spec_live {
-                let (ms, rows) = backlog.flush_timed(model, head, &device, &mut stats)?;
+                let sync = backlog.flush_timed(model, head, &device, &mut stats)?;
                 if drafter_ran {
-                    lead_sync_ms = stats.lead_sync_charge(ms, rows);
+                    lead_sync_ms = SpecStats::lead_sync_charge(sync.ms, sync.charged_ms);
                 }
             }
             let round_start = Instant::now();
@@ -3457,6 +3462,7 @@ impl Generator {
                 } else {
                     0.0
                 };
+                backlog.note_charged(owed_ms);
                 // The sync a drafted round opened with is drafting cost: it
                 // joins the round and its draft share, so the speculative
                 // ledger carries it and the plain comparator never does.
@@ -4458,6 +4464,19 @@ struct SyncBacklog {
     /// The position of `tokens[0]`; meaningful while rows are owed.
     start: usize,
     max: usize,
+    /// What the steps that owe the rows held now were charged for them, in
+    /// milliseconds. A row owed by a round the pause controller does not
+    /// account adds nothing.
+    charged_ms: f64,
+}
+
+/// One timed flush of the backlog.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct TimedSync {
+    /// The sync's own time, drained, in milliseconds.
+    ms: f64,
+    /// What the steps that owed its rows had been charged for them.
+    charged_ms: f64,
 }
 
 impl SyncBacklog {
@@ -4479,7 +4498,13 @@ impl SyncBacklog {
             hiddens: Vec::new(),
             start: 0,
             max,
+            charged_ms: 0.0,
         }
+    }
+
+    /// Record that the step owing the newest row was charged `ms` for it.
+    fn note_charged(&mut self, ms: f64) {
+        self.charged_ms += ms;
     }
 
     fn len(&self) -> usize {
@@ -4536,24 +4561,32 @@ impl SyncBacklog {
 
     /// [`SyncBacklog::flush`], drained and timed on its own into `stats`. The
     /// caller has nothing of its own in flight on the device, so the time is
-    /// the sync's alone. Answers with that time in milliseconds and the rows
-    /// it wrote, both zero when nothing was owed.
+    /// the sync's alone. Answers with that time and with what its rows were
+    /// charged while they waited, both zero when nothing was owed.
     fn flush_timed<H: ChainHead + ?Sized>(
         &mut self,
         model: &XwenModel,
         head: &mut H,
         device: &Device,
         stats: &mut SpecStats,
-    ) -> Result<(f64, usize)> {
+    ) -> Result<TimedSync> {
         if self.tokens.is_empty() {
-            return Ok((0.0, 0));
+            return Ok(TimedSync::default());
         }
         let started = Instant::now();
         let rows = self.flush(model, head)?;
         device.synchronize()?;
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         stats.note_sync(ms, rows);
-        Ok((ms, rows))
+        Ok(TimedSync {
+            ms,
+            charged_ms: self.take_charged(),
+        })
+    }
+
+    /// What the rows just flushed were charged, handed over once.
+    fn take_charged(&mut self) -> f64 {
+        std::mem::take(&mut self.charged_ms)
     }
 
     /// [`SyncBacklog::flush`] with the sync as a parameter: the tokens owed,
@@ -4573,7 +4606,8 @@ impl SyncBacklog {
         };
         let synced = sync(&self.tokens, &hiddens, self.start);
         // Cleared either way: after a failed sync the rows describe a head
-        // that is no longer where they start.
+        // that is no longer where they start. What they were charged stays
+        // for the caller to take.
         self.tokens.clear();
         self.hiddens.clear();
         synced
@@ -4988,6 +5022,52 @@ mod tests {
         );
     }
 
+    /// The sync ahead of a drafted round is charged less what its rows were
+    /// charged when their steps ran, and not less a row price read after the
+    /// sync itself moved it. The first batched sync is the case that tells the
+    /// two apart: its rows were owed before any batch had priced a row, so
+    /// they paid nothing and the round carries the whole sync.
+    #[test]
+    fn a_lead_sync_is_charged_less_what_its_rows_really_paid() {
+        let row = |v: f32| Tensor::new(&[[v, v + 0.5]], &Device::Cpu).unwrap();
+        let mut stats = SpecStats::default();
+        let mut backlog = SyncBacklog {
+            tokens: Vec::new(),
+            hiddens: Vec::new(),
+            start: 0,
+            max: SyncBacklog::MAX_ROWS,
+            charged_ms: 0.0,
+        };
+        // Two plain steps owe a row each, charged at the price then: nothing.
+        for pos in [10, 11] {
+            backlog.push(pos, 40, row(0.0)).unwrap();
+            backlog.note_charged(stats.sync_ms_per_row());
+        }
+        // The flush: two rows in 4 ms, which prices a row at 2 ms from here on.
+        backlog.flush_with(|tokens, _, _| Ok(tokens.len())).unwrap();
+        stats.note_sync(4.0, 2);
+        assert_eq!(stats.sync_ms_per_row(), 2.0);
+        let charged = backlog.take_charged();
+        assert_eq!(charged, 0.0);
+        assert_eq!(SpecStats::lead_sync_charge(4.0, charged), 4.0);
+
+        // The next two steps are charged the 2 ms a row now costs, and the
+        // sync they share leaves the round only what is over that.
+        for pos in [12, 13] {
+            backlog.push(pos, 40, row(0.0)).unwrap();
+            backlog.note_charged(stats.sync_ms_per_row());
+        }
+        // A row owed by a round the controller does not account pays nothing.
+        backlog.push(14, 40, row(0.0)).unwrap();
+        backlog.flush_with(|tokens, _, _| Ok(tokens.len())).unwrap();
+        stats.note_sync(5.0, 3);
+        let charged = backlog.take_charged();
+        assert_eq!(charged, 4.0);
+        assert_eq!(SpecStats::lead_sync_charge(5.0, charged), 1.0);
+        // Taken once: the next flush starts from nothing charged.
+        assert_eq!(backlog.take_charged(), 0.0);
+    }
+
     /// The lazy head sync owes rows in order and pays them as one span that
     /// ends where the target's cache does, so the head sees exactly the calls
     /// a per-step sync would have made, concatenated.
@@ -4999,6 +5079,7 @@ mod tests {
             hiddens: Vec::new(),
             start: 0,
             max: 3,
+            charged_ms: 0.0,
         };
         // Nothing owed: the sync is not called at all.
         let none = backlog
@@ -5325,7 +5406,7 @@ mod tests {
         // The drafted round a sync opens is charged the sync, less what the
         // plain steps that owed its rows already carried: all of it before any
         // batch has priced a row.
-        assert_eq!(s.lead_sync_charge(0.8, 1), 0.8);
+        assert_eq!(SpecStats::lead_sync_charge(0.8, 0.0), 0.8);
         s.note_sync(0.8, 1);
         assert_eq!(s.sync_ms_per_row(), 0.0);
         s.note_sync(4.0, 32);
@@ -5335,9 +5416,9 @@ mod tests {
         assert_eq!((s.sync_rows, s.sync_ms), (42, 0.8 + 4.0 + 0.9 + 1.0));
         // A one-row launch leaves most of its cost with the drafted round, and
         // a batch its rows already paid for leaves nothing.
-        assert_eq!(s.lead_sync_charge(0.9, 1), 0.9 - 0.125);
-        assert_eq!(s.lead_sync_charge(1.0, 8), 0.0);
-        assert_eq!(s.lead_sync_charge(0.5, 8), 0.0);
+        assert_eq!(SpecStats::lead_sync_charge(0.9, 0.125), 0.9 - 0.125);
+        assert_eq!(SpecStats::lead_sync_charge(1.0, 8.0 * 0.125), 0.0);
+        assert_eq!(SpecStats::lead_sync_charge(0.5, 8.0 * 0.125), 0.0);
         // The accept shapes: all, some and none of a draft, and no draft.
         s.note_accept_shape(3, 3, 4, 100);
         s.note_accept_shape(1, 3, 2, 2100);
