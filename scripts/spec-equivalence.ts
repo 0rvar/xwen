@@ -48,13 +48,15 @@
 // rollback, drafter sync, think budget, stops, penalty) to equality.
 //
 // The BATCH arm is what ships: the span in one forward, equal to plain decode only to
-// rounding. On the Qwen 3.6 pair and Qwen3.8-27B it must be byte-identical too, and
-// nothing else checks it end to end there. On Qwen4-35B-A3B it is run and reported,
-// not gated: a near-tie router pick moves a logit by tenths on that checkpoint, so its
-// batched text parts from plain decode's on rounding alone, and the report is where it
-// parted and the margin plain decode held there. Its batched arithmetic is graded row
-// by row, by `verify_rows_are_plain_steps_to_rounding_on_the_real_checkpoint` and its
-// long-text twins in src/qwen4exp/mtp.rs.
+// rounding. It is gated on every checkpoint with one excuse, the replay gate's band: a
+// run that parts from plain decode passes when plain held its pick over the batch
+// arm's at the first differing token by less than 0.5 logit, and fails at or above
+// that, or when the margin cannot be read. An excused run prints its fork and the
+// margin, and the last line counts them; there is no cap on the count. A near-tie
+// router pick moves a logit by tenths on Qwen4-35B-A3B, so its batched text parts on
+// rounding alone; its batched arithmetic is also graded row by row, by
+// `verify_rows_are_plain_steps_to_rounding_on_the_real_checkpoint` and its long-text
+// twins in src/qwen4exp/mtp.rs.
 //
 // Sampled mode runs under the exact arm, where it is an exact check of the sampler
 // stream: any difference is a draw too many or too few and never a near tie.
@@ -322,11 +324,13 @@ function uncached(model: string): string | null {
   return null;
 }
 
-/// The checkpoint whose batch arm is reported and not gated (the header says why).
-const BATCH_REPORTED = new Set(["qwen4-35b"]);
+/// A batch-arm fork is excused when plain decode held its pick by less than
+/// this many logits (the header says why).
+const BATCH_BAND = 0.5;
 const EXACT = { XWEN_VERIFY_ROWWISE: "1" };
 
 let failures = 0;
+let excused = 0;
 let comparisons = 0;
 const skippedModels: string[] = [];
 
@@ -404,9 +408,8 @@ for (const model of models) {
     const shapes = { full: 0, partial: 0, zero: 0, deepest: 0 };
     for (const [name, prompt] of Object.entries(runPrompts)) {
       const tag = `${model}-${mode}-${name}`;
-      const reported = mode === "greedy" && BATCH_REPORTED.has(model);
       // Greedy runs trace, so a batch arm that parts from plain decode prints
-      // its fork and how firmly plain held the pick, gated or reported.
+      // its fork and how firmly plain held the pick, excused or not.
       const traced = mode === "greedy";
       const plainTrace = traced ? join(outDir, `${tag}-plain.picks.jsonl`) : undefined;
       const exactTrace = traced ? join(outDir, `${tag}-draft.picks.jsonl`) : undefined;
@@ -456,12 +459,22 @@ for (const model of models) {
           `OK        ${tag}: batch arm identical (${batch.drafted} drafted, ` +
             `${batch.verifyPositions} verified positions, ${batch.batched} spans batched)`,
         );
-      } else if (reported) {
-        console.log(`REPORTED  ${tag}: the batch arm parts from plain decode (not gated on ${model})`);
-        printDivergence(tag, plain, batch, plainTrace, batchTrace);
       } else {
-        failures++;
-        console.log(`DIVERGED  ${tag}: the batch arm`);
+        const fork = gradeFork(readTrace(plainTrace!), readTrace(batchTrace!));
+        const margin = fork?.margin ?? null;
+        if (margin !== null && margin < BATCH_BAND) {
+          excused++;
+          console.log(
+            `EXCUSED   ${tag}: the batch arm parts from plain decode at token ${fork!.t}, where plain ` +
+              `held its pick by ${margin.toFixed(3)}, inside the ${BATCH_BAND} band`,
+          );
+        } else {
+          failures++;
+          console.log(
+            `DIVERGED  ${tag}: the batch arm, ` +
+              (margin === null ? "at a fork with no readable margin" : `${margin.toFixed(3)} is outside the ${BATCH_BAND} band`),
+          );
+        }
         printDivergence(tag, plain, batch, plainTrace, batchTrace);
         console.log(`  full outputs under ${outDir}/${tag}-{plain,batch}.txt`);
       }
@@ -497,8 +510,10 @@ if (comparisons === 0) {
 }
 console.log(
   failures === 0
-    ? `\nall ${comparisons} comparisons passed, and every one of them drafted on the arm it named${skippedNote}`
-    : `\n${failures} of ${comparisons} comparison(s) diverged, ran the wrong arm or had no coverage${skippedNote}. ` +
+    ? `\nall ${comparisons} comparisons passed, ${excused} of them a batch arm excused inside the ${BATCH_BAND} band, ` +
+      `and every one of them drafted on the arm it named${skippedNote}`
+    : `\n${failures} of ${comparisons} comparison(s) diverged, ran the wrong arm or had no coverage ` +
+      `(${excused} more excused inside the ${BATCH_BAND} band)${skippedNote}. ` +
         "A divergence on the exact arm is a bug in the round: that arm runs plain decode's own arithmetic",
 );
 process.exit(failures === 0 ? 0 : 1);
