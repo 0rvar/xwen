@@ -79,7 +79,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::dflash::{DrafterImage, DrafterImageKind};
+use crate::dflash::{DrafterImage, DrafterImageKind, DrafterRecordHeader};
 use crate::gguf::CheckpointId;
 use crate::kv_cache::{
     HostFullKv, HostSnapshot, MAX_STORED_POS, MAX_STORED_SNAPSHOTS, MAX_STORED_TOKENS, write_count,
@@ -736,16 +736,33 @@ pub fn read_segment_header(
 pub enum DrafterRecords {
     /// Every record, as stored. A rewrite of a segment carries what it found.
     All,
-    /// Records of this kind alone, and none at all for `None`: what a hydration
-    /// asks for, with the kind the loaded drafter images.
-    Only(Option<DrafterImageKind>),
+    /// Records the loaded drafter could have written and the caller has
+    /// budgeted for, and none at all for `None`: what a hydration asks for.
+    Only(Option<DrafterBound>),
+}
+
+/// The drafter records a hydration reads: the attached drafter's kind and
+/// geometry, over no more positions than its cache holds. That is what
+/// admission priced, `max_pos * bytes_per_pos` at most, so a record written
+/// under a larger `draft.ctx` or by a sidecar with more layers is never
+/// allocated at its stored size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrafterBound {
+    pub kind: DrafterImageKind,
+    pub max_pos: usize,
+    pub bytes_per_pos: usize,
 }
 
 impl DrafterRecords {
-    fn keeps(self, stored: DrafterImageKind) -> bool {
+    fn keeps(self, stored: &DrafterRecordHeader) -> bool {
         match self {
             DrafterRecords::All => true,
-            DrafterRecords::Only(kind) => kind == Some(stored),
+            DrafterRecords::Only(None) => false,
+            DrafterRecords::Only(Some(bound)) => {
+                bound.kind == stored.kind
+                    && stored.pos <= bound.max_pos
+                    && stored.bytes_per_pos == Some(bound.bytes_per_pos)
+            }
         }
     }
 }
@@ -827,8 +844,9 @@ pub fn read_segment_from(
                 snapshots.push((snapshot.pos, snapshot));
             }
             TAG_DRAFTER => {
-                let image = DrafterImage::read_from_if(body, entry.len, |kind| keep.keeps(kind))
-                    .map_err(record_error)?;
+                let image =
+                    DrafterImage::read_from_if(body, entry.len, |header| keep.keeps(header))
+                        .map_err(record_error)?;
                 if let Some(image) = &image
                     && image.pos != entry.pos
                 {
@@ -1285,8 +1303,10 @@ mod tests {
     }
 
     /// A drafter record the reader has no use for is not brought into memory: the
-    /// segment comes back without it and otherwise whole, a record of the kind
-    /// asked for comes back, and a skipped record is still under the digest.
+    /// segment comes back without it and otherwise whole, a record the bound
+    /// admits comes back, and a skipped record is still under the digest. No
+    /// use means another kind, more positions than the reader's drafter holds,
+    /// or another geometry.
     #[test]
     fn a_drafter_record_of_another_kind_is_skipped_and_still_digested() {
         let dir = Dir::new("drafter_records");
@@ -1312,9 +1332,32 @@ mod tests {
             read_segment_from(File::open(&path).unwrap(), &checkpoint(), RULES, keep)
         };
 
+        let fits = DrafterBound {
+            kind: DrafterImageKind::Dflash,
+            max_pos: SPAN,
+            bytes_per_pos: DrafterImageKind::Dflash.plane_bytes_per_token(2, N_KV, HEAD_DIM),
+        };
+        assert_eq!(draft.byte_len(), SPAN * fits.bytes_per_pos);
         for skipping in [
             DrafterRecords::Only(None),
-            DrafterRecords::Only(Some(DrafterImageKind::Mtp)),
+            DrafterRecords::Only(Some(DrafterBound {
+                kind: DrafterImageKind::Mtp,
+                ..fits
+            })),
+            // One position more than the reader's drafter holds.
+            DrafterRecords::Only(Some(DrafterBound {
+                max_pos: SPAN - 1,
+                ..fits
+            })),
+            // A sidecar with another layer, and one with fewer.
+            DrafterRecords::Only(Some(DrafterBound {
+                bytes_per_pos: fits.bytes_per_pos / 2,
+                ..fits
+            })),
+            DrafterRecords::Only(Some(DrafterBound {
+                bytes_per_pos: fits.bytes_per_pos * 2,
+                ..fits
+            })),
         ] {
             let segment = read(skipping).unwrap();
             assert!(segment.drafter.is_none(), "{skipping:?}");
@@ -1324,7 +1367,11 @@ mod tests {
         }
         for keeping in [
             DrafterRecords::All,
-            DrafterRecords::Only(Some(DrafterImageKind::Dflash)),
+            DrafterRecords::Only(Some(fits)),
+            DrafterRecords::Only(Some(DrafterBound {
+                max_pos: SPAN + 1,
+                ..fits
+            })),
         ] {
             let kept = read(keeping).unwrap().drafter.expect("the record is kept");
             assert_eq!(kept.pos, SPAN, "{keeping:?}");

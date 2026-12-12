@@ -14,7 +14,7 @@ use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
 
 use super::config::{DraftMode, ServeSettings};
-use super::disk_cache::{DiskImage, DrafterRecords};
+use super::disk_cache::{DiskImage, DrafterBound, DrafterRecords};
 use super::disk_tier::{DiskCache, DiskCandidate, PendingSlot};
 use super::log::{JobPhase, JobRecord, ServeLog, ServeLogger, SlotSummary};
 use super::queue::{JobQueue, Queued};
@@ -3127,14 +3127,23 @@ fn hydrate_slot(
     // against this prompt over the positions about to be resumed, so a file found by
     // a conversation it does not hold is refused rather than uploaded.
     //
-    // Only drafter records of the kind the attached drafter images are read: any
-    // other record is one `page_in` would leave unused, and admission budgeted
-    // host RAM for the attached drafter's planes alone.
+    // A drafter record is read only when the attached drafter could have
+    // written it and holds that many positions: its kind, its bytes a position,
+    // no more positions than its cache. Admission budgeted host RAM for exactly
+    // that, and the bound is checked against the record's header before a
+    // plane is allocated.
+    let generator = &engine.generator;
     let drafter_records = DrafterRecords::Only(
-        engine
-            .generator
+        generator
             .drafter_kind()
-            .and_then(DrafterKind::image_kind),
+            .and_then(DrafterKind::image_kind)
+            .zip(generator.drafter_image_bytes_per_token())
+            .zip(generator.drafter_max_ctx())
+            .map(|((kind, bytes_per_pos), max_pos)| DrafterBound {
+                kind,
+                max_pos,
+                bytes_per_pos,
+            }),
     );
     let Some(image) = tier.load(candidate, prompt, drafter_records) else {
         return Ok(Hydration::Unavailable);

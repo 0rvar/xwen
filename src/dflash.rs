@@ -1373,26 +1373,37 @@ impl DrafterImage {
     }
 
     /// [`Self::read_from`] for a reader that may have no use for the record:
-    /// `keep` is asked with the stored kind, which is the first field, and a
-    /// record it turns down is consumed to its framed end without a plane of it
-    /// being allocated. `None` is that skip. The bytes still pass through `src`,
-    /// so a digest over the container covers a skipped record like a kept one.
+    /// `keep` is asked with the record's header, the six counts stored ahead of
+    /// its planes, and a record it turns down is consumed to its framed end
+    /// without a plane of it being allocated. `None` is that skip. The bytes
+    /// still pass through `src`, so a digest over the container covers a
+    /// skipped record like a kept one. A record that is turned down is not
+    /// validated either: its counts are the reader's to judge.
     pub(crate) fn read_from_if(
         src: impl Read,
         len: u64,
-        keep: impl FnOnce(DrafterImageKind) -> bool,
+        keep: impl FnOnce(&DrafterRecordHeader) -> bool,
     ) -> Result<Option<Self>> {
         let mut r = RecordReader::new(src, len);
         let kind = DrafterImageKind::from_tag(r.count()?)?;
-        if !keep(kind) {
+        let (pos, n_kv_head, head_dim, hidden, plane_count) =
+            (r.count()?, r.count()?, r.count()?, r.count()?, r.count()?);
+        let header = DrafterRecordHeader {
+            kind,
+            pos,
+            bytes_per_pos: [2, plane_count, n_kv_head, head_dim]
+                .iter()
+                .try_fold(kind.elem_size(), |acc, &d| acc.checked_mul(d)),
+        };
+        if !keep(&header) {
             r.skip_rest()?;
             return Ok(None);
         }
-        let pos = plausible("position count", r.count()?, MAX_STORED_POS)?;
-        let n_kv_head = plausible("KV head count", r.count()?, MAX_STORED_KV_HEADS)?;
-        let head_dim = plausible("head dim", r.count()?, MAX_STORED_HEAD_DIM)?;
-        let hidden = plausible("hidden size", r.count()?, MAX_STORED_HIDDEN)?;
-        let plane_count = plausible("layer count", r.count()?, MAX_STORED_LAYERS)?;
+        let pos = plausible("position count", pos, MAX_STORED_POS)?;
+        let n_kv_head = plausible("KV head count", n_kv_head, MAX_STORED_KV_HEADS)?;
+        let head_dim = plausible("head dim", head_dim, MAX_STORED_HEAD_DIM)?;
+        let hidden = plausible("hidden size", hidden, MAX_STORED_HIDDEN)?;
+        let plane_count = plausible("layer count", plane_count, MAX_STORED_LAYERS)?;
         let plane = elem_bytes_for(kind, &[n_kv_head, pos, head_dim])?;
         // Grown rather than reserved, for the reason `plausible` documents.
         let mut planes = Vec::new();
@@ -1407,6 +1418,19 @@ impl DrafterImage {
         r.finish()?;
         Self::new(kind, pos, n_kv_head, head_dim, hidden, planes, carry).map(Some)
     }
+}
+
+/// What a stored drafter record says of itself ahead of its planes: enough for
+/// a reader to decide whether the planes are worth allocating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DrafterRecordHeader {
+    pub kind: DrafterImageKind,
+    /// Positions the record covers.
+    pub pos: usize,
+    /// Bytes one position takes across the record's planes
+    /// ([`DrafterImageKind::plane_bytes_per_token`] of its stored layer count
+    /// and KV shape), or `None` when the stored counts overflow.
+    pub bytes_per_pos: Option<usize>,
 }
 
 /// The widest residual stream this build will read a stored carry for. The
