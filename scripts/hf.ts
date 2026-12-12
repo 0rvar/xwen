@@ -55,7 +55,7 @@ export const CHECKPOINTS = {
   },
   // Qwen4-35B-A3B (`qwen4exp`), ggml-org's Q8_0 conversion: a split set of
   // three whose first shard is metadata only. Its drafter is the release's MTP
-  // head, attached on `--draft official` and off by default (hub.rs).
+  // head, attached by default (hub.rs).
   "qwen4-35b": {
     repo: "ggml-org/Qwen4-35B-A3B-GGUF",
     model: "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
