@@ -294,13 +294,22 @@ impl LinearAttnBlock {
             pair
         };
 
-        let z = gdn_profile::rep(&prof, || self.z_proj.forward(x_normed))?; // [seq, v_dim]
-        gdn_profile::step(
-            &mut prof,
-            dev,
-            Step::GateProj,
-            self.z_proj.weight_bytes(seq),
-        )?;
+        // The z projection reads only `x_normed`, so it can be issued on either
+        // side of the scan. A multi-row forward issues it AFTER: the scan is
+        // bound by its step-to-step dependency and leaves part of the GPU
+        // idle, and a gemm queued behind it runs in that capacity, where one
+        // queued ahead of it runs alone. One row keeps the order it always
+        // had (`ops::gdn_z_first`).
+        let project_z = |prof: &mut Option<gdn_profile::BlockProfile>| -> Result<Tensor> {
+            let z = gdn_profile::rep(prof, || self.z_proj.forward(x_normed))?; // [seq, v_dim]
+            gdn_profile::step(prof, dev, Step::GateProj, self.z_proj.weight_bytes(seq))?;
+            Ok(z)
+        };
+        let z_before_scan = if crate::ops::gdn_z_first(seq) {
+            Some(project_z(&mut prof)?)
+        } else {
+            None
+        };
 
         let eps = self.rms_eps as f32;
         let o = if seq > 1 && cache.linear_trail_armed() {
@@ -354,6 +363,10 @@ impl LinearAttnBlock {
             o
         };
 
+        let z = match z_before_scan {
+            Some(z) => z,
+            None => project_z(&mut prof)?,
+        };
         let zr = z.reshape((seq, self.v_heads, self.head_dim))?;
         let o = gdn_profile::rep(&prof, || {
             crate::ops::dup(crate::ops::DupStage::Gdn, seq, || {

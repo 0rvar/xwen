@@ -1281,6 +1281,29 @@ pub fn attn_qg_split_classic() -> bool {
     *V.get_or_init(|| std::env::var_os("XWEN_ATTN_QG_SPLIT_CLASSIC").is_some())
 }
 
+/// Whether a gated-DeltaNet forward of `rows` rows issues its z projection
+/// (`attn_gate`) BEFORE the recurrent scan, the order every forward had until
+/// the multi-row reorder.
+///
+/// One row always does: decode is untouched. A multi-row forward issues the
+/// projection after the scan unless `XWEN_GDN_Z_FIRST_CLASSIC=1` restores the
+/// old order. The two dispatches share no buffer and read the same inputs
+/// either way, so the output is bit-identical and only the queue order moves:
+/// the scan runs one timestep after another and does not fill the GPU, so an
+/// independent gemm issued behind it overlaps it.
+pub fn gdn_z_first(rows: usize) -> bool {
+    rows <= 1 || gdn_z_first_classic()
+}
+
+/// `XWEN_GDN_Z_FIRST_CLASSIC=1`: see [`gdn_z_first`]. A timing arm, never a
+/// control: both orders run the same kernels on the same inputs.
+///
+/// PRESENCE-BASED and cached, like the sibling switches.
+pub fn gdn_z_first_classic() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_GDN_Z_FIRST_CLASSIC").is_some())
+}
+
 /// `XWEN_MOE_SHEXP_ADD_CLASSIC=1` returns the MoE block's classic tail,
 /// `routed + sigmoid(gate) * shared`, to candle's broadcast multiply and add.
 /// Unset, a gated shared expert on Metal runs `ops::gated_residual_rows`, one
