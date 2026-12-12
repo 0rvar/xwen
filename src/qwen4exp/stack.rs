@@ -1619,6 +1619,46 @@ mod tests {
         }
     }
 
+    /// A checkpoint is dropped with the cache it was taken on, by a reset and
+    /// by a restore, so a later forward of the same span is an ordinary one.
+    #[test]
+    fn a_checkpoint_does_not_outlive_the_cache_it_was_taken_on() {
+        let Some(device) =
+            device_or_skip("a_checkpoint_does_not_outlive_the_cache_it_was_taken_on")
+        else {
+            return;
+        };
+        let base = 8usize;
+        let (mut model, dir) = tiny_model_of(Fixture::Exact, "armed_reset", &device, 128);
+        model.forward(&ids(&device, &SEQ[..base]), 0).unwrap();
+        let snapshot = model.take_cache_snapshot().unwrap();
+
+        // Abandoned by a reset: the same span forwarded on the new cache is
+        // not a verify span.
+        model.kv_checkpoint(3).unwrap();
+        assert_eq!(model.armed_span(), Some((base, 3)));
+        model.reset_cache().unwrap();
+        assert_eq!(model.armed_span(), None);
+
+        // Abandoned by a restore.
+        model.forward(&ids(&device, &SEQ[..base]), 0).unwrap();
+        model.kv_checkpoint(3).unwrap();
+        model.restore_cache_snapshot(&snapshot).unwrap();
+        assert_eq!(model.armed_span(), None);
+        assert_eq!(model.cache_len(), base);
+
+        // The cache is whole after both: a checkpoint, a span and a rollback
+        // run as they do on a fresh one.
+        let ckpt = model.kv_checkpoint(3).unwrap();
+        model
+            .forward_all_logits(&ids(&device, &SEQ[base..base + 3]), base)
+            .unwrap();
+        model.kv_rollback(&ckpt, 2).unwrap();
+        assert_eq!(model.cache_len(), base + 2);
+        assert_eq!(model.armed_span(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Under the row-wise verify arm a span is one-token decode steps, so
     /// everything a round reads or keeps is plain decode's to the bit: the
     /// span's logits row by row, the carrier the draft head syncs from, and

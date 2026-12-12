@@ -1954,13 +1954,12 @@ fn main() -> Result<()> {
             // A sidecar names its target's architecture and, on Qwen4, its
             // target's name, so an identity line would call it that
             // checkpoint. It gets its tables and what it is instead.
-            if let Some(gguf) = source
-                .gguf()
-                .filter(|gguf| xwen::drafter::is_mtp_sidecar(&gguf.content))
-            {
+            if let Some((gguf, kind)) = source.gguf().and_then(|gguf| {
+                xwen::drafter::sidecar_kind_name(&gguf.content).map(|kind| (gguf, kind))
+            }) {
                 print!("{}", gguf::describe_file(gguf));
                 println!(
-                    "\nan MTP drafter sidecar: pass it to --draft beside the checkpoint it \
+                    "\na {kind} drafter sidecar: pass it to --draft beside the checkpoint it \
                      drafts for"
                 );
                 match xwen::drafter::classify(&gguf.content) {

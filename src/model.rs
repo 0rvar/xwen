@@ -1864,6 +1864,8 @@ impl XwenModel {
         if let Some(parts) = self.qwen4exp.as_mut() {
             parts.restore(&snapshot.ple_images(), snapshot.pos())?;
         }
+        // A checkpoint taken before this restore describes a cache that is gone.
+        self.armed_span = None;
         Ok(())
     }
 
@@ -1949,7 +1951,10 @@ impl XwenModel {
             .as_mut()
             .map(|parts| parts.indexer_caches_mut())
             .unwrap_or_default();
-        crate::kv_cache::import_full_kv_into(&mut self.caches, &mut qsa, image, pos)
+        crate::kv_cache::import_full_kv_into(&mut self.caches, &mut qsa, image, pos)?;
+        // A checkpoint taken before this import describes a cache that is gone.
+        self.armed_span = None;
+        Ok(())
     }
 
     /// Whether the PLE images a snapshot carries — one entry per layer, `None`
@@ -1987,7 +1992,15 @@ impl XwenModel {
         if let Some(parts) = self.qwen4exp.as_mut() {
             parts.reset();
         }
+        // A checkpoint taken before this reset describes a cache that is gone.
+        self.armed_span = None;
         Ok(())
+    }
+
+    /// The span a `kv_checkpoint` armed and no rollback has consumed.
+    #[cfg(test)]
+    pub(crate) fn armed_span(&self) -> Option<(usize, usize)> {
+        self.armed_span
     }
 
     /// Grow every full-attention layer to hold at least `needed` positions,

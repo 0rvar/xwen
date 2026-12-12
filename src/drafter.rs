@@ -212,6 +212,26 @@ pub fn is_mtp_sidecar(content: &Content) -> bool {
         && !carries_trunk(content)
 }
 
+/// What kind of drafter sidecar this GGUF is, by the name a person reads, or
+/// `None` for a checkpoint or anything else.
+///
+/// Asked by `xwen inspect`, which describes a sidecar as a sidecar and never
+/// by the identity rules of the checkpoint it drafts for: an MTP one would
+/// read as its target, and a DFlash one is no architecture those rules know.
+pub fn sidecar_kind_name(content: &Content) -> Option<&'static str> {
+    let arch = content
+        .metadata
+        .get("general.architecture")
+        .and_then(|v| v.to_string().ok());
+    if arch.is_some_and(|arch| arch == "dflash") {
+        Some("DFlash")
+    } else if is_mtp_sidecar(content) {
+        Some("MTP")
+    } else {
+        None
+    }
+}
+
 /// Whether the file holds the first trunk block, which every checkpoint has
 /// and no sidecar does.
 fn carries_trunk(content: &Content) -> bool {
@@ -570,6 +590,13 @@ mod tests {
             &["blk.64.nextn.eh_proj.weight"]
         )));
         assert!(!is_mtp_sidecar(&header("dflash", None, &[])));
+        // What inspect calls each file.
+        assert_eq!(sidecar_kind_name(&sidecar), Some("MTP"));
+        assert_eq!(
+            sidecar_kind_name(&header("dflash", None, &[])),
+            Some("DFlash")
+        );
+        assert_eq!(sidecar_kind_name(&trunk), None);
         // The Qwen4 kind writes no cache image, so no stored record is its own.
         assert_eq!(DrafterKind::Qwen4Mtp.image_kind(), None);
     }
