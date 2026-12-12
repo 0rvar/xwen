@@ -120,6 +120,18 @@ fn context_bytes(cfg: &XwenConfig, max_ctx: usize) -> u64 {
     (indexer + max_ctx * n_rot * 4) as u64
 }
 
+/// Bytes the head's weights take on the device, by their size in the
+/// sidecar: every tensor of the head's layer, `blk.{layer}.*`, which is all
+/// the head reads. The sidecar's own `token_embd` and `output` are copies of
+/// the target's that nothing loads, and they are most of the file.
+fn head_weight_bytes<'a>(tensors: impl Iterator<Item = (&'a str, u64)>, layer: usize) -> u64 {
+    let prefix = format!("blk.{layer}.");
+    tensors
+        .filter(|(name, _)| name.starts_with(&prefix))
+        .map(|(_, bytes)| bytes)
+        .sum()
+}
+
 /// Bytes of the head's K and V planes at `slots` positions: one layer, f16.
 fn kv_bytes(cfg: &XwenConfig, slots: usize) -> u64 {
     2 * cfg.n_kv_head as u64 * slots as u64 * cfg.head_dim as u64 * 2
@@ -201,12 +213,19 @@ impl Qwen4MtpHead {
         } else {
             AttnWeights::F16
         };
-        // The planes sized by the context are allocated whole here, and the
-        // trunk's admission priced none of them.
+        // The head's weights and the planes sized by the context are all
+        // allocated here, and the trunk's admission priced none of them.
         if crate::memory::is_managed() {
+            let tensors = gguf.content.tensor_infos.iter().map(|(name, info)| {
+                let dtype = info.ggml_dtype;
+                let bytes = info.shape.elem_count() / dtype.block_size() * dtype.type_size();
+                (name.as_str(), bytes as u64)
+            });
             crate::memory::admit_additional(
-                "MTP head context",
-                context_bytes(&cfg, max_ctx) + kv_bytes(&cfg, max_ctx.min(INITIAL_KV_SLOTS)),
+                "MTP head",
+                head_weight_bytes(tensors, il)
+                    + context_bytes(&cfg, max_ctx)
+                    + kv_bytes(&cfg, max_ctx.min(INITIAL_KV_SLOTS)),
             )?;
         }
         let rope = Arc::new(Rope::new(cfg.rope(), max_ctx, device)?);
@@ -2106,6 +2125,23 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The head's weights are priced as the tensors of its own layer and
+    /// nothing else in the sidecar: not the embedding and the head it copies
+    /// from the target, and not a block whose index merely starts the same.
+    #[test]
+    fn the_heads_weights_are_its_own_layers_tensors() {
+        let tensors = [
+            ("token_embd.weight", 500u64),
+            ("blk.40.attn_q.weight", 7),
+            ("blk.40.nextn.eh_proj.weight", 11),
+            ("blk.4.attn_q.weight", 100),
+            ("blk.400.attn_q.weight", 1000),
+            ("output.weight", 900),
+        ];
+        assert_eq!(head_weight_bytes(tensors.into_iter(), 40), 18);
+        assert_eq!(head_weight_bytes(tensors.into_iter(), 41), 0);
     }
 
     #[test]
