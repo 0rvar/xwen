@@ -543,6 +543,29 @@ impl XwenConfig {
         )
     }
 
+    /// The chunk widths a tiered prefill span of `len` tokens starting at
+    /// `start` is fed in on this file ([`prefill_span_chunks`] over
+    /// [`Self::prefill_chunk_at`]). `pinned` is a width the operator set
+    /// (`XWEN_PREFILL_CHUNK`), used at every position when present.
+    pub fn span_chunk_widths(&self, pinned: Option<usize>, start: usize, len: usize) -> Vec<usize> {
+        prefill_span_chunks(
+            |pos| pinned.unwrap_or_else(|| self.prefill_chunk_at(pos)),
+            start,
+            len,
+        )
+    }
+
+    /// The chunk widths a one-shot prefill of `len` tokens from position 0 is
+    /// fed in on this file ([`prefill_span_chunks`] over
+    /// [`Self::prefill_chunk_untiered_at`]), or `pinned` throughout.
+    pub fn oneshot_chunk_widths(&self, pinned: Option<usize>, len: usize) -> Vec<usize> {
+        prefill_span_chunks(
+            |pos| pinned.unwrap_or_else(|| self.prefill_chunk_untiered_at(pos)),
+            0,
+            len,
+        )
+    }
+
     /// The longest context this file runs at: what it was converted with,
     /// under the length its architecture's path is verified to
     /// ([`Arch::verified_context`]). Every surface that turns a context
@@ -1940,6 +1963,109 @@ mod tests {
             prefill_span_chunks(|pos| cfg.prefill_chunk_at(pos), 0, 3851),
             vec![3851]
         );
+    }
+
+    /// The chunk walks on Qwen4-35B-A3B at the bound's edges. A forward is
+    /// 4096 wide exactly while the cache holds at most 16,384 tokens once it
+    /// has landed; a resume takes the width its own position allows and never
+    /// widens later; a pinned width replaces every rule on both walks; and
+    /// Flash-Next, on the same architecture, walks as it always did.
+    #[test]
+    fn the_chunk_walks_hold_at_the_wide_bound() {
+        let cfg = qwen4exp_named("Qwen4-35B-A3B", Some("qwen4"));
+        let flash = qwen4exp_named("Qwen3.8-Flash-Next", Some("qwen35"));
+
+        // (prompt length, one-shot widths on Qwen4-35B-A3B)
+        let oneshot: [(usize, &[usize]); 8] = [
+            (1, &[1]),
+            (4096, &[4096]),
+            (4097, &[4096, 1]),
+            (16_000, &[4096, 4096, 4096, 3712]),
+            (16_384, &[4096, 4096, 4096, 4096]),
+            (16_385, &[4096, 4096, 4096, 4096, 1]),
+            (20_000, &[4096, 4096, 4096, 4096, 2048, 1568]),
+            (0, &[]),
+        ];
+        for (len, want) in oneshot {
+            assert_eq!(cfg.oneshot_chunk_widths(None, len), want, "one-shot {len}");
+            // Below the first tier boundary the tiered walk is the same walk.
+            assert_eq!(cfg.span_chunk_widths(None, 0, len), want, "span {len}");
+            let narrow: Vec<usize> = prefill_span_chunks(|_| 2048, 0, len);
+            assert_eq!(
+                flash.oneshot_chunk_widths(None, len),
+                narrow,
+                "Flash-Next {len}"
+            );
+            assert_eq!(
+                flash.span_chunk_widths(None, 0, len),
+                narrow,
+                "Flash-Next {len}"
+            );
+        }
+
+        // The width of the forward at each start position.
+        for (pos, width) in [
+            (0usize, 4096usize),
+            (4096, 4096),
+            (4097, 4096),
+            (12_288, 4096),
+            (12_289, 2048),
+            (16_000, 2048),
+            (16_383, 2048),
+            (16_384, 2048),
+            (16_385, 2048),
+            (49_151, 2048),
+        ] {
+            assert_eq!(cfg.prefill_chunk_at(pos), width, "tiered at {pos}");
+            assert_eq!(
+                cfg.prefill_chunk_untiered_at(pos),
+                width,
+                "one-shot at {pos}"
+            );
+        }
+
+        // A resume at an arbitrary position: wide while a whole wide chunk
+        // still lands inside the bound, then the architecture's width, with
+        // the cache never past 16,384 at the end of a wide forward.
+        assert_eq!(
+            cfg.span_chunk_widths(None, 5000, 14_000),
+            vec![4096, 4096, 2048, 2048, 1712]
+        );
+        assert_eq!(
+            cfg.span_chunk_widths(None, 12_289, 5000),
+            vec![2048, 2048, 904]
+        );
+        for start in [0usize, 1, 777, 5000, 9001, 12_288, 12_289, 16_383, 40_000] {
+            let mut pos = start;
+            let mut last = usize::MAX;
+            for width in cfg.span_chunk_widths(None, start, 60_000) {
+                assert!(width <= last, "a span from {start} widened at {pos}");
+                assert!(
+                    width < 4096 || pos + width <= 16_384,
+                    "wide past the bound at {pos}"
+                );
+                last = width;
+                pos += width;
+            }
+            assert_eq!(pos, start + 60_000);
+        }
+        // Deep in the context the two walks part: the span tapers.
+        assert_eq!(
+            cfg.span_chunk_widths(None, 65_536, 3000),
+            vec![1024, 1024, 952]
+        );
+
+        // A pinned width is used at every position, on both walks, inside the
+        // bound and past it.
+        for pinned in [512usize, 2048, 4096, 8192] {
+            let want = prefill_span_chunks(|_| pinned, 0, 70_000);
+            assert_eq!(cfg.oneshot_chunk_widths(Some(pinned), 70_000), want);
+            assert_eq!(cfg.span_chunk_widths(Some(pinned), 0, 70_000), want);
+            assert_eq!(
+                cfg.span_chunk_widths(Some(pinned), 12_345, 9000),
+                prefill_span_chunks(|_| pinned, 12_345, 9000)
+            );
+        }
     }
 
     /// Two checkpoints share the qwen4exp graph and differ in vocabulary, and

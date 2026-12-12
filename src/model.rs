@@ -840,12 +840,9 @@ impl XwenModel {
     /// context, which is what separates this from
     /// [`XwenModel::prefill_span_chunks`]. A pinned width is used throughout.
     pub fn oneshot_chunks<'a>(&self, tokens: &'a [u32]) -> Vec<&'a [u32]> {
-        let pinned = crate::ops::prefill_chunk_override();
-        let widths = crate::config::prefill_span_chunks(
-            |pos| pinned.unwrap_or_else(|| self.cfg.prefill_chunk_untiered_at(pos)),
-            0,
-            tokens.len(),
-        );
+        let widths = self
+            .cfg
+            .oneshot_chunk_widths(crate::ops::prefill_chunk_override(), tokens.len());
         let mut rest = tokens;
         let mut chunks = Vec::with_capacity(widths.len());
         for width in widths {
@@ -861,7 +858,8 @@ impl XwenModel {
     /// width), so a caller that splits a span itself hands over chunks this
     /// would not re-split.
     pub fn prefill_span_chunks(&self, start: usize, len: usize) -> Vec<usize> {
-        crate::config::prefill_span_chunks(|pos| self.prefill_chunk_at(pos), start, len)
+        self.cfg
+            .span_chunk_widths(crate::ops::prefill_chunk_override(), start, len)
     }
 
     /// Whether a caller feeding a span chunk by chunk should drain the device
@@ -2081,17 +2079,52 @@ fn language_peak_bytes(
             + cfg.linear_v_heads as u64 * hd * hd)
         + crate::qwen4exp::stack::extra_state_bytes(cfg, max_ctx)
         + swa_ring_bytes(cfg);
-    let scratch = if cfg.arch.tapers_prefill_chunk() {
-        peak_prefill_transient_bytes(cfg.arch, cfg.wide_prefill_chunk(), max_ctx).max(8 * GIB)
-    } else {
-        flint_scratch_bytes(cfg.arch, slots).max(8 * GIB)
-    };
     weights
         .saturating_add(ple.min(4 * GIB))
         .saturating_add(kv_bytes(cfg, slots))
         .saturating_add(state)
-        .saturating_add(scratch)
+        .saturating_add(language_scratch_bytes(cfg, slots, max_ctx))
 }
+
+/// The scratch term of [`language_peak_bytes`]: what a prefill holds beyond
+/// the mapped weights, the KV and the recurrent state.
+///
+/// The floor is 8 GiB except on a checkpoint with a wide prefill chunk, where
+/// it is [`WIDE_CHUNK_SCRATCH_FLOOR`], fitted to that checkpoint's measured
+/// peaks: the per-element transient constant is calibrated on Flash-Next's
+/// sparse route and reads 6 GiB for a 4096-row forward that measures 14 GB.
+fn language_scratch_bytes(cfg: &XwenConfig, slots: usize, max_ctx: usize) -> u64 {
+    if cfg.arch.tapers_prefill_chunk() {
+        tapering_scratch_bytes(cfg.arch, cfg.wide_prefill_chunk(), max_ctx)
+    } else {
+        flint_scratch_bytes(cfg.arch, slots).max(8 * (1u64 << 30))
+    }
+}
+
+/// [`language_scratch_bytes`] on an architecture that tapers its chunk: the
+/// widest forward of a full-window walk, over the floor.
+fn tapering_scratch_bytes(
+    arch: crate::config::Arch,
+    wide: Option<crate::hub::WidePrefillChunk>,
+    max_ctx: usize,
+) -> u64 {
+    let floor = if wide.is_some() {
+        WIDE_CHUNK_SCRATCH_FLOOR
+    } else {
+        8 * (1u64 << 30)
+    };
+    peak_prefill_transient_bytes(arch, wide, max_ctx).max(floor)
+}
+
+/// The scratch floor of a checkpoint that prefills in a wide chunk, which is
+/// Qwen4-35B-A3B alone: 15 GiB (16.1 GB). Fitted to `xwen generate` peak
+/// footprints (`/usr/bin/time -l`, which leaves out the mapped weights),
+/// 2026-12-11 and 12: 11.7 GB at 596 tokens, 14.1 GB at 3851, 13.5 GB at
+/// 15,864 and 14.2 GB at 31,967, the last three with the 4096-row chunk.
+/// The figures include the KV and the state, which the estimate adds on top,
+/// so the margin is at least 13%. Re-fit it when the chunk or the bound moves;
+/// a test holds it above the measured peaks.
+const WIDE_CHUNK_SCRATCH_FLOOR: u64 = 15 * 1024 * 1024 * 1024;
 
 /// What a Flint prefill holds beyond its file-backed weights once its cache
 /// reaches `n_kv` positions: the dequantized planes, the KV, and the attention's
@@ -2371,6 +2404,40 @@ mod tests {
         let got: Vec<usize> = ordered.iter().map(|t| first(t) as usize).collect();
         assert_eq!(got, vec![2, 2]);
     }
+    /// The scratch admitted for Qwen4-35B-A3B covers every peak footprint
+    /// measured on it with 5% to spare, at the window each was measured under
+    /// and at the default one. The footprints leave out the mapped weights and
+    /// include the KV and the state, which the estimate adds separately, so
+    /// the scratch alone covering them is the strict form. Every other
+    /// `qwen4exp` file keeps the 8 GiB floor.
+    #[test]
+    fn the_qwen4_scratch_covers_its_measured_peak_footprints() {
+        use crate::config::Arch;
+        let wide = crate::hub::Model::Qwen4_35BA3B.wide_prefill_chunk();
+        assert!(wide.is_some());
+        // (prompt tokens, --max-ctx of the run, peak footprint in bytes)
+        let measured: [(usize, usize, u64); 4] = [
+            (596, 131_072, 11_752_856_192),
+            (3851, 131_072, 14_080_000_000),
+            (15_864, 17_536, 13_540_000_000),
+            (31_967, 34_816, 14_244_200_000),
+        ];
+        for (tokens, max_ctx, footprint) in measured {
+            for ctx in [max_ctx, 262_144] {
+                let scratch = tapering_scratch_bytes(Arch::Qwen4Exp, wide, ctx);
+                assert!(
+                    scratch >= footprint + footprint / 20,
+                    "{tokens} tokens at max_ctx {ctx}: scratch {scratch} under the measured \
+                     {footprint} plus 5%"
+                );
+            }
+        }
+        assert_eq!(
+            tapering_scratch_bytes(Arch::Qwen4Exp, None, 8192),
+            8 * (1u64 << 30)
+        );
+    }
+
     /// The admission scratch is the widest forward a full-window walk takes, and
     /// that is the last chunk before a tier boundary rather than the last chunk
     /// of the window: the width steps down while the cache keeps growing.

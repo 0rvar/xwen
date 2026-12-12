@@ -1204,6 +1204,70 @@ mod tests {
         assert_eq!(got_decode, want_decode, "decode logits");
     }
 
+    /// A multi-row prefill is chunk-invariant to the bit on this graph: the
+    /// last row's logits after 192 tokens are the same whether they arrive
+    /// in one forward or in two or three, on both fixtures. Every chunk here
+    /// is wide enough to take the batched kernels, which is what separates
+    /// this from the decode comparison above and why it can be exact. It is
+    /// the property a wider prefill chunk rests on.
+    #[test]
+    fn a_prefill_split_into_wide_chunks_matches_one_chunk() {
+        let Some(device) = device_or_skip("a_prefill_split_into_wide_chunks_matches_one_chunk")
+        else {
+            return;
+        };
+        let mut s = 0x9e3779b97f4a7c15u64;
+        let seq: Vec<u32> = (0..192)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s % 256) as u32
+            })
+            .collect();
+        for fixture in [Fixture::Exact, Fixture::Mixed] {
+            let run = |tag: &str, widths: &[usize]| -> Vec<f32> {
+                let (mut model, dir) = tiny_model_of(fixture, tag, &device, 512);
+                let (mut pos, mut out) = (0usize, Vec::new());
+                for &w in widths {
+                    out = host(
+                        &model
+                            .forward(&ids(&device, &seq[pos..pos + w]), pos)
+                            .unwrap(),
+                    );
+                    pos += w;
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+                out
+            };
+            let want = run("wide_one", &[192]);
+            assert!(want.iter().all(|v| v.is_finite()));
+            for (i, widths) in [&[96usize, 96][..], &[64, 128], &[128, 64], &[48, 48, 96]]
+                .iter()
+                .enumerate()
+            {
+                let got = run(&format!("wide_split_{i}"), widths);
+                let same = got
+                    .iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(
+                    same,
+                    "{} {widths:?}: chunked prefill differs from one chunk, rel_l2 {:e}",
+                    fixture.label(),
+                    rel_l2(&got, &want)
+                );
+            }
+            // The comparison has teeth: the same last chunk on an empty cache
+            // answers differently, so the earlier chunks' state is what the
+            // equal logits carry.
+            let (mut cold, dir) = tiny_model_of(fixture, "wide_cold", &device, 512);
+            let alone = host(&cold.forward(&ids(&device, &seq[96..]), 0).unwrap());
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(rel_l2(&alone, &want) > 1e-3, "{}", fixture.label());
+        }
+    }
+
     /// The two bounds `chunked_prefill_and_decode_match_a_single_prefill`
     /// applies, factored out so both fixtures are graded by exactly the same
     /// rule rather than by two copies of it that could drift.

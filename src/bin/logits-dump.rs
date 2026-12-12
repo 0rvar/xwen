@@ -949,28 +949,34 @@ fn run_ppl(
     for chunk in chunks {
         let input = Tensor::new(chunk, device)?;
         let chunk_logits = model.forward_all_logits(&input, pos)?; // [chunk, vocab]
-        let host = chunk_logits
-            .to_dtype(DType::F32)?
-            .to_device(&Device::Cpu)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
 
         let mut chunk_sum = 0.0f64;
         let mut chunk_scored = 0usize;
-        for i in 0..chunk.len() {
-            let p = pos + i; // absolute position whose logits predict tokens[p+1]
-            if p + 1 >= n_tokens {
-                break; // final corpus position: no successor to score
-            }
-            let target = tokens[p + 1] as usize;
-            let row = &host[i * vocab..(i + 1) * vocab];
-            let lp = target_logprob(row, target);
-            if lp.is_finite() {
-                logprobs.push(lp);
-                chunk_sum += lp;
-                chunk_scored += 1;
-            } else {
-                nonfinite += 1;
+        // Read back in slices of HOST_READBACK_ROWS, so the host copy stays
+        // the size it was at the narrowest chunk whatever the model is fed.
+        for off in (0..chunk.len()).step_by(HOST_READBACK_ROWS) {
+            let n = HOST_READBACK_ROWS.min(chunk.len() - off);
+            let host = chunk_logits
+                .narrow(0, off, n)?
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            for i in 0..n {
+                let p = pos + off + i; // absolute position whose logits predict tokens[p+1]
+                if p + 1 >= n_tokens {
+                    break; // final corpus position: no successor to score
+                }
+                let target = tokens[p + 1] as usize;
+                let row = &host[i * vocab..(i + 1) * vocab];
+                let lp = target_logprob(row, target);
+                if lp.is_finite() {
+                    logprobs.push(lp);
+                    chunk_sum += lp;
+                    chunk_scored += 1;
+                } else {
+                    nonfinite += 1;
+                }
             }
         }
         if chunk_scored > 0 {
@@ -1248,6 +1254,12 @@ fn run_replay(
     Ok(())
 }
 
+/// Rows of logits copied to the host at a time by the modes that read every
+/// position. A wide prefill chunk is still fed to the model whole; only the
+/// readback is sliced, at the widest chunk the dumps ran before any checkpoint
+/// took a wider one.
+const HOST_READBACK_ROWS: usize = 2048;
+
 /// `--all-positions`: the xwen side of the per-position parity comparison
 /// (docs/parity.md), in the format `scripts/llama-logits-all.cpp` writes so one
 /// comparison reads both. One chunked prefill over the ids at the model's own
@@ -1302,26 +1314,35 @@ fn run_all_positions(
     for c in chunks {
         let input = Tensor::new(c, device)?;
         let logits = model.forward_all_logits(&input, pos)?; // [chunk, vocab]
-        let host = logits.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;
-        let rows = host.to_vec2::<f32>()?;
         anyhow::ensure!(
-            rows.len() == c.len() && rows.iter().all(|r| r.len() == vocab),
+            logits.dims() == [c.len(), vocab],
             "forward_all_logits returned {:?} for a {}-token chunk at vocab {vocab}",
             logits.dims(),
             c.len()
         );
-        for row in &rows {
-            let mut bytes = Vec::with_capacity(row.len() * 4);
-            for &x in row {
-                if !x.is_finite() {
-                    nonfinite += 1;
+        // Read back in slices of HOST_READBACK_ROWS: the model is fed the
+        // generate path's chunk and the host holds no more than it did at the
+        // narrowest one.
+        for off in (0..c.len()).step_by(HOST_READBACK_ROWS) {
+            let n = HOST_READBACK_ROWS.min(c.len() - off);
+            let host = logits
+                .narrow(0, off, n)?
+                .to_dtype(DType::F32)?
+                .to_device(&Device::Cpu)?;
+            let rows = host.to_vec2::<f32>()?;
+            for row in &rows {
+                let mut bytes = Vec::with_capacity(row.len() * 4);
+                for &x in row {
+                    if !x.is_finite() {
+                        nonfinite += 1;
+                    }
+                    bytes.extend_from_slice(&x.to_le_bytes());
                 }
-                bytes.extend_from_slice(&x.to_le_bytes());
+                f32_out.write_all(&bytes)?;
+                argmax.push(topk(row, 1)[0].0);
             }
-            f32_out.write_all(&bytes)?;
-            argmax.push(topk(row, 1)[0].0);
+            last_row = rows.into_iter().last().unwrap_or_default();
         }
-        last_row = rows.into_iter().last().unwrap_or_default();
         pos += c.len();
     }
     f32_out.flush()?;

@@ -924,8 +924,9 @@ const FLINT: Checkpoint = Checkpoint {
 };
 
 /// A checkpoint's wide prefill chunk ([`Model::wide_prefill_chunk`]): `width`
-/// tokens per forward for as long as the forward's LAST row stays at or below
-/// cache position `below`, and the architecture's own width after that.
+/// tokens per forward for as long as the cache holds at most `below` tokens
+/// once the forward has landed (its last row is then at position
+/// `below - 1` or earlier), and the architecture's own width after that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WidePrefillChunk {
     pub width: usize,
@@ -1090,14 +1091,18 @@ impl Model {
     /// files do not have the same room: Flash-Next holds 93 GB of weights
     /// resident against a 107.5 GiB working set and keeps its 2048, where
     /// Qwen4-35B-A3B holds 34.9 GB. Measured 2026-12-11 on Qwen4-35B-A3B
-    /// (decisions.md "The prefill chunk is per architecture"): 4096 against
-    /// 2048 is +7.0% prefill at 3851 tokens with bit-identical logits, the win
-    /// coming from fuller routed-expert tiles and fuller launches of the small
-    /// gemms. The bound is measured too: a 16,415-token prompt is +6.7% with
-    /// the wide chunk under 16,384 (half of it from each 8k), and widening the
-    /// 16k-to-32k stretch of a 32k prompt as well reads -0.3 to -1.7%, so past
-    /// 16,384 the architecture's width stands. The peak footprint moves from
-    /// 11.7 to 13.9 GB.
+    /// (decisions.md "The prefill chunk is per architecture"), valid paired
+    /// quads only: 4096 against 2048 is +7.6% prefill at 3851 tokens and +7.4%
+    /// at 15,864, with bit-identical logits at every position. The gain is
+    /// measured and its mechanism is not established; the routed-expert tiles
+    /// are fuller at the wide chunk (0.79 of their rows used against 0.65),
+    /// which is a candidate and not a demonstrated cause. The bound is measured
+    /// too. On a 16,415-token prompt the wide chunk below 16,384 is +6.7%,
+    /// about half of it from each 8k. Above 16,384 there is no gain: widening
+    /// the 16k-to-32k stretch of a 32k prompt as well reads -0.49%, +0.13% and
+    /// -0.91%, and widening only up to 24,576 reads -0.43%. So past 16,384
+    /// the architecture's width stands. The peak footprint beyond the mapped
+    /// weights moves from 11.9 to 14.1 GB at 3851 tokens.
     pub fn wide_prefill_chunk(self) -> Option<WidePrefillChunk> {
         match self {
             Model::Qwen4_35BA3B => Some(WidePrefillChunk {

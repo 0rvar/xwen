@@ -241,6 +241,18 @@ impl LinearAttnBlock {
     /// any span. Each token's conv window is a view into that stream, the same
     /// rows the reference records.
     fn forward_fused(&self, x_normed: &Tensor, cache: &mut LayerCache) -> Result<Tensor> {
+        let z_first = crate::ops::gdn_z_first(x_normed.dim(0)?);
+        self.forward_fused_ordered(x_normed, cache, z_first)
+    }
+
+    /// [`Self::forward_fused`] with the z projection's place in the queue
+    /// given: ahead of the scan (`z_first`) or behind it.
+    fn forward_fused_ordered(
+        &self,
+        x_normed: &Tensor,
+        cache: &mut LayerCache,
+        z_first: bool,
+    ) -> Result<Tensor> {
         note_forward(true);
         let seq = x_normed.dim(0)?;
         let v_dim = self.v_heads * self.head_dim;
@@ -295,17 +307,15 @@ impl LinearAttnBlock {
         };
 
         // The z projection reads only `x_normed`, so it can be issued on either
-        // side of the scan. A multi-row forward issues it AFTER: the scan is
-        // bound by its step-to-step dependency and leaves part of the GPU
-        // idle, and a gemm queued behind it runs in that capacity, where one
-        // queued ahead of it runs alone. One row keeps the order it always
-        // had (`ops::gdn_z_first`).
+        // side of the scan with the same result. A prefill chunk issues it
+        // AFTER, which measures faster; decode and verify spans keep it ahead
+        // (`ops::gdn_z_first` has the rule and the figures).
         let project_z = |prof: &mut Option<gdn_profile::BlockProfile>| -> Result<Tensor> {
             let z = gdn_profile::rep(prof, || self.z_proj.forward(x_normed))?; // [seq, v_dim]
             gdn_profile::step(prof, dev, Step::GateProj, self.z_proj.weight_bytes(seq))?;
             Ok(z)
         };
-        let z_before_scan = if crate::ops::gdn_z_first(seq) {
+        let z_before_scan = if z_first {
             Some(project_z(&mut prof)?)
         } else {
             None
@@ -1264,6 +1274,68 @@ mod tests {
         }
         assert_eq!(step_cache.len(), seq, "the cache advanced once per token");
         assert_all_close(&streamed, &batched, 2e-4, "streamed vs batched");
+    }
+
+    /// The z projection reads only the block's input, so issuing it ahead of
+    /// the scan or behind it is the same computation: the output, the conv
+    /// window and the delta state are equal to the bit at every width, under
+    /// an armed rollback trail too, and across a second forward that starts
+    /// from the first one's state.
+    #[test]
+    fn the_z_projection_order_does_not_change_a_bit() {
+        let Ok(metal) = crate::gguf::metal_device() else {
+            return;
+        };
+        let _guard = path_lock();
+        let (kh, vh, hidden) = (16usize, 32usize, 256usize);
+        let cfg = cfg_for(kh, vh, 128, hidden);
+        let block = build_on(&random_block(&cfg, hidden, 0x700), &cfg, &metal);
+        let bits = |t: &Tensor| flat(t).iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+
+        for &(seq, armed) in &[
+            (2usize, false),
+            (16, false),
+            (17, false),
+            (64, false),
+            (200, false),
+            (5, true),
+            (16, true),
+        ] {
+            let run = |z_first: bool| {
+                let mut cache = cache_on(&cfg, &metal, 512);
+                let _ckpt = armed.then(|| cache.checkpoint(seq).unwrap());
+                let x = Tensor::from_vec(
+                    seeded_vec(seq * hidden, 0x701 + seq as u64),
+                    (seq, hidden),
+                    &metal,
+                )
+                .unwrap();
+                let out = block
+                    .forward_fused_ordered(&x, &mut cache, z_first)
+                    .unwrap();
+                let (conv, delta) = cache.linear_state().unwrap();
+                let mut all = vec![bits(&out), bits(&conv), bits(&delta)];
+                if !armed {
+                    let y = Tensor::from_vec(seeded_vec(33 * hidden, 0x7ff), (33, hidden), &metal)
+                        .unwrap();
+                    let out = block
+                        .forward_fused_ordered(&y, &mut cache, z_first)
+                        .unwrap();
+                    let (conv, delta) = cache.linear_state().unwrap();
+                    all.extend([bits(&out), bits(&conv), bits(&delta)]);
+                }
+                all
+            };
+            let (first, after) = (run(true), run(false));
+            assert!(
+                first[0].iter().any(|&b| b != 0),
+                "seq {seq}: the forward produced an all-zero output"
+            );
+            assert!(
+                first == after,
+                "seq {seq} armed {armed}: z before the scan and z after it differ"
+            );
+        }
     }
 
     /// A live rollback checkpoint needs the state after EVERY token of the

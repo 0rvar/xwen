@@ -1285,14 +1285,31 @@ pub fn attn_qg_split_classic() -> bool {
 /// (`attn_gate`) BEFORE the recurrent scan, the order every forward had until
 /// the multi-row reorder.
 ///
-/// One row always does: decode is untouched. A multi-row forward issues the
-/// projection after the scan unless `XWEN_GDN_Z_FIRST_CLASSIC=1` restores the
-/// old order. The two dispatches share no buffer and read the same inputs
-/// either way, so the output is bit-identical and only the queue order moves:
-/// the scan runs one timestep after another and does not fill the GPU, so an
-/// independent gemm issued behind it overlaps it.
+/// A forward of at most [`GDN_Z_AFTER_SCAN_MIN_ROWS`] rows always does, so
+/// decode and every drafter's verify span keep the order they were measured
+/// in. A wider forward issues the projection after the scan unless
+/// `XWEN_GDN_Z_FIRST_CLASSIC=1` restores the old order. The two dispatches
+/// share no buffer and read the same inputs either way, so the output is
+/// bit-identical and only the queue order moves.
+///
+/// The gain is measured and its mechanism is not established. Prefill on
+/// Qwen4-35B-A3B is +3.5% at 3851 tokens and +0.9% at 15,864, which is about
+/// 10 microseconds a row saved at the first length and 3 at the second. The
+/// scan leaving GPU capacity idle for a gemm queued behind it was the reason
+/// to try the order, and an overlap alone would save the same time per row
+/// at both lengths.
 pub fn gdn_z_first(rows: usize) -> bool {
-    rows <= 1 || gdn_z_first_classic()
+    gdn_z_first_for(rows, gdn_z_first_classic())
+}
+
+/// A forward of this many rows or fewer keeps the z projection ahead of the
+/// scan. 16 is the widest verify span either drafter kind feeds (a DFlash
+/// block), and the reorder was measured on prefill chunks only.
+pub const GDN_Z_AFTER_SCAN_MIN_ROWS: usize = 16;
+
+/// [`gdn_z_first`] with the kill switch as an argument.
+pub fn gdn_z_first_for(rows: usize, classic: bool) -> bool {
+    classic || rows <= GDN_Z_AFTER_SCAN_MIN_ROWS
 }
 
 /// `XWEN_GDN_Z_FIRST_CLASSIC=1`: see [`gdn_z_first`]. A timing arm, never a
@@ -2114,6 +2131,31 @@ pub enum ExpertRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The z projection keeps its place ahead of the scan for one row and for
+    /// every verify span, and moves behind it only for a wider forward; the
+    /// kill switch restores the old order at every width.
+    #[test]
+    fn the_z_projection_moves_behind_the_scan_only_past_a_verify_span() {
+        assert_eq!(GDN_Z_AFTER_SCAN_MIN_ROWS, 16);
+        for (rows, z_first) in [
+            (0usize, true),
+            (1, true),
+            (2, true),
+            (3, true),
+            (15, true),
+            (16, true),
+            (17, false),
+            (64, false),
+            (512, false),
+            (596, false),
+            (2048, false),
+            (4096, false),
+        ] {
+            assert_eq!(gdn_z_first_for(rows, false), z_first, "{rows} rows");
+            assert!(gdn_z_first_for(rows, true), "{rows} rows, classic");
+        }
+    }
     use std::cell::Cell;
 
     /// Counts calls so a test can assert how many times `dup` ran the closure.
