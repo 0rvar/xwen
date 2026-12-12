@@ -44,11 +44,17 @@
 //! (`device_select_matches_host_top_blocks_bitwise`).
 //!
 //! What the prefill overlay still costs is the plane itself: the f32
-//! `[n_q, n_kv]` mask (1 GB per QSA layer per 2048-token chunk at 131072) and
-//! the f16 copy `PrefillMask::from_raw` makes of it for sdpa. That f16 copy is
-//! ONE plane broadcast across the heads, not one per head — see `from_raw`,
-//! where materializing it would be 232 MB at 2200 tokens. The selection sets
-//! both arms must reproduce are pinned by the tests below.
+//! `[n_q, n_kv]` mask (1 GB per QSA layer per 2048-token chunk at 131072).
+//! What reads it depends on the attention route. The cooperative-tensor
+//! kernel (`ops::flash_attn_causal_tensor`, the default for a prefill chunk
+//! on this architecture) reads the plane as written, a set sign bit hiding a
+//! key, and builds nothing from it. The sparse-tile route (`ops::qsa_tiles`)
+//! builds a mask per tile over the selected columns. Only the steel route
+//! (`XWEN_ATTN_TENSOR_CLASSIC`, or a block that did not ask for the tensor
+//! kernel) goes through `PrefillMask::from_raw`, which makes an f16 copy for
+//! candle's sdpa: ONE plane broadcast across the heads, not one per head —
+//! see `from_raw`, where materializing it would be 232 MB at 2200 tokens.
+//! The selection sets both arms must reproduce are pinned by the tests below.
 //!
 //! # Blocks are query-independent
 //!

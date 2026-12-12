@@ -300,14 +300,20 @@ pub enum DupStage {
     Gdn,
     /// The gated-DeltaNet recurrent scan alone.
     GdnScan,
-    /// The multi-token attention kernel (candle's sdpa over the materialized
-    /// mask) on every full-attention layer, both architectures.
+    /// The multi-token attention launch of every `AttnBlock` layer, whichever
+    /// route the chunk takes: candle's sdpa over the materialized mask, the
+    /// cooperative-tensor kernel (`ops::flash_attn_causal_tensor`), or the
+    /// whole sparse-tile route (`ops::qsa_tiles::attend`, its gathers and
+    /// tile masks included, on steel or on the tensor kernel).
     Sdpa,
     /// The QSA indexer's block scoring: the query-against-block-keys gemm,
     /// relu and head sum, per above-budget prefill chunk.
     QsaScore,
-    /// The QSA prefill overlay: the device selection-and-mask kernel plus the
-    /// f16 copy `PrefillMask::from_raw` makes of the plane for sdpa.
+    /// The QSA prefill overlay: the device selection-and-mask kernel, plus,
+    /// where the chunk attends through candle's sdpa, the f16 copy
+    /// `PrefillMask::from_raw` makes of the plane. The tensor kernel reads
+    /// the plane as written and the sparse-tile route builds its own tile
+    /// masks, so neither makes that copy.
     QsaMask,
 }
 
