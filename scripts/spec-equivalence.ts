@@ -22,14 +22,13 @@
 // decoding, or one whose drafter never cleared `p_min`, would otherwise report a
 // cheerful OK having exercised no verify or rollback at all.
 //
-// The known-benign divergence: the verify walk's batched forward over a drafted
-// span reassociates its f32 sums differently from the single-token forward the
-// plain loop runs, so at a NEAR-TIE the two argmaxes can pick different tokens
-// and the texts fork from there. That is the same reassociation the decode
-// parity tier's near-tie rule exists to grade (docs/parity.md), not a
-// verify-walk bug, and it is why this is a hand-run diagnostic rather than a
-// `cargo test` gate. A fork at the very first line in `sampled` mode is the
-// opposite: that is the sampler stream, and it is a real bug.
+// What a batched verify can differ by: its forward over a drafted span reassociates
+// its f32 sums differently from the single-token forward the plain loop runs, so at a
+// NEAR-TIE the two argmaxes can pick different tokens and the texts fork from there.
+// That is the reassociation the decode parity tier's near-tie rule grades
+// (docs/parity.md), and it is why the batch arm is a separate run from the exact arm
+// and why this is a hand-run check rather than a `cargo test`. A fork on the exact
+// arm, or at the very first line in `sampled` mode, is the opposite: a real bug.
 //
 // Both drafter kinds are covered, and they are not the same test. A DFlash
 // block drafter proposes a whole block out of one forward, so its verify walk
@@ -39,16 +38,28 @@
 // second. It was hand-run for the MTP arc's stage B and wired up here in stage
 // C (docs/log.md 2026-08-15).
 //
-// Greedy mode runs the drafted arm under XWEN_VERIFY_ROWWISE=1, the exact arm: a
-// verify span is forwarded as one-token decode steps, so every row and every state a
-// rollback keeps is plain decode's to the bit, and the drafted text must be
-// byte-identical to --no-draft on EVERY checkpoint that drafts, for any accept length.
-// That holds the whole round (chain, accept walk, rollback, drafter sync, think budget,
-// stops, penalty) to equality. It says nothing about the shipped batched verify's
-// arithmetic, which is equal to plain decode only to rounding and is graded apart: on
-// Qwen4-35B-A3B by `verify_rows_are_plain_steps_to_rounding_on_the_real_checkpoint`
-// and its above-budget twin in src/qwen4exp/mtp.rs, on the others by the parity gate.
-// Auto-pause is off in greedy mode, so the rounds and the coverage are the same on
+// Greedy mode runs the drafted side twice, once per verify arm, and says in the run's
+// own stats which arm forwarded the spans.
+//
+// The EXACT arm (XWEN_VERIFY_ROWWISE=1) forwards a verify span as one-token decode
+// steps, so every row and every state a rollback keeps is plain decode's to the bit,
+// and the drafted text must be byte-identical to --no-draft on EVERY checkpoint that
+// drafts, for any accept length. That holds the whole round (chain, accept walk,
+// rollback, drafter sync, think budget, stops, penalty) to equality.
+//
+// The BATCH arm is what ships: the span in one forward, equal to plain decode only to
+// rounding. On the Qwen 3.6 pair and Qwen3.8-27B it must be byte-identical too, and
+// nothing else checks it end to end there. On Qwen4-35B-A3B it is run and reported,
+// not gated: a near-tie router pick moves a logit by tenths on that checkpoint, so its
+// batched text parts from plain decode's on rounding alone, and the report is where it
+// parted and the margin plain decode held there. Its batched arithmetic is graded row
+// by row, by `verify_rows_are_plain_steps_to_rounding_on_the_real_checkpoint` and its
+// long-text twins in src/qwen4exp/mtp.rs.
+//
+// Sampled mode runs under the exact arm, where it is an exact check of the sampler
+// stream: any difference is a draw too many or too few and never a near tie.
+//
+// Auto-pause is off in both modes, so the rounds and the coverage are the same on
 // every run; the text would be equal under any pause pattern.
 // Coverage is asserted per checkpoint, over its greedy prompts: rounds that accepted
 // all, some and none of a draft all occurred, and on qwen4-35b, whose attention
@@ -92,7 +103,6 @@ const models = opt("models", "27b,35b,3.8-27b,qwen4-35b").split(",");
 // greedy mode gets a prompt longer than it and must run a round there.
 const INDEXER_BUDGET: Record<string, number> = { "qwen4-35b": 2048 };
 const LONG_PROMPT_FILE = join(repo, "tests/fixtures/bench-prompts/prefill-4k.txt");
-const traceAll = args.includes("--trace");
 const modes = opt("modes", "greedy,sampled").split(",");
 const nTokens = opt("n", "128");
 // One value for every model on purpose, and at or below every shipped floor
@@ -192,6 +202,9 @@ interface Run {
   partial: number;
   zero: number;
   deepest: number;
+  /// Armed verify spans by the arm that forwarded them.
+  asSteps: number;
+  batched: number;
 }
 
 interface Pick {
@@ -231,6 +244,8 @@ function childEnv(trace: string | undefined, extra: Record<string, string>): Rec
   for (const [k, v] of Object.entries(process.env)) {
     if (v !== undefined && k !== "XWEN_PICK_TRACE") env[k] = v;
   }
+  // The verify arm is this harness's to choose, per run.
+  delete env.XWEN_VERIFY_ROWWISE;
   env.XWEN_METRICS_TAG = "bench";
   if (trace) env.XWEN_PICK_TRACE = trace;
   return { ...env, ...extra };
@@ -284,6 +299,8 @@ function generate(
     partial: num(/accept shapes: \d+ full, (\d+) partial/) ?? 0,
     zero: num(/accept shapes: \d+ full, \d+ partial, (\d+) zero/) ?? 0,
     deepest: num(/deepest at position (\d+)/) ?? 0,
+    asSteps: num(/verify arms: \d+ spans batched, (\d+) as decode steps/) ?? 0,
+    batched: num(/verify arms: (\d+) spans batched/) ?? 0,
   };
 }
 
@@ -305,14 +322,59 @@ function uncached(model: string): string | null {
   return null;
 }
 
+/// The checkpoint whose batch arm is reported and not gated (the header says why).
+const BATCH_REPORTED = new Set(["qwen4-35b"]);
+const EXACT = { XWEN_VERIFY_ROWWISE: "1" };
+
 let failures = 0;
-let skipped = 0;
+let comparisons = 0;
+const skippedModels: string[] = [];
+
+/// Say how a drafted run differs from the plain one. `fork` is the graded
+/// first differing pick when both runs were traced.
+function printDivergence(tag: string, plain: Run, spec: Run, plainTrace?: string, draftTrace?: string) {
+  const fork = plainTrace && draftTrace ? gradeFork(readTrace(plainTrace), readTrace(draftTrace)) : null;
+  if (fork) {
+    const held = fork.margin === null ? "by an unknown margin (the drafted pick is outside its top 20)" : `by ${fork.margin.toFixed(3)}`;
+    console.log(`FORK      ${tag}: token ${fork.t}, plain held its pick ${held}`);
+    console.log(`  plain: ${fork.plain}`);
+    console.log(`  draft: ${fork.draft}`);
+  }
+  const p = plain.text.split("\n");
+  const s = spec.text.split("\n");
+  const at = p.findIndex((line, i) => line !== s[i]);
+  console.log(`  first difference at line ${at + 1}`);
+  console.log(`  plain: ${JSON.stringify(p[at] ?? "")}`);
+  console.log(`  draft: ${JSON.stringify(s[at] ?? "")}`);
+  return at;
+}
+
+/// Whether a drafted run exercised verify at all, on the arm it was asked to.
+function covered(tag: string, spec: Run, exact: boolean): boolean {
+  if (!spec.verifyPositions || !spec.drafted) {
+    console.log(
+      `NO COVERAGE ${tag}: the drafter proposed ${spec.drafted ?? 0} tokens over ` +
+        `${spec.verifyPositions ?? 0} verified positions — this run exercised no verify ` +
+        "or rollback, so its agreement means nothing",
+    );
+    return false;
+  }
+  const [ran, other] = exact ? [spec.asSteps, spec.batched] : [spec.batched, spec.asSteps];
+  if (ran === 0 || other !== 0) {
+    console.log(
+      `WRONG ARM ${tag}: asked for the ${exact ? "exact" : "batch"} arm and the run forwarded ` +
+        `${spec.asSteps} span(s) as decode steps and ${spec.batched} batched`,
+    );
+    return false;
+  }
+  return true;
+}
 const namedModels = args.includes("--models") || !!process.env.XWEN_MODEL;
 for (const model of models) {
   const why = uncached(model);
   if (why && !namedModels) {
     console.log(`SKIPPED   ${model}: ${why}`);
-    skipped++;
+    skippedModels.push(model);
     continue;
   }
   for (const mode of modes) {
@@ -342,69 +404,67 @@ for (const model of models) {
     const shapes = { full: 0, partial: 0, zero: 0, deepest: 0 };
     for (const [name, prompt] of Object.entries(runPrompts)) {
       const tag = `${model}-${mode}-${name}`;
-      const traced = mode === "greedy" && traceAll;
+      const reported = mode === "greedy" && BATCH_REPORTED.has(model);
+      // Greedy runs trace, so a batch arm that parts from plain decode prints
+      // its fork and how firmly plain held the pick, gated or reported.
+      const traced = mode === "greedy";
       const plainTrace = traced ? join(outDir, `${tag}-plain.picks.jsonl`) : undefined;
-      const draftTrace = traced ? join(outDir, `${tag}-draft.picks.jsonl`) : undefined;
+      const exactTrace = traced ? join(outDir, `${tag}-draft.picks.jsonl`) : undefined;
+      const batchTrace = traced ? join(outDir, `${tag}-batch.picks.jsonl`) : undefined;
       const plain = generate(model, prompt, plainArgs, join(outDir, `${tag}-plain.txt`), plainTrace);
-      const spec = generate(
-        model,
-        prompt,
-        specArgs,
-        join(outDir, `${tag}-draft.txt`),
-        draftTrace,
-        mode === "greedy" ? { XWEN_VERIFY_ROWWISE: "1" } : {},
-      );
+
+      // The exact arm, on every checkpoint and in both modes.
+      const spec = generate(model, prompt, specArgs, join(outDir, `${tag}-draft.txt`), exactTrace, EXACT);
       shapes.full += spec.full;
       shapes.partial += spec.partial;
       shapes.zero += spec.zero;
       shapes.deepest = Math.max(shapes.deepest, spec.deepest);
-
-      // A comparison that never drafted proves nothing about the verify walk.
-      if (!spec.verifyPositions || !spec.drafted) {
-        console.log(
-          `NO COVERAGE ${tag}: the drafter proposed ${spec.drafted ?? 0} tokens over ` +
-            `${spec.verifyPositions ?? 0} verified positions — this run exercised no verify ` +
-            "or rollback, so its agreement means nothing",
-        );
+      comparisons++;
+      if (!covered(tag, spec, true)) {
         failures++;
-        continue;
-      }
-      if (mode === "sampled" && spec.paused) {
+      } else if (mode === "sampled" && spec.paused) {
         console.log(
           `NO COVERAGE ${tag}: ${spec.paused} rounds paused although auto-pause is disabled`,
         );
         failures++;
-        continue;
+      } else if (plain.text === spec.text) {
+        console.log(
+          `OK        ${tag}: exact arm identical (${spec.drafted} drafted, ` +
+            `${spec.verifyPositions} verified positions, ${spec.asSteps} spans as steps)`,
+        );
+      } else {
+        failures++;
+        console.log(`DIVERGED  ${tag}: the exact arm`);
+        const at = printDivergence(tag, plain, spec, plainTrace, exactTrace);
+        if (mode === "sampled" && at <= 0) {
+          console.log(
+            "  NOTE: diverging on the very first line under a fixed seed points at the sampler " +
+              "stream — the spec loop drew a different number of times than plain",
+          );
+        }
+        console.log(`  full outputs under ${outDir}/${tag}-{plain,draft}.txt`);
       }
+      if (mode !== "greedy") continue;
 
-      if (plain.text === spec.text) {
+      // The batch arm, the one that ships.
+      const batch = generate(model, prompt, specArgs, join(outDir, `${tag}-batch.txt`), batchTrace);
+      comparisons++;
+      if (!covered(`${tag}-batch`, batch, false)) {
+        failures++;
+      } else if (plain.text === batch.text) {
         console.log(
-          `OK        ${tag}: identical (${spec.drafted} drafted, ` +
-            `${spec.verifyPositions} verified positions)`,
+          `OK        ${tag}: batch arm identical (${batch.drafted} drafted, ` +
+            `${batch.verifyPositions} verified positions, ${batch.batched} spans batched)`,
         );
-        continue;
+      } else if (reported) {
+        console.log(`REPORTED  ${tag}: the batch arm parts from plain decode (not gated on ${model})`);
+        printDivergence(tag, plain, batch, plainTrace, batchTrace);
+      } else {
+        failures++;
+        console.log(`DIVERGED  ${tag}: the batch arm`);
+        printDivergence(tag, plain, batch, plainTrace, batchTrace);
+        console.log(`  full outputs under ${outDir}/${tag}-{plain,batch}.txt`);
       }
-      const fork = traced ? gradeFork(readTrace(plainTrace!), readTrace(draftTrace!)) : null;
-      if (fork) {
-        const held = fork.margin === null ? "by an unknown margin (the drafted pick is outside its top 20)" : `by ${fork.margin.toFixed(3)}`;
-        console.log(`FORK      ${tag}: token ${fork.t}, plain held its pick ${held}`);
-        console.log(`  plain: ${fork.plain}`);
-        console.log(`  draft: ${fork.draft}`);
-      }
-      failures++;
-      const p = plain.text.split("\n");
-      const s = spec.text.split("\n");
-      const at = p.findIndex((line, i) => line !== s[i]);
-      console.log(`DIVERGED  ${tag}: first difference at line ${at + 1}`);
-      console.log(`  plain: ${JSON.stringify(p[at] ?? "")}`);
-      console.log(`  draft: ${JSON.stringify(s[at] ?? "")}`);
-      if (mode === "sampled" && at <= 0) {
-        console.log(
-          "  NOTE: diverging on the very first line under a fixed seed points at the sampler " +
-            "stream, not a near tie — the spec loop drew a different number of times than plain",
-        );
-      }
-      console.log(`  full outputs under ${outDir}/${tag}-{plain,draft}.txt`);
     }
     // The equality above is only as wide as the rounds it ran: every accept
     // shape must have occurred, and where attention selects past a budget, a
@@ -429,12 +489,16 @@ for (const model of models) {
   }
 }
 
+const skippedNote =
+  skippedModels.length > 0 ? `; skipped, not in the cache: ${skippedModels.join(", ")}` : "";
+if (comparisons === 0) {
+  console.log(`\nno comparison ran${skippedNote}. Nothing was checked`);
+  process.exit(1);
+}
 console.log(
   failures === 0
-    ? "\nevery comparison passed, and every one of them drafted" +
-        (skipped > 0 ? `; ${skipped} checkpoint(s) skipped, not in the cache` : "")
-    : `\n${failures} comparison(s) diverged or had no coverage. A greedy divergence is a bug in ` +
-        "the round: the drafted arm there runs plain decode's own arithmetic. A sampled one may " +
-        "be a near tie",
+    ? `\nall ${comparisons} comparisons passed, and every one of them drafted on the arm it named${skippedNote}`
+    : `\n${failures} of ${comparisons} comparison(s) diverged, ran the wrong arm or had no coverage${skippedNote}. ` +
+        "A divergence on the exact arm is a bug in the round: that arm runs plain decode's own arithmetic",
 );
 process.exit(failures === 0 ? 0 : 1);

@@ -1293,8 +1293,11 @@ impl XwenModel {
     /// `forward`, so a chunked continuous pass must feed a monotonic `pos`.
     pub fn forward_all_logits(&mut self, tokens: &Tensor, pos: usize) -> Result<Tensor> {
         let seq = tokens.elem_count();
-        if seq > 1 && self.armed_span == Some((pos, seq)) && self.verify_rowwise {
-            return self.forward_span_as_steps(tokens, pos);
+        if seq > 1 && self.armed_span == Some((pos, seq)) {
+            crate::ops::count_verify_arm(self.verify_rowwise);
+            if self.verify_rowwise {
+                return self.forward_span_as_steps(tokens, pos);
+            }
         }
         let (normed, _taps, spec_captured) = self.run_stack(tokens, pos)?;
         self.publish_spec_taps(spec_captured);
@@ -1320,6 +1323,11 @@ impl XwenModel {
     /// needs the exact arm without the environment.
     pub fn set_verify_rowwise(&mut self, on: bool) {
         self.verify_rowwise = on;
+    }
+
+    /// Whether verify spans are forwarded as decode steps, the exact arm.
+    pub fn verify_rowwise(&self) -> bool {
+        self.verify_rowwise
     }
 
     /// The verify span a `kv_checkpoint` armed, forwarded as `seq` one-token

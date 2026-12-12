@@ -266,15 +266,27 @@ pub struct SpecStats {
 
 impl SpecStats {
     /// Count one speculative round by how much of its draft the target took,
-    /// and how deep it reached. `cache_len` is the cache length the round
-    /// ended at.
-    fn note_accept_shape(&mut self, matched: usize, drafted: usize, cache_len: usize) {
+    /// and how deep it reached. `committed` is how many tokens the accept walk
+    /// committed and `cache_len` the cache length the round ended at.
+    ///
+    /// A partial or a zero accept is a round the target REJECTED a draft in:
+    /// the walk committed its own token past the matched prefix. A walk that
+    /// the token budget or an end-of-generation token stopped inside a
+    /// matching prefix rejected nothing, and counts in neither.
+    fn note_accept_shape(
+        &mut self,
+        matched: usize,
+        drafted: usize,
+        committed: usize,
+        cache_len: usize,
+    ) {
         if drafted == 0 {
             return;
         }
+        let rejected = committed > matched;
         match matched {
-            0 => self.zero_accept_rounds += 1,
-            m if m < drafted => self.partial_accept_rounds += 1,
+            0 if rejected => self.zero_accept_rounds += 1,
+            m if m < drafted && rejected => self.partial_accept_rounds += 1,
             _ => {}
         }
         self.deepest_spec_pos = self.deepest_spec_pos.max(cache_len);
@@ -1693,6 +1705,12 @@ impl Generator {
         }
         self.model
             .set_keep_carrier(matches!(drafter, AttachedDrafter::Qwen4Mtp(_)));
+        if self.model.verify_rowwise() {
+            eprintln!(
+                "xwen: XWEN_VERIFY_ROWWISE is on: every verify span runs as one-token decode \
+                 steps, the exact arm, at a plain step per row"
+            );
+        }
         self.drafter = Some(drafter);
         self.spec_params = params;
         Ok(())
@@ -2849,7 +2867,7 @@ impl Generator {
                 ran_spec && matched == drafts.len(),
                 retained,
             );
-            stats.note_accept_shape(matched, drafts.len(), n_past);
+            stats.note_accept_shape(matched, drafts.len(), committed.len(), n_past);
             if accounted {
                 pause.record(round_kind, round_ms, draft_ms, retained, ran_spec);
                 // Count every round that ran plain because of the pause: the
@@ -3311,7 +3329,7 @@ impl Generator {
                 ran_spec && matched == drafts.len(),
                 retained,
             );
-            stats.note_accept_shape(matched, drafts.len(), n_past);
+            stats.note_accept_shape(matched, drafts.len(), committed.len(), n_past);
             if accounted {
                 // A plain step that left a head row owing is charged that row's
                 // share of the batched sync it will go in with, so the plain
@@ -3910,7 +3928,7 @@ impl Generator {
                     ran_spec && matched == drafts.len(),
                     committed.len(),
                 );
-                stats.note_accept_shape(matched, drafts.len(), n_past);
+                stats.note_accept_shape(matched, drafts.len(), committed.len(), n_past);
                 if accounted {
                     pause.record(round_kind, round_ms, draft_ms, committed.len(), ran_spec);
                     // Count every round that ran plain because of the pause: the
@@ -5115,10 +5133,13 @@ mod tests {
         assert_eq!(s.full_accept_rounds, 1);
         assert_eq!(s.full_accept_tokens, 4);
         // The accept shapes: all, some and none of a draft, and no draft.
-        s.note_accept_shape(3, 3, 100);
-        s.note_accept_shape(1, 3, 2100);
-        s.note_accept_shape(0, 2, 90);
-        s.note_accept_shape(0, 0, 9000);
+        s.note_accept_shape(3, 3, 4, 100);
+        s.note_accept_shape(1, 3, 2, 2100);
+        s.note_accept_shape(0, 2, 1, 90);
+        s.note_accept_shape(0, 0, 1, 9000);
+        // The token budget ending a walk inside a matching prefix is not a
+        // rejection, whether it had matched one draft or was about to.
+        s.note_accept_shape(1, 3, 1, 50);
         assert_eq!((s.partial_accept_rounds, s.zero_accept_rounds), (1, 1));
         assert_eq!(s.deepest_spec_pos, 2100);
         assert_eq!(s.full_accept_ms, 20.0);

@@ -1232,9 +1232,15 @@ mod tests {
 
                 model.restore_cache_snapshot(&start).unwrap();
                 let ckpt = model.kv_checkpoint(span).unwrap();
+                let arms = crate::ops::verify_span_arms();
                 model
                     .forward_all_logits(&toks(base, base + span), base)
                     .unwrap();
+                assert_eq!(
+                    crate::ops::verify_span_arms(),
+                    (arms.0, arms.1 + 1),
+                    "the span was forwarded as one batch, the arm this test grades"
+                );
                 model.kv_rollback(&ckpt, commit).unwrap();
                 assert_eq!(model.cache_len(), base + commit);
                 let got = probe(&mut model, base + commit, base + commit);
@@ -1408,10 +1414,16 @@ mod tests {
                         .collect();
                     model.restore_cache_snapshot(&here).unwrap();
                     let ckpt = model.kv_checkpoint(span).unwrap();
+                    let arms = crate::ops::verify_span_arms();
                     let rows = host(
                         &model
                             .forward_all_logits(&toks(first, first + span), first)
                             .unwrap(),
+                    );
+                    assert_eq!(
+                        crate::ops::verify_span_arms(),
+                        (arms.0, arms.1 + 1),
+                        "the span was forwarded as one batch, the arm this test grades"
                     );
                     model.kv_rollback(&ckpt, span).unwrap();
                     for (i, got) in rows.chunks(vocab).enumerate() {

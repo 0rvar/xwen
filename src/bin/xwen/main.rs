@@ -2189,14 +2189,17 @@ fn main() -> Result<()> {
                         // run's own plain rate would have cost for every
                         // committed token, vs the model time actually spent —
                         // plain forwards + full speculative rounds + drafter
-                        // time wasted on rounds that ended plain. Those three
+                        // time wasted on rounds that ended plain + the chain
+                        // head's deferred syncs, which run between rounds and
+                        // which a plain run would not pay. Those four
                         // partition decode-loop model time with no double
                         // counting.
                         let total_tokens = (spec.plain_rounds + spec.spec_tokens) as f64;
                         let baseline_secs = total_tokens / plain_rate;
                         let actual_secs = (spec.plain_ms
                             + spec.spec_ms
-                            + (spec.draft_ms - spec.spec_draft_ms).max(0.0))
+                            + (spec.draft_ms - spec.spec_draft_ms).max(0.0)
+                            + spec.sync_ms)
                             / 1000.0;
                         eprintln!(
                             "         drafting:    {:.2}x vs plain on drafted rounds; est. net {:+.1}% overall",
@@ -2263,6 +2266,12 @@ fn main() -> Result<()> {
                             spec.sync_rows,
                             spec.sync_ms,
                             spec.sync_ms / spec.sync_rows as f64,
+                        );
+                    }
+                    let (as_steps, batched) = xwen::ops::verify_span_arms();
+                    if as_steps + batched > 0 {
+                        eprintln!(
+                            "         verify arms: {batched} spans batched, {as_steps} as decode steps",
                         );
                     }
                     let routes = xwen::ops::verify_span_routes();

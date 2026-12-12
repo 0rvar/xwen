@@ -1149,9 +1149,40 @@ pub fn verify_attn_rows() -> bool {
 /// controller pauses. A round then costs a plain step per row, which is what
 /// drafting exists to beat; the default batches the span and is equal to
 /// plain decode only to rounding. The equivalence gate runs this arm.
+///
+/// Read by VALUE, unlike the kill switches around it: this one halves a
+/// drafted run's speed, so `XWEN_VERIFY_ROWWISE=0` or an empty value left in
+/// an environment must not turn it on ([`switch_value_is_on`]). A generator
+/// that attaches a drafter with it on says so once.
 pub fn verify_rowwise() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var_os("XWEN_VERIFY_ROWWISE").is_some())
+    *V.get_or_init(|| switch_value_is_on(std::env::var("XWEN_VERIFY_ROWWISE").ok().as_deref()))
+}
+
+/// Whether an environment value turns a switch on: exactly "1", "true", "t",
+/// "yes" or "y", the set candle's own switches accept. Unset, empty, "0" and
+/// anything else are off.
+fn switch_value_is_on(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true" | "t" | "yes" | "y"))
+}
+
+static VERIFY_ARMS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Count one armed verify span by the arm that forwarded it: as one-token
+/// decode steps (the exact arm), or as one batch.
+pub(crate) fn count_verify_arm(as_steps: bool) {
+    VERIFY_ARMS[usize::from(!as_steps)].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Armed verify spans of two rows or more since process start, on every
+/// architecture: `(forwarded as decode steps, forwarded as one batch)`. A run
+/// under `XWEN_VERIFY_ROWWISE` reads `(n, 0)` and a default run `(0, n)`, which
+/// is how the equivalence gate knows which arm it graded.
+pub fn verify_span_arms() -> (u64, u64) {
+    (
+        VERIFY_ARMS[0].load(Ordering::Relaxed),
+        VERIFY_ARMS[1].load(Ordering::Relaxed),
+    )
 }
 
 static VERIFY_ATTN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2131,6 +2162,19 @@ pub enum ExpertRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The exact-arm switch is on for the values that say yes and for nothing
+    /// else: a leftover `=0` or an empty value is off.
+    #[test]
+    fn a_valued_switch_is_on_only_for_a_yes() {
+        for on in ["1", "true", "t", "yes", "y"] {
+            assert!(switch_value_is_on(Some(on)), "{on}");
+        }
+        for off in ["", "0", "false", "no", "off", "2", "TRUE", " 1"] {
+            assert!(!switch_value_is_on(Some(off)), "{off:?}");
+        }
+        assert!(!switch_value_is_on(None));
+    }
 
     /// The z projection keeps its place ahead of the scan for one row and for
     /// every verify span, and moves behind it only for a wider forward; the
