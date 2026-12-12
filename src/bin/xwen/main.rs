@@ -986,7 +986,12 @@ fn run_serve(args: ServeArgs) -> Result<()> {
             resolve_model(None, size)
         })?;
 
-    let (settings, warnings) = xwen::serve::config::resolve(&file, source, &overrides)?;
+    // The registry checkpoint the server was started on by name, if it was:
+    // its path is a reading of the hub cache, taken again once every fetch of
+    // the start is done.
+    let named = serve_named_model(args.select.model.as_ref(), file.model.as_deref());
+
+    let (mut settings, warnings) = xwen::serve::config::resolve(&file, source, &overrides)?;
     for warning in &warnings {
         eprintln!("{warning}");
     }
@@ -1050,10 +1055,37 @@ fn run_serve(args: ServeArgs) -> Result<()> {
                     served.full_name()
                 );
             }
+            // Fetching a sidecar can move the repo's `refs/main`, and the
+            // server reads the sidecar from the snapshot the ref names. The
+            // model path was resolved before that, so a checkpoint named by
+            // registry name is resolved again here, as the one-shot commands
+            // resolve theirs after the sidecar: the trunk and the head then
+            // come from one snapshot. A `model` given as a path stays the
+            // file it names.
+            if let Some(named) = named {
+                settings.model = resolve_model(None, named)?;
+            }
         }
     }
 
     xwen::serve::run(settings)
+}
+
+/// The registry checkpoint that serve's `model` merge resolves by NAME, or
+/// `None` when the side that decides is a path (or a config value that reads
+/// as neither, which [`serve_model_sides`] reports). The flag decides when it
+/// is given, the config when the flag is silent, and silence on both is the
+/// servable default.
+fn serve_named_model(flag: Option<&ModelRef>, configured: Option<&Path>) -> Option<Model> {
+    match (flag, configured) {
+        (Some(ModelRef::Registry(size)), _) => Some(*size),
+        (Some(ModelRef::Path(_)), _) => None,
+        (None, None) => Some(Model::default_servable()),
+        (None, Some(value)) => match value.to_string_lossy().parse::<ModelRef>() {
+            Ok(ModelRef::Registry(size)) => Some(size),
+            Ok(ModelRef::Path(_)) | Err(_) => None,
+        },
+    }
 }
 
 /// Whether serve's merged draft setting names the official drafter, which
@@ -3665,6 +3697,36 @@ mod tests {
         assert_eq!(
             response.model, "Qwen3.6-27B",
             "the wire document is untouched"
+        );
+    }
+
+    /// Serve resolves its model again after the sidecar prefetch only when it
+    /// was started on a registry name. A path is the file it names, whichever
+    /// side gave it.
+    #[test]
+    fn only_a_model_named_by_registry_name_is_resolved_again() {
+        let name = ModelRef::Registry(Model::Qwen3827B);
+        let path = ModelRef::Path(PathBuf::from("/"));
+        assert_eq!(serve_named_model(Some(&name), None), Some(Model::Qwen3827B));
+        // The flag decides over whatever the config says.
+        assert_eq!(
+            serve_named_model(Some(&name), Some(Path::new("/"))),
+            Some(Model::Qwen3827B)
+        );
+        assert_eq!(serve_named_model(Some(&path), Some(Path::new("27b"))), None);
+        // The flag silent: the config's name, the config's path, or neither.
+        assert_eq!(
+            serve_named_model(None, Some(Path::new("27b"))),
+            Some(Model::Qwen27B)
+        );
+        assert_eq!(serve_named_model(None, Some(Path::new("/"))), None);
+        assert_eq!(
+            serve_named_model(None, Some(Path::new("/no/such.gguf"))),
+            None
+        );
+        assert_eq!(
+            serve_named_model(None, None),
+            Some(Model::default_servable())
         );
     }
 
