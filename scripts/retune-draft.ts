@@ -110,9 +110,10 @@ const N_TOKENS = 128;
  * for a value that is no longer current, and break the tie-toward-status-quo
  * rule and the cross-checkpoint conflict check with it.
  *
- * `SHIPPED_MARGIN` stays a single shared constant because pause_margin is one:
- * src/serve/config.rs DEFAULT_DRAFT_PAUSE_MARGIN and the `--draft-pause-margin`
- * clap default are both 1.0 for both checkpoints.
+ * `SHIPPED_MARGIN` is the margin most checkpoints draft under, and
+ * `SHIPPED_MARGINS` holds the ones that differ. Both mirror
+ * `Model::draft_pause_margin_default()` in src/hub.rs under the same
+ * must-be-updated-together rule: qwen4-35b never pauses.
  *
  * Used four ways: stage 1 holds the margin fixed here while it sweeps p_min;
  * stage 2 always grades this margin so "keep the current value" is a measured
@@ -179,6 +180,12 @@ function shippedDraftMax(size: ModelSize): number {
   return value;
 }
 const SHIPPED_MARGIN = 1.0;
+const SHIPPED_MARGINS: Partial<Record<ModelSize, number>> = {
+  "qwen4-35b": 0,
+};
+function shippedMargin(size: ModelSize): number {
+  return SHIPPED_MARGINS[size] ?? SHIPPED_MARGIN;
+}
 /** The never-pause diagnostic arm, always present in stage 2. */
 const NEVER_PAUSE_MARGIN = 0;
 
@@ -388,7 +395,7 @@ function assertUniqueLabels(arms: Arm[]): Arm[] {
  * because a label that never varies is column noise; the CELL KEY carries it
  * unconditionally, since that is identity rather than display.
  */
-function stage1Arms(pMinGrid: number[], depthGrid: number[]): Arm[] {
+function stage1Arms(pMinGrid: number[], depthGrid: number[], margin: number = SHIPPED_MARGIN): Arm[] {
   const depths = dedupe(depthGrid);
   const showDepth = depths.length > 1;
   const arms: Arm[] = [PLAIN];
@@ -398,7 +405,7 @@ function stage1Arms(pMinGrid: number[], depthGrid: number[]): Arm[] {
         label: showDepth ? `p=${fmtVal(p)} d=${d}` : `p=${fmtVal(p)}`,
         plain: false,
         pMin: p,
-        margin: SHIPPED_MARGIN,
+        margin,
         draftMax: d,
       });
     }
@@ -406,12 +413,17 @@ function stage1Arms(pMinGrid: number[], depthGrid: number[]): Arm[] {
   return assertUniqueLabels(arms);
 }
 
-function stage2Arms(pMin: number | null, draftMax: number | null, marginGrid: number[]): Arm[] {
+function stage2Arms(
+  pMin: number | null,
+  draftMax: number | null,
+  marginGrid: number[],
+  shipped: number = SHIPPED_MARGIN,
+): Arm[] {
   // Two margins are always graded whatever the grid says: 0, the never-pause
   // control that decides whether auto-pause earns its keep, and the shipped
   // margin, so "keep the current value" is a measured option rather than an
   // untested assumption.
-  const margins = dedupe([NEVER_PAUSE_MARGIN, SHIPPED_MARGIN, ...marginGrid]).sort((a, b) => a - b);
+  const margins = dedupe([NEVER_PAUSE_MARGIN, shipped, ...marginGrid]).sort((a, b) => a - b);
   return assertUniqueLabels([
     PLAIN,
     ...margins.map((m) => ({
@@ -974,7 +986,7 @@ function printCellTable(stage: 1 | 2, size: ModelSize, cells: Cell[], arms: Arm[
 function isStatusQuo(stage: 1 | 2, size: ModelSize, a: Arm): boolean {
   return stage === 1
     ? a.pMin === shippedPMin(size) && a.draftMax === shippedDraftMax(size)
-    : a.margin === SHIPPED_MARGIN;
+    : a.margin === shippedMargin(size);
 }
 
 /**
@@ -1091,11 +1103,12 @@ function planRuns(opts: Opts): PlannedRun[] {
     for (const stage of opts.stages) {
       const arms =
         stage === 1
-          ? stage1Arms(opts.pMinGrid, depthsFor(opts, size))
+          ? stage1Arms(opts.pMinGrid, depthsFor(opts, size), shippedMargin(size))
           : stage2Arms(
               stage1Runs ? null : shippedPMin(size),
               stage1Runs ? null : shippedDraftMax(size),
               opts.marginGrid,
+              shippedMargin(size),
             );
       const cells: { prompt: string; arm: Arm }[] = [];
       for (const prompt of PROMPT_KINDS) for (const arm of arms) cells.push({ prompt, arm });
@@ -1117,8 +1130,8 @@ function printDryRun(opts: Opts): void {
           ? opts.depthGrid.join(",")
           : opts.sizes.map((s) => `${s} ${shippedDraftMax(s)}`).join(", ") + " (shipped)"
       }] ` +
-      `(stage 1 holds pause_margin at ${fmtVal(SHIPPED_MARGIN)}; stage 2 always adds margins ` +
-      `${fmtVal(NEVER_PAUSE_MARGIN)} and ${fmtVal(SHIPPED_MARGIN)})`,
+      `(stage 1 holds pause_margin at the shipped one, ${opts.sizes.map((s) => `${s} ${fmtVal(shippedMargin(s))}`).join(", ")}; stage 2 always adds ` +
+      `${fmtVal(NEVER_PAUSE_MARGIN)} and the shipped one)`,
   );
   console.log(`binary=${opts.binary}${existsSync(opts.binary) ? "" : "  [MISSING — a real run would abort]"}`);
   console.log(`per-run timeout=${(opts.timeoutMs / 1000).toFixed(0)}s, env=${Object.keys(childEnv()).sort().join(",")}`);
@@ -1161,9 +1174,8 @@ const P_MIN_LOCATION =
 const DRAFT_MAX_LOCATION =
   "src/hub.rs             Model::draft_max_default() — one arm per drafter KIND";
 const MARGIN_LOCATIONS = [
-  "src/generate.rs        SpecParams::default() — pause_margin",
-  "src/serve/config.rs    DEFAULT_DRAFT_PAUSE_MARGIN",
-  "src/bin/xwen/main.rs   --draft-pause-margin clap default",
+  "src/hub.rs             Model::draft_pause_margin_default() — the checkpoint's registry entry",
+  "src/hub.rs             SHARED_DRAFT_PAUSE_MARGIN — a checkpoint with no margin of its own",
 ];
 
 interface Recommendation {
@@ -1215,9 +1227,8 @@ function printRecommendation(rec: Map<ModelSize, Recommendation>): void {
 
   // This compares the value each checkpoint would END UP with, not just the
   // measured winners: a checkpoint with no winner keeps the shipped one. What
-  // divergence means differs per knob — draft_p_min has a per-model home, so
-  // two winners can both be installed, while pause_margin is one shared value
-  // and a split there forces a choice. Checkpoints with an invalid baseline are
+  // divergence means: draft_p_min and pause_margin each have a per-model home,
+  // so two winners can both be installed. Checkpoints with an invalid baseline are
   // excluded: they have no outcome to compare, and the INVALID line above
   // already says the sweep cannot conclude anything for them.
   const usable = [...rec.entries()].filter(([, r]) => r.invalidBaselines.length === 0);
@@ -1228,10 +1239,10 @@ function printRecommendation(rec: Map<ModelSize, Recommendation>): void {
   // one).
   const effective = (size: ModelSize, r: Recommendation) => ({
     p: r.pMin ?? shippedPMin(size),
-    m: r.margin ?? SHIPPED_MARGIN,
+    m: r.margin ?? shippedMargin(size),
   });
   const pMins = new Set(usable.map(([size, r]) => effective(size, r).p));
-  const margins = new Set(usable.map(([, r]) => r.margin ?? SHIPPED_MARGIN));
+  const margins = new Set(usable.map(([size, r]) => effective(size, r).m));
   if (usable.length > 1 && (pMins.size > 1 || margins.size > 1)) {
     console.log("\n  The checkpoints would end up with DIFFERENT constants:");
     for (const [size, r] of usable) {
@@ -1248,9 +1259,8 @@ function printRecommendation(rec: Map<ModelSize, Recommendation>): void {
     }
     if (margins.size > 1) {
       console.log(
-        "  pause_margin is still ONE shared value, so differing margins do force a choice. Note\n" +
-          "  that installing one checkpoint's winner also changes the other checkpoint to a value\n" +
-          "  this sweep did not measure as a winner for it.",
+        "  pause_margin is per-checkpoint too: install each one at its own registry entry,\n" +
+          "  read by Model::draft_pause_margin_default().",
       );
     }
   }
@@ -1259,15 +1269,17 @@ function printRecommendation(rec: Map<ModelSize, Recommendation>): void {
   console.log(`      ${P_MIN_LOCATION}`);
   console.log("    draft_max — per drafter kind, one site:");
   console.log(`      ${DRAFT_MAX_LOCATION}`);
-  console.log("    pause_margin — one shared value, three sites:");
+  console.log("    pause_margin — per checkpoint, over a shared fallback:");
   for (const loc of MARGIN_LOCATIONS) console.log(`      ${loc}`);
   console.log(
-    "\n  MIRROR BOTH PLACES: installing a new draft_p_min or draft_max means editing src/hub.rs\n" +
+    "\n  MIRROR BOTH PLACES: installing a new draft_p_min, draft_max or pause_margin means editing src/hub.rs\n" +
       // The WHOLE table, not just the swept checkpoints: whoever edits the Rust
       // match needs to see every arm to keep them in step.
       `    AND this script's tables (currently SHIPPED_P_MIN ${Object.entries(SHIPPED_P_MIN)
         .map(([s, v]) => `${s} ${v}`)
         .join(", ")}; SHIPPED_DRAFT_MAX ${Object.entries(SHIPPED_DRAFT_MAX)
+        .map(([s, v]) => `${s} ${v}`)
+        .join(", ")}; SHIPPED_MARGIN ${SHIPPED_MARGIN} except SHIPPED_MARGINS ${Object.entries(SHIPPED_MARGINS)
         .map(([s, v]) => `${s} ${v}`)
         .join(", ")}).\n` +
       "    The Rust functions are what ship; the tables are what the NEXT sweep grades \"keep\n" +
@@ -1348,6 +1360,7 @@ async function main(): Promise<void> {
     shippedPMin: SHIPPED_P_MIN,
     shippedDraftMax: SHIPPED_DRAFT_MAX,
     shippedMargin: SHIPPED_MARGIN,
+    shippedMargins: SHIPPED_MARGINS,
     neverPauseMargin: NEVER_PAUSE_MARGIN,
     hfCacheRoot: HF_CACHE_ROOT,
     powerModeStart: startPower,
@@ -1358,7 +1371,7 @@ async function main(): Promise<void> {
   console.log("=== retune-draft ===");
   console.log(`binary   ${OPTS.binary}`);
   console.log(`models   ${OPTS.sizes.join(", ")}   stages ${OPTS.stages.join(",")}   reps ${OPTS.reps}`);
-  console.log(`p_min    ${OPTS.pMinGrid.join(", ")} (at pause_margin ${fmtVal(SHIPPED_MARGIN)})`);
+  console.log(`p_min    ${OPTS.pMinGrid.join(", ")} (at each model's shipped pause_margin)`);
   console.log(
     `depth    ${
       OPTS.depthGrid
@@ -1368,15 +1381,15 @@ async function main(): Promise<void> {
   );
   console.log(
     `margin   ${OPTS.marginGrid.join(", ")} (+ ${fmtVal(NEVER_PAUSE_MARGIN)} never-pause diagnostic, ` +
-      `+ ${fmtVal(SHIPPED_MARGIN)} shipped)`,
+      `+ each model's shipped one)`,
   );
   // The status quo every verdict is measured against, printed so a stale mirror
   // of src/hub.rs is visible at the top of the run rather than inferred later.
   console.log(
     `shipped  draft_p_min ${OPTS.sizes.map((s) => `${s} ${shippedPMin(s)}`).join(", ")}, ` +
       `draft_max ${OPTS.sizes.map((s) => `${s} ${shippedDraftMax(s)}`).join(", ")}, ` +
-      `pause_margin ${fmtVal(SHIPPED_MARGIN)} ` +
-      `(mirrors Model::draft_p_min_default / draft_max_default, src/hub.rs)`,
+      `pause_margin ${OPTS.sizes.map((s) => `${s} ${fmtVal(shippedMargin(s))}`).join(", ")} ` +
+      `(mirrors Model::draft_p_min_default / draft_max_default / draft_pause_margin_default, src/hub.rs)`,
   );
   console.log(`hf cache ${HF_CACHE_ROOT}`);
   // Recorded, not interpreted: no `powermode` key on this machine means high
@@ -1405,7 +1418,7 @@ async function main(): Promise<void> {
     };
 
     if (OPTS.stages.includes(1)) {
-      const w = await doStage(1, stage1Arms(OPTS.pMinGrid, depthsFor(OPTS, size)));
+      const w = await doStage(1, stage1Arms(OPTS.pMinGrid, depthsFor(OPTS, size), shippedMargin(size)));
       if (w) {
         winnerPMin = w.arm.pMin;
         winnerDraftMax = w.arm.draftMax;
@@ -1430,7 +1443,7 @@ async function main(): Promise<void> {
 
     let winnerMargin: number | null = null;
     if (OPTS.stages.includes(2)) {
-      const w = await doStage(2, stage2Arms(marginPMin, marginDraftMax, OPTS.marginGrid));
+      const w = await doStage(2, stage2Arms(marginPMin, marginDraftMax, OPTS.marginGrid, shippedMargin(size)));
       if (w) winnerMargin = w.arm.margin;
     }
 
@@ -1483,7 +1496,7 @@ if (import.meta.main) {
 }
 
 export {
-  PLAIN, SHIPPED_DRAFT_MAX, SHIPPED_MARGIN, SHIPPED_P_MIN, cellKey, contentionPatterns, dedupe,
+  PLAIN, SHIPPED_DRAFT_MAX, SHIPPED_MARGIN, SHIPPED_MARGINS, SHIPPED_P_MIN, cellKey, contentionPatterns, dedupe,
   fmtVal, maxima, median, parseStats, printCellTable, printStageVerdict, rates, scoreArms,
   setOptsForTest, stage1Arms, stage2Arms, usableRun,
 };

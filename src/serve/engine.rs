@@ -1004,7 +1004,7 @@ fn attach_drafter(
         SpecParams {
             draft_max: resolved_draft_max(settings, size.model),
             draft_p_min: resolved_p_min(settings, size.model),
-            pause_margin: settings.draft_pause_margin,
+            pause_margin: resolved_pause_margin(settings, size.model),
             // Not exposed by the server: a round that drafts anything at all is worth
             // verifying, and the CLI agrees — this is its default too.
             ..SpecParams::default()
@@ -1052,6 +1052,12 @@ fn resolved_p_min(settings: &ServeSettings, size: hub::Model) -> f32 {
         .draft_p_min
         .or_else(|| size.draft_p_min_default())
         .unwrap_or_else(|| SpecParams::default().draft_p_min)
+}
+
+fn resolved_pause_margin(settings: &ServeSettings, size: hub::Model) -> f32 {
+    settings
+        .draft_pause_margin
+        .unwrap_or(size.draft_pause_margin_default())
 }
 
 /// Closes the queue and clears the model-loaded flag when the engine thread
@@ -8910,6 +8916,27 @@ mod tests {
         settings.draft_p_min = Some(0.42);
         for model in hub::MODELS {
             assert_eq!(resolved_p_min(&settings, model), 0.42, "{model:?}");
+        }
+    }
+
+    /// The pause margin follows the checkpoint being loaded when the operator
+    /// left it unset, and a pinned value applies to every checkpoint.
+    #[test]
+    fn the_pause_margin_follows_the_loaded_checkpoint_unless_pinned() {
+        let mut settings = crate::serve::testutil::settings();
+        settings.draft_pause_margin = None;
+        assert_eq!(
+            resolved_pause_margin(&settings, hub::Model::Qwen4_35BA3B),
+            0.0
+        );
+        assert_eq!(resolved_pause_margin(&settings, hub::Model::Qwen3827B), 1.0);
+        assert_eq!(
+            resolved_pause_margin(&settings, hub::Model::Qwen38FlashNext),
+            1.0
+        );
+        settings.draft_pause_margin = Some(1.5);
+        for model in hub::MODELS {
+            assert_eq!(resolved_pause_margin(&settings, model), 1.5, "{model:?}");
         }
     }
 

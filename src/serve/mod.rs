@@ -1783,7 +1783,7 @@ pub(crate) mod testutil {
             draft: config::DraftMode::Off,
             draft_max: None,
             draft_p_min: None,
-            draft_pause_margin: config::DEFAULT_DRAFT_PAUSE_MARGIN,
+            draft_pause_margin: None,
             draft_ctx: None,
             // Absent, so the images route renders at the pipeline's own count.
             image_steps: None,

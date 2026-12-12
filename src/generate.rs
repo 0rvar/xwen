@@ -184,7 +184,7 @@ impl Default for SpecParams {
             draft_p_min: crate::hub::Model::Qwen35BA3B
                 .draft_p_min_default()
                 .expect("the 35B-A3B ships a drafter, and so a fitted floor"),
-            pause_margin: 1.0,
+            pause_margin: crate::hub::SHARED_DRAFT_PAUSE_MARGIN,
         }
     }
 }

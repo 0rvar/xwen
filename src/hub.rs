@@ -354,6 +354,9 @@ impl EncoderSpec {
 }
 
 /// One checkpoint's drafter sidecar.
+/// The auto-pause margin of a checkpoint with no fitted one of its own.
+pub const SHARED_DRAFT_PAUSE_MARGIN: f32 = 1.0;
+
 struct Drafter {
     kind: DrafterKind,
     file: &'static str,
@@ -370,6 +373,9 @@ struct Drafter {
     /// How many tokens a round asks this drafter for; see
     /// [`Model::draft_max_default`].
     depth: usize,
+    /// The auto-pause margin this checkpoint drafts under; see
+    /// [`Model::draft_pause_margin_default`].
+    pause_margin: f32,
 }
 
 /// The parts of a checkpoint's shape that decide what its caches cost, so a
@@ -465,6 +471,7 @@ const QWEN_27B: Checkpoint = Checkpoint {
         layers: 5,
         p_min: 0.5,
         depth: 15,
+        pause_margin: 1.0,
     }),
     geometry: DENSE_27B_GEOMETRY,
     format: Format::Gguf,
@@ -483,6 +490,7 @@ const QWEN_35B_A3B: Checkpoint = Checkpoint {
         layers: 6,
         p_min: 0.3,
         depth: 15,
+        pause_margin: 1.0,
     }),
     // 40 layers, full attention every fourth.
     geometry: CacheGeometry {
@@ -532,6 +540,7 @@ const QWEN_38_27B: Checkpoint = Checkpoint {
         layers: 1,
         p_min: 0.7,
         depth: 4,
+        pause_margin: 1.0,
     }),
     geometry: DENSE_27B_GEOMETRY,
     format: Format::Gguf,
@@ -574,6 +583,13 @@ const QWEN4_35B_A3B: Checkpoint = Checkpoint {
         // only when it does not lose a prompt class.
         p_min: 0.5,
         depth: 3,
+        // Never pause. Read 2026-12-12 over twenty frozen prompts (code and
+        // chat at about 80, 4000 and 16,000 prompt tokens): at margin 0 the
+        // arm is ahead of plain decode on every prompt, +0.8% at worst, and
+        // its class medians are +2.5 to +15.0%; at the shared 1.0 it pauses
+        // 60 to 95% of the rounds on most prompts, reads -3.6% at worst and
+        // +2.4 to +10.0% by class.
+        pause_margin: 0.0,
     }),
     // 40 layers, full attention every fourth. The ssm keys mislead as they do
     // everywhere: `group_count` 16 is K-heads, `time_step_rank` 32 is V-heads,
@@ -1923,6 +1939,24 @@ impl Model {
         match &self.checkpoint().drafter {
             Some(drafter) => Some(drafter.p_min),
             None => None,
+        }
+    }
+
+    /// The auto-pause margin a checkpoint drafts under when nobody set one:
+    /// speculation pauses while a drafted round costs more per committed token
+    /// than a plain step times this, and 0 never pauses.
+    ///
+    /// 1.0 everywhere but Qwen4-35B-A3B, where the controller costs more than
+    /// it saves and the margin is 0 (the registry entry has the reading). A
+    /// checkpoint that ships no sidecar takes the shared 1.0: only a custom
+    /// `--draft` reaches this for one, and nothing was fitted for it.
+    ///
+    /// This is the default only: `--draft-pause-margin` and the serve config's
+    /// `draft.pause_margin` override it for every checkpoint.
+    pub const fn draft_pause_margin_default(self) -> f32 {
+        match &self.checkpoint().drafter {
+            Some(drafter) => drafter.pause_margin,
+            None => SHARED_DRAFT_PAUSE_MARGIN,
         }
     }
 
@@ -3398,6 +3432,21 @@ mod tests {
         // moved it off llama.cpp's 0.5 — by a small margin on this axis; see
         // `draft_p_min_default` for how weakly this arm is held.
         assert_eq!(Model::Qwen3827B.draft_p_min_default(), Some(0.7));
+    }
+
+    /// Qwen4-35B-A3B never pauses and every other checkpoint drafts under the
+    /// shared margin, a sidecar-less one included.
+    #[test]
+    fn the_pause_margin_is_per_checkpoint() {
+        for model in MODELS {
+            let want = if model == Model::Qwen4_35BA3B {
+                0.0
+            } else {
+                SHARED_DRAFT_PAUSE_MARGIN
+            };
+            assert_eq!(model.draft_pause_margin_default(), want, "{model:?}");
+        }
+        assert_eq!(SHARED_DRAFT_PAUSE_MARGIN, 1.0);
     }
 
     /// The MTP head caches an order of magnitude cheaper than either block

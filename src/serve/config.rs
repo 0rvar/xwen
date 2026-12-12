@@ -170,7 +170,10 @@ pub const DEFAULT_SCHEDULE_AGE_LIMIT_SECS: u64 = 20;
 /// file, and `--draft-p-min`, pin one floor for every checkpoint likewise.
 pub const DEFAULT_DRAFT_ENABLED: bool = true;
 pub const DEFAULT_DRAFT_MAX: usize = 15;
-pub const DEFAULT_DRAFT_PAUSE_MARGIN: f32 = 1.0;
+/// The margin most checkpoints draft under, quoted in the `--init` template.
+/// The value a server uses is per checkpoint,
+/// [`crate::hub::Model::draft_pause_margin_default`], resolved at attach time.
+pub const DEFAULT_DRAFT_PAUSE_MARGIN: f32 = crate::hub::SHARED_DRAFT_PAUSE_MARGIN;
 /// Positions the drafter's KV cache is sized for, which doubles as the horizon
 /// speculation stays active over — past it decode continues plain. Shared with
 /// the CLI (`--draft-ctx`); see the constant's doc for why it is small.
@@ -635,7 +638,11 @@ pub struct ServeSettings {
     /// at attach time, since one server loads whichever checkpoint a request
     /// names. An explicit value pins one floor for every checkpoint.
     pub draft_p_min: Option<f32>,
-    pub draft_pause_margin: f32,
+    /// The auto-pause margin, or `None` for each checkpoint's own default
+    /// ([`crate::hub::Model::draft_pause_margin_default`]), resolved at attach
+    /// time like the floor. An explicit value pins one margin for every
+    /// checkpoint.
+    pub draft_pause_margin: Option<f32>,
     /// Positions the drafter's cache is sized for, at least 1, or `None` for
     /// the checkpoint's own default (`Model::draft_ctx_default`), which is only
     /// known when the engine attaches the drafter. Also how far into a
@@ -1132,12 +1139,11 @@ pub fn resolve(
             origin,
             &mut warnings,
         ),
-        draft_pause_margin: pick(
+        draft_pause_margin: pick_opt(
             "draft-pause-margin",
             "draft.pause_margin",
             cli.draft_pause_margin,
             file.draft.pause_margin,
-            DEFAULT_DRAFT_PAUSE_MARGIN,
             origin,
             &mut warnings,
         ),
@@ -1227,12 +1233,13 @@ pub fn resolve(
              while 0 keeps every draft and proposes full blocks)"
         );
     }
-    ensure!(
-        settings.draft_pause_margin >= 0.0,
-        "draft.pause_margin must not be negative ({} would hold speculation paused \
-         forever; 0 disables pausing and always drafts)",
-        settings.draft_pause_margin
-    );
+    if let Some(margin) = settings.draft_pause_margin {
+        ensure!(
+            margin >= 0.0,
+            "draft.pause_margin must not be negative ({margin} would hold speculation paused \
+             forever; 0 disables pausing and always drafts)"
+        );
+    }
 
     // A pinned chunk is a width every prefill forward runs at, so it has to be
     // one the attention path can take: at least one token, and no wider than the
@@ -1779,7 +1786,10 @@ slots = {slots}
 # With pausing on, a temperature>0 reply is not reproducible from a fixed seed:
 # which rounds batch-verify depends on wall-clock timing, and a batched round can
 # differ from a plain one at a near-tie. Greedy output is unaffected either way.
-pause_margin = {draft_pause_margin}
+#
+# Per checkpoint when unset: {draft_pause_margin} everywhere but Qwen4-35B-A3B,
+# which never pauses. A value here pins one margin for every checkpoint.
+# pause_margin = {draft_pause_margin}
 
 # Positions the drafter's KV cache is sized for, and equally how far into a
 # conversation speculation stays active — past it decode continues plain. Sized
@@ -1941,7 +1951,7 @@ mod tests {
         // attaches the drafter.
         assert_eq!(s.draft_max, None);
         assert_eq!(s.draft_p_min, None);
-        assert_eq!(s.draft_pause_margin, DEFAULT_DRAFT_PAUSE_MARGIN);
+        assert_eq!(s.draft_pause_margin, None);
         assert_eq!(s.draft_ctx, None);
         // Unresolved too: absent means the image pipeline's own step count, and
         // that number belongs to the pipeline rather than to the server.
@@ -2073,7 +2083,7 @@ mod tests {
         );
         assert_eq!(from_file.draft_max, Some(8));
         assert_eq!(from_file.draft_p_min, Some(0.25));
-        assert_eq!(from_file.draft_pause_margin, 0.0);
+        assert_eq!(from_file.draft_pause_margin, Some(0.0));
         assert_eq!(from_file.draft_ctx, Some(12288));
         assert!(warnings.is_empty());
 
@@ -2092,7 +2102,7 @@ mod tests {
         );
         assert_eq!(merged.draft_max, Some(4));
         assert_eq!(merged.draft_p_min, Some(0.75));
-        assert_eq!(merged.draft_pause_margin, 2.0);
+        assert_eq!(merged.draft_pause_margin, Some(2.0));
         assert_eq!(merged.draft_ctx, Some(4096));
         assert_eq!(
             warnings,
@@ -2315,7 +2325,7 @@ mod tests {
         let (settings, warnings) = resolve(&ServeToml::default(), None, &cli).unwrap();
         assert_eq!(settings.draft_max, Some(1));
         assert_eq!(settings.draft_p_min, Some(0.0));
-        assert_eq!(settings.draft_pause_margin, 0.0);
+        assert_eq!(settings.draft_pause_margin, Some(0.0));
         assert!(warnings.is_empty());
 
         let cli = CliOverrides {

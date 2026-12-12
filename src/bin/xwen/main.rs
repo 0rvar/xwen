@@ -312,9 +312,11 @@ struct DraftArgs {
     /// temperature>0 runs are not run-to-run reproducible for a fixed seed
     /// (which rounds batch-verify depends on wall-clock timing, and batched
     /// rounds differ from plain at near-ties); `0` disables auto-pause (always
-    /// draft) and restores fully deterministic fixed-seed behavior.
-    #[arg(long, default_value_t = 1.0)]
-    draft_pause_margin: f32,
+    /// draft) and restores fully deterministic fixed-seed behavior. The
+    /// default is per-model: 1.0, and 0 on qwen4-35b, where pausing measured
+    /// slower than never pausing on every prompt class.
+    #[arg(long)]
+    draft_pause_margin: Option<f32>,
     /// Positions the drafter's KV cache is sized for (capped at --max-ctx),
     /// which is also the drafting depth limit: past this many tokens of
     /// context, decode continues plain. The drafter forward's cost grows
@@ -344,7 +346,9 @@ impl DraftArgs {
                 .draft_p_min
                 .or_else(|| size.draft_p_min_default())
                 .unwrap_or(base.draft_p_min),
-            pause_margin: self.draft_pause_margin,
+            pause_margin: self
+                .draft_pause_margin
+                .unwrap_or(size.draft_pause_margin_default()),
         }
     }
 }
