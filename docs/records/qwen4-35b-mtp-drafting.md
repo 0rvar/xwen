@@ -679,6 +679,36 @@ The review rounds changed code in these places:
 - Serve's untyped refusal that surfaced as a 500, and the stored drafter record that was
   allocated before it was refused.
 
+A last round on the default-on commits, fifteen commits from
+[5a7ff60](https://github.com/0rvar/xwen/commit/5a7ff60) to
+[920c2d9](https://github.com/0rvar/xwen/commit/920c2d9), landed after the flip was
+reverted:
+
+- A drafter nobody asked for never costs a run. A cached sidecar that fails to open,
+  load or attach, or a drafted one-shot prefill that admission refuses, prints one line
+  and the run decodes plain. A drafter named by `--draft`, by path or as `official` in
+  the config still fails. The refused-prefill half is reached by no checkpoint today,
+  since none that takes that admission drafts by default.
+- The hub carry replaces a dangling pointer by rename, where it used to fail with an
+  instruction to retry that could not help. This amends the bullet above under "The hub
+  and serve".
+- The head grows its cache only while it is in step with the target, and its load
+  admission prices its weights as well as its planes.
+- Serve resolves a named model again after the sidecar prefetch, so both come from one
+  ref.
+- A hydration holds one drafter record, read up to the rows the request was admitted
+  for. Admission on the 27B rises by up to about 320 MiB when the request horizon is
+  below the drafter context.
+- `spec-equivalence.ts` compares picked ids before text and refuses the flag spellings
+  it used to misread.
+- Three tests that could not fail can fail now.
+
+Checked by the agent that wrote them: 1759 library tests, the five ignored
+real-checkpoint head tests, and the equivalence gate on Qwen4-35B-A3B and Qwen3.8-27B
+with one excused fork each (0.254 and 0.014). The replay gate was not re-run, no model
+math having changed. Not taken from that round: importing the prefix of a longer stored
+DFlash record, and the two races between concurrent fetches. Reopen either on a report.
+
 ## What was not verified
 
 - Drafting at the default sampling, until after the flip. The wide set, the retune and

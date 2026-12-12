@@ -110,3 +110,9 @@ else, a dangling one included, is a failed carry. A cached file that is another 
 upstream is left behind and named. Tested against a loopback fake hub and not against
 the real one ([85bb6d9](https://github.com/0rvar/xwen/commit/85bb6d9), [efcea89](https://github.com/0rvar/xwen/commit/efcea89), [1f5cd80](https://github.com/0rvar/xwen/commit/1f5cd80), 2026-12-12;
 [record](../records/qwen4-35b-mtp-drafting.md), "The hub and serve").
+**Amended 2026-12-12 ([85adb0a](https://github.com/0rvar/xwen/commit/85adb0a)):** a
+dangling pointer in the new snapshot is replaced by the carry, by rename, and is no
+longer a failure. The failure it raised told the user to run the command again, and
+every retry met the same dead link. A file, or a link that resolves to something else,
+is still left alone and still fails the carry, and the error names the path and says to
+remove it.

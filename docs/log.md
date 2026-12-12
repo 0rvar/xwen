@@ -4,6 +4,17 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-12 — A drafter nobody asked for never costs a run: the last review fixes of the Qwen4 drafting arc
+
+Fifteen small commits, [5a7ff60](https://github.com/0rvar/xwen/commit/5a7ff60) to
+[920c2d9](https://github.com/0rvar/xwen/commit/920c2d9), from the review of the
+default-on commits. A default drafter that fails to load or whose prefill is refused
+decodes plain with one line; the hub carry replaces a dangling pointer; the MTP head's
+weights are priced and its cache grows only in step; the equivalence gate compares
+picked ids. Qwen4-35B-A3B drafting stays off by default. 1759 library tests and the
+gate pass; the replay gate was not re-run
+([record](records/qwen4-35b-mtp-drafting.md), "What the reviews changed").
+
 ## 2026-12-12 — Qwen4-35B-A3B at high context: all of the slowdown is in the ten QSA layers, and the 2048 budget does not bound the work
 
 Research, no code. Prefill reads 3853 tok/s at 3851 tokens and 1271 at 131k, decode 87.9
