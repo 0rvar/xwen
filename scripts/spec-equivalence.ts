@@ -39,21 +39,22 @@
 // second. It was hand-run for the MTP arc's stage B and wired up here in stage
 // C (docs/log.md 2026-08-15).
 //
-// qwen4-35b's greedy mode is GRADED, not held to identical text. Its head
-// chains like the 3.8's, but the checkpoint amplifies rounding: a verify row is
-// the plain step from the same state to a median 0.0004 logit, yet every batch
-// leaves state a rounding away from what decode steps would have left, and the
-// two runs' top-five logits drift a median 0.1 apart within 60 tokens. So a
-// greedy fork there is expected at the first near-tie, and the rule is the
-// replay gate's: identical text passes, and a fork passes only when PLAIN
-// decode's own margin between its pick and the drafted run's pick at the fork
-// is under the 0.5 band. Both runs write a pick trace (XWEN_PICK_TRACE: the
-// pick and its twenty largest logits per draw), and the fork's top five on both
-// sides are printed. Every other checkpoint keeps the identical-text rule.
-// --trace records the same traces for any checkpoint and prints the fork's
-// top five without changing its verdict.
-// (`verify_rows_are_plain_steps_to_rounding_on_the_real_checkpoint`
-// in src/qwen4exp/mtp.rs is the row-level check).
+// Greedy mode runs the drafted arm under XWEN_VERIFY_ROWWISE=1, the exact arm: a
+// verify span is forwarded as one-token decode steps, so every row and every state a
+// rollback keeps is plain decode's to the bit, and the drafted text must be
+// byte-identical to --no-draft on EVERY checkpoint that drafts, for any accept length.
+// That holds the whole round (chain, accept walk, rollback, drafter sync, think budget,
+// stops, penalty) to equality. It says nothing about the shipped batched verify's
+// arithmetic, which is equal to plain decode only to rounding and is graded apart: on
+// Qwen4-35B-A3B by `verify_rows_are_plain_steps_to_rounding_on_the_real_checkpoint`
+// and its above-budget twin in src/qwen4exp/mtp.rs, on the others by the parity gate.
+// Auto-pause is off in greedy mode, so the rounds and the coverage are the same on
+// every run; the text would be equal under any pause pattern.
+// Coverage is asserted per checkpoint, over its greedy prompts: rounds that accepted
+// all, some and none of a draft all occurred, and on qwen4-35b, whose attention
+// selects from 2048 tokens on, at least one round ran past that (its third prompt is
+// 3851 tokens for this). --trace records XWEN_PICK_TRACE on both arms and prints the
+// top five at the first differing pick, for reading a failure.
 //
 // Measured 2026-07-29 on the P9 adaptation: see docs/log.md.
 //
@@ -68,7 +69,7 @@
 import { mkdirSync, writeFileSync, statSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { DRAFT_PROMPTS } from "./lib/draft-prompts";
-import { rejectUnknownFlags } from "./hf";
+import { CHECKPOINTS, officialDrafter, officialModel, rejectUnknownFlags, type ModelSize } from "./hf";
 
 const repo = dirname(import.meta.dir);
 const args = process.argv.slice(2);
@@ -87,10 +88,10 @@ if (process.env.XWEN_MODEL && !args.includes("--models")) {
   process.exit(2);
 }
 const models = opt("models", "27b,35b,3.8-27b,qwen4-35b").split(",");
-// The checkpoints whose greedy fork is graded by plain decode's margin instead
-// of failed outright, and the band it is graded against (the replay gate's).
-const GRADED = new Set(["qwen4-35b"]);
-const BAND = 0.5;
+// The checkpoints whose attention selects past a token budget, and the budget: their
+// greedy mode gets a prompt longer than it and must run a round there.
+const INDEXER_BUDGET: Record<string, number> = { "qwen4-35b": 2048 };
+const LONG_PROMPT_FILE = join(repo, "tests/fixtures/bench-prompts/prefill-4k.txt");
 const traceAll = args.includes("--trace");
 const modes = opt("modes", "greedy,sampled").split(",");
 const nTokens = opt("n", "128");
@@ -128,7 +129,11 @@ function guardNoModelProcess() {
   const hits = proc.stdout
     .toString()
     .split("\n")
-    .filter((l) => /(^|\/)(xwen|logits-dump|parity[-\w]*|llama-(cli|server|bench|eval-callback))$/.test(l.trim()));
+    .filter((l) =>
+      /(^|\/|\s)(xwen|logits-dump|spec-verify-bench|parity[-\w]*|llama-(cli|server|bench|eval-callback))$/.test(
+        l.trim(),
+      ),
+    );
   if (hits.length > 0) {
     console.error("ABORT: model process already running:\n" + hits.join("\n"));
     process.exit(1);
@@ -180,6 +185,12 @@ interface Run {
   verifyPositions: number | null;
   drafted: number | null;
   paused: number | null;
+  /// Speculative rounds by how much of their draft was accepted, and the
+  /// furthest cache length one ended at.
+  full: number;
+  partial: number;
+  zero: number;
+  deepest: number;
 }
 
 interface Pick {
@@ -211,7 +222,27 @@ function gradeFork(plain: Pick[], draft: Pick[]) {
   return null;
 }
 
-function generate(model: string, prompt: string, extra: string[], file: string, trace?: string): Run {
+/// The environment a run gets: the caller's, minus any pick trace it carries
+/// (two arms appending to one inherited file would be read as one run), plus
+/// this run's own trace when --trace asked for one.
+function childEnv(trace: string | undefined, extra: Record<string, string>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && k !== "XWEN_PICK_TRACE") env[k] = v;
+  }
+  env.XWEN_METRICS_TAG = "bench";
+  if (trace) env.XWEN_PICK_TRACE = trace;
+  return { ...env, ...extra };
+}
+
+function generate(
+  model: string,
+  prompt: string,
+  extra: string[],
+  file: string,
+  trace?: string,
+  env: Record<string, string> = {},
+): Run {
   if (trace) rmSync(trace, { force: true });
   const proc = Bun.spawnSync(
     [
@@ -228,7 +259,7 @@ function generate(model: string, prompt: string, extra: string[], file: string, 
       cwd: repo,
       stdin: "ignore",
       // Harness-driven, so the runs stay out of `xwen stats`' default table.
-      env: { ...process.env, XWEN_METRICS_TAG: "bench", ...(trace ? { XWEN_PICK_TRACE: trace } : {}) },
+      env: childEnv(trace, env),
       maxBuffer: 64 * 1024 * 1024,
     },
   );
@@ -248,18 +279,45 @@ function generate(model: string, prompt: string, extra: string[], file: string, 
     verifyPositions: num(/(\d+) verified positions/),
     drafted: num(/spec:.*?, (\d+) drafted/),
     paused: num(/spec:\s+\d+ rounds \((\d+) paused\)/),
+    full: num(/accept shapes: (\d+) full/) ?? 0,
+    partial: num(/accept shapes: \d+ full, (\d+) partial/) ?? 0,
+    zero: num(/accept shapes: \d+ full, \d+ partial, (\d+) zero/) ?? 0,
+    deepest: num(/deepest at position (\d+)/) ?? 0,
   };
 }
 
 buildRelease();
 guardNoModelProcess();
 
+/// Why `model` cannot run here, or null. A checkpoint the default list names
+/// and the cache lacks is skipped with a line; one asked for by name is not.
+function uncached(model: string): string | null {
+  if (!(model in CHECKPOINTS)) return null;
+  try {
+    officialModel(model as ModelSize);
+  } catch (e) {
+    return (e as Error).message;
+  }
+  if (CHECKPOINTS[model as ModelSize].drafter && !officialDrafter(model as ModelSize)) {
+    return `its drafter sidecar is not in the Hugging Face cache; run \`xwen fetch --model ${model}\``;
+  }
+  return null;
+}
+
 let failures = 0;
+let skipped = 0;
+const namedModels = args.includes("--models") || !!process.env.XWEN_MODEL;
 for (const model of models) {
+  const why = uncached(model);
+  if (why && !namedModels) {
+    console.log(`SKIPPED   ${model}: ${why}`);
+    skipped++;
+    continue;
+  }
   for (const mode of modes) {
     const specArgs = [
       ...(mode === "greedy"
-        ? ["--temp", "0", "--draft", "official", "--draft-p-min", greedyPMin]
+        ? ["--temp", "0", "--draft", "official", "--draft-p-min", greedyPMin, "--draft-pause-margin", "0"]
         : [
             "--temp", temp,
             "--draft", "official",
@@ -273,14 +331,32 @@ for (const model of models) {
       ...penaltyArgs,
     ];
 
-    for (const [name, prompt] of Object.entries(prompts)) {
+    const budget = mode === "greedy" ? INDEXER_BUDGET[model] : undefined;
+    const runPrompts: Record<string, string> = { ...prompts };
+    if (budget !== undefined) {
+      runPrompts.long =
+        "Here is a document:\n\n" + readFileSync(LONG_PROMPT_FILE, "utf8") +
+        "\n\nSummarize the document above in a few paragraphs.";
+    }
+    const shapes = { full: 0, partial: 0, zero: 0, deepest: 0 };
+    for (const [name, prompt] of Object.entries(runPrompts)) {
       const tag = `${model}-${mode}-${name}`;
-      const graded = mode === "greedy" && GRADED.has(model);
-      const traced = mode === "greedy" && (graded || traceAll);
+      const traced = mode === "greedy" && traceAll;
       const plainTrace = traced ? join(outDir, `${tag}-plain.picks.jsonl`) : undefined;
       const draftTrace = traced ? join(outDir, `${tag}-draft.picks.jsonl`) : undefined;
       const plain = generate(model, prompt, plainArgs, join(outDir, `${tag}-plain.txt`), plainTrace);
-      const spec = generate(model, prompt, specArgs, join(outDir, `${tag}-draft.txt`), draftTrace);
+      const spec = generate(
+        model,
+        prompt,
+        specArgs,
+        join(outDir, `${tag}-draft.txt`),
+        draftTrace,
+        mode === "greedy" ? { XWEN_VERIFY_ROWWISE: "1" } : {},
+      );
+      shapes.full += spec.full;
+      shapes.partial += spec.partial;
+      shapes.zero += spec.zero;
+      shapes.deepest = Math.max(shapes.deepest, spec.deepest);
 
       // A comparison that never drafted proves nothing about the verify walk.
       if (!spec.verifyPositions || !spec.drafted) {
@@ -310,21 +386,9 @@ for (const model of models) {
       const fork = traced ? gradeFork(readTrace(plainTrace!), readTrace(draftTrace!)) : null;
       if (fork) {
         const held = fork.margin === null ? "by an unknown margin (the drafted pick is outside its top 20)" : `by ${fork.margin.toFixed(3)}`;
-        const near = fork.margin !== null && fork.margin < BAND;
-        if (graded && near) {
-          console.log(
-            `OK (fork)  ${tag}: forks at token ${fork.t} on a near tie, plain held its pick ${held} ` +
-              `(band ${BAND}); ${spec.drafted} drafted, ${spec.verifyPositions} verified positions`,
-          );
-          console.log(`  plain: ${fork.plain}`);
-          console.log(`  draft: ${fork.draft}`);
-          continue;
-        }
         console.log(`FORK      ${tag}: token ${fork.t}, plain held its pick ${held}`);
         console.log(`  plain: ${fork.plain}`);
         console.log(`  draft: ${fork.draft}`);
-      } else if (graded) {
-        console.log(`NO TRACE  ${tag}: the texts differ and the pick traces do not; nothing to grade`);
       }
       failures++;
       const p = plain.text.split("\n");
@@ -341,13 +405,35 @@ for (const model of models) {
       }
       console.log(`  full outputs under ${outDir}/${tag}-{plain,draft}.txt`);
     }
+    // The equality above is only as wide as the rounds it ran: every accept
+    // shape must have occurred, and where attention selects past a budget, a
+    // round past it.
+    if (mode === "greedy") {
+      const missing = [
+        shapes.full === 0 ? "a fully accepted draft" : "",
+        shapes.partial === 0 ? "a partly accepted draft" : "",
+        shapes.zero === 0 ? "a fully rejected draft" : "",
+        budget !== undefined && shapes.deepest <= budget ? `a round past ${budget} tokens` : "",
+      ].filter(Boolean);
+      if (missing.length > 0) {
+        console.log(`NO COVERAGE ${model}-greedy: no round with ${missing.join(", ")}`);
+        failures++;
+      } else {
+        console.log(
+          `COVERAGE  ${model}-greedy: ${shapes.full} full, ${shapes.partial} partial, ${shapes.zero} zero ` +
+            `accepts; deepest round ended at position ${shapes.deepest}`,
+        );
+      }
+    }
   }
 }
 
 console.log(
   failures === 0
-    ? "\nevery comparison passed, and every one of them drafted"
-    : `\n${failures} comparison(s) diverged or had no coverage — for a divergence, check ` +
-        "whether the fork point is a near tie (expected) or a real bug (not)",
+    ? "\nevery comparison passed, and every one of them drafted" +
+        (skipped > 0 ? `; ${skipped} checkpoint(s) skipped, not in the cache` : "")
+    : `\n${failures} comparison(s) diverged or had no coverage. A greedy divergence is a bug in ` +
+        "the round: the drafted arm there runs plain decode's own arithmetic. A sampled one may " +
+        "be a near tie",
 );
 process.exit(failures === 0 ? 0 : 1);

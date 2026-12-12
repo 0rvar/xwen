@@ -2219,6 +2219,13 @@ fn main() -> Result<()> {
                         spec.verify_ms / 1000.0,
                         spec.verify_ms / rounds,
                     );
+                    eprintln!(
+                        "         accept shapes: {} full, {} partial, {} zero; deepest at position {}",
+                        spec.full_accept_rounds,
+                        spec.partial_accept_rounds,
+                        spec.zero_accept_rounds,
+                        spec.deepest_spec_pos,
+                    );
                 }
             }
             Ok(())

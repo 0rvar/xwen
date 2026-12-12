@@ -1408,6 +1408,78 @@ mod tests {
         }
     }
 
+    /// Under the row-wise verify arm a span is one-token decode steps, so
+    /// everything a round reads or keeps is plain decode's to the bit: the
+    /// span's logits row by row, the carrier the draft head syncs from, and
+    /// the state after a rollback to any accepted prefix. This is the equality
+    /// the drafted-against-plain gate rests on, for any accept length.
+    #[test]
+    fn a_rowwise_verify_is_plain_decode_to_the_bit() {
+        let Some(device) = device_or_skip("a_rowwise_verify_is_plain_decode_to_the_bit") else {
+            return;
+        };
+        let base = 8usize;
+        for fixture in [Fixture::Exact, Fixture::Mixed] {
+            let what = fixture.label();
+            for span in 2..=5usize {
+                // Plain decode over the span: each step's logits and carrier.
+                let (mut plain, dir) = tiny_model_of(fixture, "rowwise_plain", &device, 128);
+                plain.set_keep_carrier(true);
+                plain.forward(&ids(&device, &SEQ[..base]), 0).unwrap();
+                plain.take_carrier();
+                let mut want_logits = Vec::new();
+                let mut want_carrier = Vec::new();
+                for (i, &tok) in SEQ[base..base + span].iter().enumerate() {
+                    want_logits.extend(host(
+                        &plain.forward(&ids(&device, &[tok]), base + i).unwrap(),
+                    ));
+                    want_carrier.extend(host(&plain.take_carrier().unwrap()));
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+
+                for commit in 0..=span {
+                    let (mut model, dir) = tiny_model_of(fixture, "rowwise_got", &device, 128);
+                    model.set_verify_rowwise(true);
+                    model.set_keep_carrier(true);
+                    model.forward(&ids(&device, &SEQ[..base]), 0).unwrap();
+                    model.take_carrier();
+                    let ckpt = model.kv_checkpoint(span).unwrap();
+                    let logits = model
+                        .forward_all_logits(&ids(&device, &SEQ[base..base + span]), base)
+                        .unwrap();
+                    assert_eq!(logits.dims()[0], span);
+                    assert!(
+                        host(&logits) == want_logits,
+                        "{what}: span {span}: a verify row is not the plain step's logits"
+                    );
+                    let carrier = model.take_carrier().unwrap();
+                    assert_eq!(carrier.dims()[0], span);
+                    assert!(
+                        host(&carrier) == want_carrier,
+                        "{what}: span {span}: a verify row's carrier is not the plain step's"
+                    );
+                    model.kv_rollback(&ckpt, commit).unwrap();
+                    assert_eq!(model.cache_len(), base + commit);
+                    let got = probe(&mut model, &device, base + commit);
+                    let _ = std::fs::remove_dir_all(&dir);
+
+                    let (mut plain, dir) = tiny_model_of(fixture, "rowwise_want", &device, 128);
+                    plain.forward(&ids(&device, &SEQ[..base]), 0).unwrap();
+                    for (i, &tok) in SEQ[base..base + commit].iter().enumerate() {
+                        plain.forward(&ids(&device, &[tok]), base + i).unwrap();
+                    }
+                    let want = probe(&mut plain, &device, base + commit);
+                    let _ = std::fs::remove_dir_all(&dir);
+                    assert!(
+                        got == want,
+                        "{what}: span {span} commit {commit}: the state after a row-wise \
+                         verify and rollback is not plain decode's"
+                    );
+                }
+            }
+        }
+    }
+
     /// One checkpoint answers one rollback, and only the rollback it was armed
     /// for. The qwen4exp parts are armed BESIDE the `KvCheckpoint` rather than
     /// inside it (D15), so nothing in the type system pairs them — a caller

@@ -1244,6 +1244,154 @@ pub(crate) fn write_tiny_qwen4exp_qwen4(
     write_planes(path, geo, planes)
 }
 
+/// TEST ONLY: [`write_tiny_qwen4exp`] with an lm head that favours a few
+/// tokens. Every row of `output.weight` outside `hot` is scaled by 0.01, so a
+/// greedy draw lands in `hot` on almost every step while every logit stays
+/// distinct (a scaled row is not a zero row, and no two cold logits tie).
+///
+/// The point is agreement: a draft head with random weights proposes through
+/// the same lm head, so over a handful of favoured tokens it agrees with the
+/// trunk often enough for a drafted run to accept drafts as well as reject
+/// them.
+#[cfg(test)]
+pub(crate) fn write_tiny_qwen4exp_peaked(
+    path: &Path,
+    geo: &TinyGeometry,
+    hot: &[usize],
+) -> Result<()> {
+    let kv = metadata(geo);
+    let ts: Vec<(String, QTensor)> = tensor_specs(geo)
+        .into_iter()
+        .map(|s| {
+            let mut values = s.values();
+            if s.name == "output.weight" {
+                for (row, chunk) in values.chunks_exact_mut(geo.hidden).enumerate() {
+                    if !hot.contains(&row) {
+                        chunk.iter_mut().for_each(|v| *v *= 0.01);
+                    }
+                }
+            }
+            let t = Tensor::from_vec(values, s.dims.clone(), &Device::Cpu)?;
+            Ok((s.name.clone(), QTensor::quantize(&t, GgmlDType::F32)?))
+        })
+        .collect::<Result<_>>()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let kv_refs: Vec<(&str, &Value)> = kv.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let t_refs: Vec<(&str, &QTensor)> = ts.iter().map(|(k, t)| (k.as_str(), t)).collect();
+    let mut f = std::fs::File::create(path)?;
+    gguf_file::write(&mut f, &kv_refs, &t_refs)?;
+    Ok(())
+}
+
+/// TEST ONLY: an MTP sidecar for the target [`write_tiny_qwen4exp`] writes at
+/// `target`, every tensor F32 and random, laid out the way ggml-org's sidecar
+/// is: the target's metadata with one more block, that block full attention
+/// and declared by an explicit `recurrent_layers` map, one predict layer, the
+/// root `token_embd` and `output` (which the head never reads), and the head
+/// itself at `blk.<target layers>`: a full QSA and MoE layer with its two
+/// gates, plus the six `nextn.*` tensors.
+#[cfg(test)]
+pub(crate) fn write_tiny_qwen4exp_mtp_sidecar(path: &Path, target: &TinyGeometry) -> Result<()> {
+    let il = target.n_layer;
+    let a = "qwen4exp";
+    let side = TinyGeometry {
+        n_layer: il + 1,
+        ..target.clone()
+    };
+    let mut kv = metadata(&side);
+    let ratios = (0..=il)
+        .map(|l| {
+            if l == il || target.is_full(l) {
+                Value::U32(target.indexer_compress_ratio as u32)
+            } else {
+                Value::U32(0)
+            }
+        })
+        .collect();
+    let recurrent = (0..=il)
+        .map(|l| Value::Bool(l < il && !target.is_full(l)))
+        .collect();
+    kv.retain(|(k, _)| *k != format!("{a}.attention.compress_ratios"));
+    kv.extend([
+        (
+            format!("{a}.attention.compress_ratios"),
+            Value::Array(ratios),
+        ),
+        (
+            format!("{a}.attention.recurrent_layers"),
+            Value::Array(recurrent),
+        ),
+        (format!("{a}.nextn_predict_layers"), Value::U32(1)),
+    ]);
+    kv.sort_by(|x, y| x.0.cmp(&y.0));
+
+    // The head block's trunk-layer tensors are the ones a stack whose only
+    // full-attention layer is `il` writes at that index.
+    let full = TinyGeometry {
+        n_layer: il + 1,
+        full_attention_interval: il + 1,
+        ple_layers: vec![],
+        ..target.clone()
+    };
+    let p = format!("blk.{il}");
+    let carrier = target.carrier();
+    let mut specs: Vec<Spec> = tensor_specs(&full)
+        .into_iter()
+        .filter(|s| {
+            s.name == "token_embd.weight"
+                || s.name == "output.weight"
+                || s.name.starts_with(&format!("{p}."))
+        })
+        .collect();
+    specs.extend([
+        Spec::new(
+            &format!("{p}.nextn.enorm.weight"),
+            &[target.hidden],
+            Fill::Norm,
+        ),
+        Spec::new(&format!("{p}.nextn.hnorm.weight"), &[carrier], Fill::Norm),
+        Spec::new(
+            &format!("{p}.nextn.eh_proj.weight"),
+            &[target.hidden, 2 * target.hidden],
+            Fill::Weight,
+        ),
+        Spec::new(
+            &format!("{p}.nextn.hc_head_norm.weight"),
+            &[carrier],
+            Fill::Norm,
+        ),
+        Spec::new(
+            &format!("{p}.nextn.hc_head_down.weight"),
+            &[target.hc_low_rank, carrier],
+            Fill::Weight,
+        ),
+        Spec::new(
+            &format!("{p}.nextn.hc_head_up.weight"),
+            &[carrier, target.hc_low_rank],
+            Fill::Weight,
+        ),
+    ]);
+    let ts: Vec<(String, QTensor)> = specs
+        .into_iter()
+        .map(|s| {
+            Ok((
+                s.name.clone(),
+                QTensor::quantize(&s.tensor()?, GgmlDType::F32)?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let kv_refs: Vec<(&str, &Value)> = kv.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let t_refs: Vec<(&str, &QTensor)> = ts.iter().map(|(k, t)| (k.as_str(), t)).collect();
+    let mut f = std::fs::File::create(path)?;
+    gguf_file::write(&mut f, &kv_refs, &t_refs)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

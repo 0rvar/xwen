@@ -251,9 +251,31 @@ pub struct SpecStats {
     /// p_min walk kept any of its proposals — the denominator for per-draft
     /// cost (`draft_ms` accrues only on these rounds).
     pub draft_rounds: usize,
+    /// Speculative rounds that accepted some of their draft and not all of it.
+    pub partial_accept_rounds: usize,
+    /// Speculative rounds that accepted none of their draft.
+    pub zero_accept_rounds: usize,
+    /// The furthest cache length a speculative round left behind, 0 when none
+    /// ran: how deep into the context a verify span and its rollback reached.
+    pub deepest_spec_pos: usize,
 }
 
 impl SpecStats {
+    /// Count one speculative round by how much of its draft the target took,
+    /// and how deep it reached. `cache_len` is the cache length the round
+    /// ended at.
+    fn note_accept_shape(&mut self, matched: usize, drafted: usize, cache_len: usize) {
+        if drafted == 0 {
+            return;
+        }
+        match matched {
+            0 => self.zero_accept_rounds += 1,
+            m if m < drafted => self.partial_accept_rounds += 1,
+            _ => {}
+        }
+        self.deepest_spec_pos = self.deepest_spec_pos.max(cache_len);
+    }
+
     /// Fraction of proposed drafts the target accepted (0.0 if none proposed).
     pub fn acceptance_rate(&self) -> f64 {
         if self.drafted > 0 {
@@ -2798,6 +2820,7 @@ impl Generator {
                 ran_spec && matched == drafts.len(),
                 retained,
             );
+            stats.note_accept_shape(matched, drafts.len(), n_past);
             if accounted {
                 pause.record(round_kind, round_ms, draft_ms, retained, ran_spec);
                 // Count every round that ran plain because of the pause: the
@@ -3255,6 +3278,7 @@ impl Generator {
                 ran_spec && matched == drafts.len(),
                 retained,
             );
+            stats.note_accept_shape(matched, drafts.len(), n_past);
             if accounted {
                 pause.record(round_kind, round_ms, draft_ms, retained, ran_spec);
                 if round_kind == RoundKind::PausedPlain
@@ -3835,6 +3859,7 @@ impl Generator {
                     ran_spec && matched == drafts.len(),
                     committed.len(),
                 );
+                stats.note_accept_shape(matched, drafts.len(), n_past);
                 if accounted {
                     pause.record(round_kind, round_ms, draft_ms, committed.len(), ran_spec);
                     // Count every round that ran plain because of the pause: the
@@ -4989,6 +5014,13 @@ mod tests {
         assert_eq!(s.spec_draft_ms, 9.0);
         assert_eq!(s.full_accept_rounds, 1);
         assert_eq!(s.full_accept_tokens, 4);
+        // The accept shapes: all, some and none of a draft, and no draft.
+        s.note_accept_shape(3, 3, 100);
+        s.note_accept_shape(1, 3, 2100);
+        s.note_accept_shape(0, 2, 90);
+        s.note_accept_shape(0, 0, 9000);
+        assert_eq!((s.partial_accept_rounds, s.zero_accept_rounds), (1, 1));
+        assert_eq!(s.deepest_spec_pos, 2100);
         assert_eq!(s.full_accept_ms, 20.0);
         assert_eq!(s.plain_rounds, 2);
         assert_eq!(s.plain_ms, 19.0); // 10 + (12 - 3)
@@ -6807,5 +6839,512 @@ mod tests {
         for keep in 1..=committed.len() {
             assert_eq!(verify_sync_rows(anchor, &committed, keep).len(), keep);
         }
+    }
+
+    // The Qwen4 MTP drafter driven through `Generator` end to end: a tiny
+    // `qwen4exp` target, a tiny head made for it, and a tiny byte-level
+    // vocabulary, so the whole round — chain, verify, accept, rollback, head
+    // sync, the backlog of plain steps — runs on every machine with a Metal
+    // device. Under the row-wise verify arm a verify row is a plain decode step
+    // to the bit (stack.rs, `a_rowwise_verify_is_plain_decode_to_the_bit`), so
+    // a drafted run must draw exactly the tokens plain decode draws, whatever
+    // the head proposes.
+
+    /// The tiny vocabulary's structural markers, after its 256 byte tokens.
+    const TINY_MARKERS: [(&str, u32); 9] = [
+        ("<|endoftext|>", 256),
+        ("<|im_start|>", 257),
+        ("<|im_end|>", 258),
+        ("<think>", 259),
+        ("</think>", 260),
+        ("<tool_call>", 261),
+        ("</tool_call>", 262),
+        ("<tool_response>", 263),
+        ("</tool_response>", 264),
+    ];
+    /// 256 byte tokens and the nine markers: the tokenizer's id space and the
+    /// tiny model's logit width, which have to agree.
+    const TINY_VOCAB: usize = 265;
+    /// Target and head context, enough for the longest case below.
+    const TINY_CTX: usize = 512;
+    /// The byte tokens the tiny target's lm head favours
+    /// (`write_tiny_qwen4exp_peaked`). A byte token's id is its byte.
+    const TINY_HOT: [u8; 6] = [b'a', b'b', b'c', b'd', b' ', b'.'];
+    /// The prompt every case prefills, as byte-token ids.
+    const TINY_PROMPT: &[u8] = b"Tiny prompt. abc";
+
+    /// GPT-2's byte-to-unicode alphabet, in byte order, so byte `b` is token `b`.
+    fn tiny_byte_alphabet() -> Vec<char> {
+        let printable: Vec<u32> = (0x21..=0x7e)
+            .chain(0xa1..=0xac)
+            .chain(0xae..=0xff)
+            .collect();
+        let mut mapped = vec![None; 256];
+        for &b in &printable {
+            mapped[b as usize] = Some(char::from_u32(b).unwrap());
+        }
+        let mut next = 0u32;
+        for slot in mapped.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(char::from_u32(256 + next).unwrap());
+                next += 1;
+            }
+        }
+        mapped.into_iter().map(Option::unwrap).collect()
+    }
+
+    /// A byte-level BPE `tokenizer.json` with no merges, so any text encodes
+    /// (the think budget encodes its injected sentences) and every byte is one
+    /// token, plus the markers as added tokens.
+    fn tiny_tokenizer_json() -> String {
+        let vocab: String = tiny_byte_alphabet()
+            .into_iter()
+            .enumerate()
+            .map(|(id, ch)| format!("{}:{id}", serde_json::to_string(&ch.to_string()).unwrap()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let added: String = TINY_MARKERS
+            .iter()
+            .map(|(text, id)| {
+                format!(
+                    r#"{{"id":{id},"content":{},"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}}"#,
+                    serde_json::to_string(text).unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"version":"1.0","truncation":null,"padding":null,
+               "added_tokens":[{added}],"normalizer":null,
+               "pre_tokenizer":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true}},
+               "post_processor":null,
+               "decoder":{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}},
+               "model":{{"type":"BPE","dropout":null,"unk_token":null,
+                 "continuing_subword_prefix":null,"end_of_word_suffix":null,
+                 "fuse_unk":false,"byte_fallback":false,"ignore_merges":true,
+                 "vocab":{{{vocab}}},"merges":[]}}}}"#
+        )
+    }
+
+    /// The files one test runs on, removed when it ends.
+    struct TinyMtpRig {
+        dir: std::path::PathBuf,
+        device: Device,
+    }
+
+    impl Drop for TinyMtpRig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl TinyMtpRig {
+        /// The target, its sidecar and the tokenizer, or `None` without a Metal
+        /// device: the qwen4exp fixture reads its PLE table from the GGUF
+        /// mapping, which `gguf::open` builds only on Metal.
+        fn new(tag: &str) -> Option<Self> {
+            let device = match crate::gguf::metal_device() {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("skipping {tag}: no Metal device ({e})");
+                    return None;
+                }
+            };
+            use crate::qwen4exp::tiny_gguf::{
+                TinyGeometry, write_tiny_qwen4exp_mtp_sidecar, write_tiny_qwen4exp_peaked,
+            };
+            let dir =
+                std::env::temp_dir().join(format!("xwen_mtp_e2e_{tag}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let rig = Self { dir, device };
+            let geo = TinyGeometry {
+                vocab: TINY_VOCAB,
+                ..TinyGeometry::default()
+            };
+            let hot: Vec<usize> = TINY_HOT.iter().map(|&b| b as usize).collect();
+            write_tiny_qwen4exp_peaked(&rig.target(), &geo, &hot).unwrap();
+            write_tiny_qwen4exp_mtp_sidecar(&rig.sidecar(), &geo).unwrap();
+            std::fs::write(rig.tokenizer(), tiny_tokenizer_json()).unwrap();
+            Some(rig)
+        }
+
+        fn target(&self) -> std::path::PathBuf {
+            self.dir.join("tiny-qwen4exp.gguf")
+        }
+
+        fn sidecar(&self) -> std::path::PathBuf {
+            self.dir.join("mtp-tiny-qwen4exp.gguf")
+        }
+
+        fn tokenizer(&self) -> std::path::PathBuf {
+            self.dir.join("tokenizer.json")
+        }
+
+        /// A generator over the tiny target with the Qwen4 dialect's tight
+        /// think close. `drafted` attaches the head, on the row-wise verify arm,
+        /// drafting three deep with no confidence floor so every chain step is
+        /// verified.
+        fn generator(&self, drafted: bool) -> Generator {
+            let gguf = crate::gguf::open(self.target(), &self.device).unwrap();
+            let model = XwenModel::load(
+                crate::checkpoint::CheckpointSource::Gguf(gguf),
+                ExpertRunner::Reference,
+                TINY_CTX,
+            )
+            .unwrap();
+            let tok = LagunaTokenizer::from_file(self.tokenizer()).unwrap();
+            assert_eq!(tok.vocab_size(), TINY_VOCAB);
+            let sampler = Sampler::new(
+                SamplerOptions::default(),
+                tok.specials().eog().to_vec(),
+                tok.vocab_size(),
+            );
+            let mut g = Generator::new(model, tok, sampler);
+            g.tight_think_close = true;
+            if drafted {
+                g.model.set_verify_rowwise(true);
+                let sidecar = crate::gguf::open(self.sidecar(), &self.device).unwrap();
+                let head = crate::qwen4exp::mtp::Qwen4MtpHead::load(
+                    &sidecar,
+                    g.model_config(),
+                    ExpertRunner::Reference,
+                    &self.device,
+                    TINY_CTX,
+                )
+                .unwrap();
+                g.attach_drafter(
+                    AttachedDrafter::Qwen4Mtp(head),
+                    SpecParams {
+                        draft_max: 3,
+                        draft_min: 0,
+                        draft_p_min: 0.0,
+                        pause_margin: 0.0,
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    g.drafter_kind(),
+                    Some(crate::drafter::DrafterKind::Qwen4Mtp)
+                );
+            }
+            g
+        }
+    }
+
+    /// One decode request: sampling, where the prompt left the model, the
+    /// token cap, a think ceiling (0 for none) and an optional JSON schema.
+    struct TinyCase {
+        label: &'static str,
+        temperature: f64,
+        top_k: usize,
+        top_p: f64,
+        presence_penalty: f64,
+        seed: u64,
+        entry: ThinkingEntry,
+        max_new: usize,
+        max_think: usize,
+        schema: Option<serde_json::Value>,
+    }
+
+    impl TinyCase {
+        fn greedy(label: &'static str, max_new: usize) -> Self {
+            Self {
+                label,
+                temperature: 0.0,
+                top_k: 1,
+                top_p: 1.0,
+                presence_penalty: 0.0,
+                seed: 0,
+                entry: ThinkingEntry::Answer,
+                max_new,
+                max_think: 0,
+                schema: None,
+            }
+        }
+
+        fn sampling(&self) -> SamplerOptions {
+            SamplerOptions {
+                temperature: self.temperature,
+                top_k: self.top_k,
+                top_p: self.top_p,
+                presence_penalty: self.presence_penalty,
+                seed: self.seed,
+            }
+        }
+    }
+
+    /// What one decode left behind.
+    struct TinyRun {
+        ids: Vec<u32>,
+        outcome: DecodeOutcome,
+        cache_len: usize,
+        head_len: usize,
+    }
+
+    /// Run `case` from a fresh cache: the plain loop without a drafter, the
+    /// speculative one with.
+    fn tiny_run(g: &mut Generator, case: &TinyCase) -> TinyRun {
+        g.reset_cache().unwrap();
+        g.reset_drafter().unwrap();
+        g.set_sampler(case.sampling());
+        g.set_max_think(case.max_think).unwrap();
+        let grammar = case.schema.as_ref().map(|schema| {
+            crate::constrain::for_tokenizer(g.tokenizer(), TINY_VOCAB)
+                .unwrap()
+                .compile(schema)
+                .unwrap()
+                .into_state(case.entry, *g.tokenizer().specials())
+        });
+        g.set_grammar(grammar);
+        let prompt: Vec<u32> = TINY_PROMPT.iter().map(|&b| u32::from(b)).collect();
+        g.prefill_tokens(&prompt, 0).unwrap();
+        let mut ids = Vec::new();
+        let outcome = if g.has_drafter() {
+            g.decode_loop_spec(
+                prompt.len(),
+                case.entry,
+                case.max_new,
+                &mut |e| ids.push(e.id()),
+                &mut || false,
+            )
+        } else {
+            g.decode_loop(
+                prompt.len(),
+                case.entry,
+                case.max_new,
+                &mut |e| ids.push(e.id()),
+                &mut || false,
+            )
+        }
+        .unwrap();
+        TinyRun {
+            ids,
+            outcome,
+            cache_len: g.cache_len(),
+            head_len: g.drafter_committed_len(),
+        }
+    }
+
+    /// Run `case` drafted at `margin` and require plain's tokens, stop and
+    /// cache length. Returns the drafted run's speculation stats.
+    fn drafted_matches_plain(
+        drafted: &mut Generator,
+        case: &TinyCase,
+        plain: &TinyRun,
+        margin: f32,
+    ) -> SpecStats {
+        drafted.spec_params.pause_margin = margin;
+        let got = tiny_run(drafted, case);
+        let stats = got.outcome.spec.expect("a drafted run reports its rounds");
+        let label = format!("{} (pause margin {margin})", case.label);
+        eprintln!(
+            "{label}: {} tokens, eog {}, rounds {}, drafted {}, accepted {}, full {}, partial {}, \
+             zero {}, plain rounds {}, paused {}",
+            got.outcome.tokens_out,
+            got.outcome.hit_eog,
+            stats.rounds,
+            stats.drafted,
+            stats.accepted,
+            stats.full_accept_rounds,
+            stats.partial_accept_rounds,
+            stats.zero_accept_rounds,
+            stats.plain_rounds,
+            stats.paused_rounds,
+        );
+        let first = plain
+            .ids
+            .iter()
+            .zip(&got.ids)
+            .position(|(a, b)| a != b)
+            .unwrap_or(plain.ids.len().min(got.ids.len()));
+        assert!(
+            got.ids == plain.ids,
+            "{label}: the drafted run leaves plain decode at token {first} (plain {} tokens, \
+             drafted {}): plain {:?}, drafted {:?}; stats {stats:?}",
+            plain.ids.len(),
+            got.ids.len(),
+            &plain.ids[first..plain.ids.len().min(first + 8)],
+            &got.ids[first..got.ids.len().min(first + 8)],
+        );
+        assert_eq!(got.outcome.tokens_out, plain.outcome.tokens_out, "{label}");
+        assert_eq!(got.outcome.hit_eog, plain.outcome.hit_eog, "{label}");
+        assert_eq!(
+            got.outcome.thinking_tokens, plain.outcome.thinking_tokens,
+            "{label}"
+        );
+        assert!(!got.outcome.cancelled, "{label}");
+        // The verify rollback keeps exactly what plain decode forwarded, and
+        // the head leaves the loop describing every token the target holds.
+        assert_eq!(got.cache_len, plain.cache_len, "{label}: cache length");
+        assert_eq!(got.head_len, got.cache_len, "{label}: head length");
+        stats
+    }
+
+    /// Greedy, sampled, presence-penalized and think-capped replies decode the
+    /// same tokens drafted as plain, with the head both drafting every round
+    /// and paused by the wall-clock controller, and the drafted runs both
+    /// accept and reject drafts.
+    #[test]
+    fn the_qwen4_mtp_arm_decodes_what_plain_decode_does() {
+        let Some(rig) = TinyMtpRig::new("arm") else {
+            return;
+        };
+        let mut plain = rig.generator(false);
+        let mut drafted = rig.generator(true);
+
+        let think_case = TinyCase {
+            entry: ThinkingEntry::Seeded,
+            max_think: 32,
+            ..TinyCase::greedy("think budget", 320)
+        };
+        let cases = [
+            TinyCase::greedy("greedy", 64),
+            TinyCase {
+                temperature: 0.8,
+                top_k: 4,
+                top_p: 0.9,
+                seed: 7,
+                ..TinyCase::greedy("sampled", 64)
+            },
+            TinyCase {
+                presence_penalty: 0.5,
+                ..TinyCase::greedy("presence penalty", 64)
+            },
+            think_case,
+        ];
+
+        let mut total = SpecStats::default();
+        for case in &cases {
+            let want = tiny_run(&mut plain, case);
+            assert!(want.outcome.tokens_out > 0, "{}", case.label);
+            if case.max_think > 0 {
+                // The budget's hard close fired inside the reply: the reasoning
+                // ends on the transition sentence and `</think>`, and answer
+                // text follows it.
+                let tok = plain.tokenizer();
+                let close = tok.specials().think_close;
+                let at = want
+                    .ids
+                    .iter()
+                    .position(|&id| id == close)
+                    .expect("the think budget closed the block");
+                let transition = tok
+                    .encode(ThinkBudget::TRANSITION_TEXT.trim_end_matches('\n'))
+                    .unwrap();
+                assert!(
+                    want.ids[..at].ends_with(&transition),
+                    "the block closed without the forced transition"
+                );
+                assert_eq!(want.outcome.thinking_tokens, at + 1);
+                assert!(
+                    want.outcome.tokens_out > at + 1,
+                    "no answer after the close"
+                );
+            }
+            let spec = drafted_matches_plain(&mut drafted, case, &want, 0.0);
+            assert!(spec.drafted > 0, "{}: nothing was drafted", case.label);
+            total.drafted += spec.drafted;
+            total.accepted += spec.accepted;
+            total.full_accept_rounds += spec.full_accept_rounds;
+            total.partial_accept_rounds += spec.partial_accept_rounds;
+            total.zero_accept_rounds += spec.zero_accept_rounds;
+            // The paused arm interleaves plain steps (owed to the head through
+            // the sync backlog) with probe rounds. The think-budget reply is
+            // left out of it for time: its 320 tokens run nearly all paused,
+            // and the three shorter replies already cover that interleaving.
+            if case.max_think == 0 {
+                drafted_matches_plain(
+                    &mut drafted,
+                    case,
+                    &want,
+                    SpecParams::default().pause_margin,
+                );
+            }
+        }
+        eprintln!(
+            "all cases at margin 0: drafted {}, accepted {}, full {}, partial {}, zero {}",
+            total.drafted,
+            total.accepted,
+            total.full_accept_rounds,
+            total.partial_accept_rounds,
+            total.zero_accept_rounds,
+        );
+        // Not vacuous: drafts were taken AND turned down, so the comparison
+        // covered accepted spans, rollbacks and the head resync after both.
+        assert!(total.accepted > 0, "no drafted token was ever accepted");
+        assert!(total.rejected() > 0, "no drafted token was ever rejected");
+    }
+
+    /// A reply that ends on a stop token ends on it drafted too, at the same
+    /// token, with the stop neither emitted nor cached.
+    #[test]
+    fn the_qwen4_mtp_arm_stops_where_plain_decode_does() {
+        let Some(rig) = TinyMtpRig::new("eog") else {
+            return;
+        };
+        let mut plain = rig.generator(false);
+        let mut drafted = rig.generator(true);
+        // A near-uniform draw over the whole vocabulary reaches one of the two
+        // stop ids within the cap on most seeds; the first seed where plain
+        // decode does is the case.
+        let max_new = 96;
+        let (case, want) = (0..64u64)
+            .find_map(|seed| {
+                let case = TinyCase {
+                    temperature: 1.0,
+                    top_k: 0,
+                    top_p: 1.0,
+                    seed,
+                    ..TinyCase::greedy("stop token", max_new)
+                };
+                let want = tiny_run(&mut plain, &case);
+                want.outcome.hit_eog.then_some((case, want))
+            })
+            .expect("no seed reached a stop token");
+        assert!(want.outcome.tokens_out < max_new);
+        eprintln!(
+            "stop token: seed {} stops after {} tokens",
+            case.seed, want.outcome.tokens_out
+        );
+        let spec = drafted_matches_plain(&mut drafted, &case, &want, 0.0);
+        assert!(spec.drafted > 0 || want.outcome.tokens_out <= 1);
+        drafted_matches_plain(
+            &mut drafted,
+            &case,
+            &want,
+            SpecParams::default().pause_margin,
+        );
+    }
+
+    /// A schema-constrained reply drafts under the grammar rather than around
+    /// it: every verify row is drawn under the mask, the drafted run completes
+    /// the same value plain decode does, and a completed value ends the reply.
+    #[test]
+    fn the_qwen4_mtp_arm_honours_a_grammar_like_plain_decode() {
+        let Some(rig) = TinyMtpRig::new("grammar") else {
+            return;
+        };
+        let mut plain = rig.generator(false);
+        let mut drafted = rig.generator(true);
+        let values = ["abc", "bad", "cab"];
+        let case = TinyCase {
+            schema: Some(serde_json::json!({ "type": "string", "enum": values })),
+            ..TinyCase::greedy("grammar", 32)
+        };
+        let want = tiny_run(&mut plain, &case);
+        assert!(want.outcome.hit_eog, "the grammar never completed");
+        let text = plain.tokenizer().decode(&want.ids).unwrap();
+        assert!(
+            values.iter().any(|v| text == format!("\"{v}\"")),
+            "the constrained reply {text:?} is none of the schema's values"
+        );
+        drafted_matches_plain(&mut drafted, &case, &want, 0.0);
+        drafted_matches_plain(
+            &mut drafted,
+            &case,
+            &want,
+            SpecParams::default().pause_margin,
+        );
     }
 }

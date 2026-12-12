@@ -223,6 +223,12 @@ pub struct XwenModel {
     /// stands after the last layer and BEFORE the tail mixer, drained by
     /// `take_carrier`. Only the `qwen4exp` stack sets it.
     pub(crate) carrier: Option<Tensor>,
+    /// The span the last `kv_checkpoint` armed, `(cache length, tokens)`,
+    /// until its `kv_rollback`.
+    armed_span: Option<(usize, usize)>,
+    /// Whether an armed span is forwarded as one-token decode steps
+    /// (`XWEN_VERIFY_ROWWISE`, [`Self::set_verify_rowwise`]).
+    verify_rowwise: bool,
     /// Per-stage forward timing, present only under `XWEN_STACK_PROFILE`
     /// (`ops::stack_profile`). `None` — the normal case — costs one `Option`
     /// check per instrumented site; `Some` brackets every stage with device
@@ -522,6 +528,8 @@ impl XwenModel {
             post_norm_hidden: None,
             keep_carrier: false,
             carrier: None,
+            armed_span: None,
+            verify_rowwise: crate::ops::verify_rowwise(),
             profile: crate::ops::stack_profile().then(crate::stack_profile::StackProfiler::new),
             _weights_mmap: Vec::new(),
             checkpoint,
@@ -794,6 +802,8 @@ impl XwenModel {
             post_norm_hidden: None,
             keep_carrier: false,
             carrier: None,
+            armed_span: None,
+            verify_rowwise: crate::ops::verify_rowwise(),
             profile: crate::ops::stack_profile().then(crate::stack_profile::StackProfiler::new),
             _weights_mmap: gguf.mmap_sources(),
             checkpoint: gguf.checkpoint_id(),
@@ -1205,6 +1215,10 @@ impl XwenModel {
     /// `forward`/`generate` are unaffected. Advances the KV caches like
     /// `forward`, so a chunked continuous pass must feed a monotonic `pos`.
     pub fn forward_all_logits(&mut self, tokens: &Tensor, pos: usize) -> Result<Tensor> {
+        let seq = tokens.elem_count();
+        if seq > 1 && self.armed_span == Some((pos, seq)) && self.verify_rowwise {
+            return self.forward_span_as_steps(tokens, pos);
+        }
         let (normed, _taps, spec_captured) = self.run_stack(tokens, pos)?;
         self.publish_spec_taps(spec_captured);
         // This method publishes NO parity taps: the set `run_stack` produced is
@@ -1222,6 +1236,59 @@ impl XwenModel {
         crate::stack_profile::chunk_end(&mut self.profile, &self.device)?;
         crate::gdn_profile::report();
         Ok(logits)
+    }
+
+    /// Forward every later verify span as one-token decode steps, or as one
+    /// batch: the switch `XWEN_VERIFY_ROWWISE` sets at load, for a caller that
+    /// needs the exact arm without the environment.
+    pub fn set_verify_rowwise(&mut self, on: bool) {
+        self.verify_rowwise = on;
+    }
+
+    /// The verify span a `kv_checkpoint` armed, forwarded as `seq` one-token
+    /// decode steps: [`Self::forward`] per row, in order, with nothing read
+    /// back between them. Returns the rows' logits `[seq, vocab]` and leaves
+    /// the spec taps, the post-norm hidden and the carrier holding every row,
+    /// as the batched forward does.
+    ///
+    /// Each row is the arithmetic of a plain decode step from the state the
+    /// row before it left, so the logits and the state a rollback keeps are
+    /// bit for bit what plain decode over the same tokens produces. That is
+    /// what makes a drafted greedy run under `XWEN_VERIFY_ROWWISE` equal to an
+    /// undrafted one, and it costs a plain step per row.
+    fn forward_span_as_steps(&mut self, tokens: &Tensor, pos: usize) -> Result<Tensor> {
+        let seq = tokens.elem_count();
+        let tokens = tokens.flatten_all()?;
+        let mut logits = Vec::with_capacity(seq);
+        let mut spec_taps: Vec<Vec<Tensor>> = Vec::new();
+        let mut post_norm = Vec::new();
+        let mut carriers = Vec::new();
+        for i in 0..seq {
+            let token = tokens.narrow(0, i, 1)?.contiguous()?;
+            logits.push(self.forward(&token, pos + i)?.unsqueeze(0)?);
+            for (layer, tap) in self.take_spec_taps().into_iter().enumerate() {
+                if spec_taps.len() <= layer {
+                    spec_taps.push(Vec::with_capacity(seq));
+                }
+                spec_taps[layer].push(tap);
+            }
+            post_norm.extend(self.take_post_norm_hidden());
+            carriers.extend(self.take_carrier());
+        }
+        self.taps.clear();
+        self.spec_taps = spec_taps
+            .iter()
+            .map(|rows| Tensor::cat(rows, 0))
+            .collect::<candle_core::Result<_>>()?;
+        self.post_norm_hidden = match post_norm.len() {
+            0 => None,
+            _ => Some(Tensor::cat(&post_norm, 0)?),
+        };
+        self.carrier = match carriers.len() {
+            0 => None,
+            _ => Some(Tensor::cat(&carriers, 0)?),
+        };
+        Ok(Tensor::cat(&logits, 0)?)
     }
 
     /// Report the per-stage forward timing collected under `XWEN_STACK_PROFILE`,
@@ -1562,6 +1629,7 @@ impl XwenModel {
         if let Some(parts) = self.qwen4exp.as_mut() {
             parts.checkpoint(len0, span)?;
         }
+        self.armed_span = Some((len0, span));
         Ok(KvCheckpoint::new(len0, span, layers))
     }
 
@@ -1588,6 +1656,7 @@ impl XwenModel {
             ckpt.layers.len(),
             self.caches.len()
         );
+        self.armed_span = None;
         for (cache, lc) in self.caches.iter_mut().zip(&ckpt.layers) {
             cache.rollback(lc, ckpt.len0, ckpt.span, commit)?;
         }

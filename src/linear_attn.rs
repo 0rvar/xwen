@@ -53,6 +53,29 @@ use crate::kv_cache::{LayerCache, materialize};
 static FUSED_FORWARDS: AtomicU64 = AtomicU64::new(0);
 static CLASSIC_FORWARDS: AtomicU64 = AtomicU64::new(0);
 
+// The same two counts for the calling thread alone, so a test can read them
+// around one forward while tests in other modules run DeltaNet layers of
+// their own.
+#[cfg(test)]
+thread_local! {
+    static THREAD_FORWARDS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Count one forward down the fused path (`fused`) or the reference scan.
+fn note_forward(fused: bool) {
+    let counter = if fused {
+        &FUSED_FORWARDS
+    } else {
+        &CLASSIC_FORWARDS
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_FORWARDS.with(|c| {
+        let (f, r) = c.get();
+        c.set(if fused { (f + 1, r) } else { (f, r + 1) });
+    });
+}
+
 /// `(fused, classic)` DeltaNet layer forwards since process start.
 pub fn delta_path_counts() -> (u64, u64) {
     (
@@ -218,7 +241,7 @@ impl LinearAttnBlock {
     /// any span. Each token's conv window is a view into that stream, the same
     /// rows the reference records.
     fn forward_fused(&self, x_normed: &Tensor, cache: &mut LayerCache) -> Result<Tensor> {
-        FUSED_FORWARDS.fetch_add(1, Ordering::Relaxed);
+        note_forward(true);
         let seq = x_normed.dim(0)?;
         let v_dim = self.v_heads * self.head_dim;
         let tail = self.conv_kernel - 1;
@@ -354,7 +377,7 @@ impl LinearAttnBlock {
     /// is the oracle the fused kernels are graded against, and the
     /// `XWEN_DELTA_CLASSIC` fallback.
     fn forward_classic(&self, x_normed: &Tensor, cache: &mut LayerCache) -> Result<Tensor> {
-        CLASSIC_FORWARDS.fetch_add(1, Ordering::Relaxed);
+        note_forward(false);
         let (seq, _hidden) = x_normed.dims2()?;
         let (hd, kh, vh) = (self.head_dim, self.k_heads, self.v_heads);
         let (k_dim, v_dim) = (kh * hd, vh * hd);
@@ -629,10 +652,11 @@ mod tests {
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    /// `delta_path_counts` is process-global, so reading it around a single
-    /// forward only means something with every other forward in this module out
-    /// of the way. Every test that runs a DeltaNet layer takes this lock; a
-    /// panicking test hands it on rather than poisoning the rest.
+    /// Every test here that runs a DeltaNet layer takes this lock, so the
+    /// module's forwards never share the device with each other; a panicking
+    /// test hands it on rather than poisoning the rest. A test that counts
+    /// forwards reads the calling thread's own counts, which tests in other
+    /// modules cannot move.
     static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn path_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -1256,9 +1280,9 @@ mod tests {
         assert!(cache.linear_trail_armed(), "the checkpoint arms the layer");
 
         let x = Tensor::from_vec(seeded_vec(4 * hidden, 0x401), (4, hidden), &metal).unwrap();
-        let (fused_before, classic_before) = delta_path_counts();
+        let (fused_before, classic_before) = THREAD_FORWARDS.get();
         block.forward(&x, &mut cache).unwrap();
-        let (fused, classic) = delta_path_counts();
+        let (fused, classic) = THREAD_FORWARDS.get();
         let switched = crate::ops::delta_classic();
         assert_eq!(
             (fused - fused_before, classic - classic_before),

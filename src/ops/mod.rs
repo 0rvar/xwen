@@ -1139,6 +1139,21 @@ pub fn verify_attn_rows() -> bool {
     *V.get_or_init(|| std::env::var_os("XWEN_VERIFY_ATTN_CLASSIC").is_none())
 }
 
+/// `XWEN_VERIFY_ROWWISE=1` forwards a verify span as one-token decode steps,
+/// one per row, with no readback between them.
+///
+/// This is the exact arm of speculative decoding, not a faster one: every row
+/// is a plain decode step, so the state a rollback keeps and the logits the
+/// accept walk reads are bitwise plain decode's, and a drafted greedy run is
+/// byte-identical to an undrafted one whatever is accepted and whenever the
+/// controller pauses. A round then costs a plain step per row, which is what
+/// drafting exists to beat; the default batches the span and is equal to
+/// plain decode only to rounding. The equivalence gate runs this arm.
+pub fn verify_rowwise() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("XWEN_VERIFY_ROWWISE").is_some())
+}
+
 static VERIFY_ATTN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 pub(crate) fn count_verify_attn(rows: bool) {
