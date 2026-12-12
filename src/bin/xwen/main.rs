@@ -1039,6 +1039,9 @@ fn run_serve(args: ServeArgs) -> Result<()> {
                 .draft
                 .as_deref()
                 .is_some_and(|path| path == Path::new(xwen::serve::config::OFFICIAL_DRAFTER));
+            // A sidecar that cannot be fetched fails the start only when it
+            // was asked for by name; otherwise the fetch says why and the
+            // server starts, as a lazy load of the same checkpoint would.
             if ensure_drafter_explicit(served, by_name)?.is_none() {
                 eprintln!(
                     "xwen: no drafter available for {}; serving it without speculative decoding \
@@ -1333,7 +1336,10 @@ fn resolve_draft(path: &std::path::Path, size: Model, explicit: bool) -> Result<
 /// opposed to the opt-out default, which asks for nothing). A named request that
 /// cannot be honored is an error: answering it with a warning would leave a run
 /// that was told to speculate quietly not doing so. The default degrades to
-/// plain decoding instead, and says so.
+/// plain decoding instead, and says so. That covers a sidecar that cannot be
+/// fetched as well as one that does not exist: a hub that is unreachable
+/// costs a default run its drafts and not the run, which is what a server
+/// does when it loads a checkpoint lazily ([`drafter_or_plain`]).
 /// No checkpoint currently reaches the refusal: every shipped one names a
 /// sidecar. It stays because the POLICY is what matters and it is not about
 /// today's registry — a named request that cannot be honored must fail rather
@@ -1347,7 +1353,28 @@ fn ensure_drafter_explicit(size: Model, explicit: bool) -> Result<Option<PathBuf
             size.full_name()
         );
     }
-    ensure_drafter(size)
+    drafter_or_plain(size, explicit, ensure_drafter(size))
+}
+
+/// What a sidecar fetch that ended in `fetched` means for the run. A fetch
+/// that failed is the run's error only when the drafter was asked for by
+/// name; unasked, it is a line and no drafter.
+fn drafter_or_plain(
+    size: Model,
+    explicit: bool,
+    fetched: Result<Option<PathBuf>>,
+) -> Result<Option<PathBuf>> {
+    match fetched {
+        Err(error) if !explicit => {
+            eprintln!(
+                "xwen: the drafter for {} could not be fetched, so it decodes without \
+                 speculation: {error:#}",
+                size.full_name()
+            );
+            Ok(None)
+        }
+        other => other,
+    }
 }
 
 /// The selected model's drafter sidecar, with the same download notice the
@@ -3791,6 +3818,26 @@ mod tests {
             Some(custom.to_path_buf())
         );
         assert!(Model::Qwen27B.supports_drafting());
+    }
+
+    /// A sidecar fetch that fails costs an unasked run its drafts and a run
+    /// that named the drafter the run; a fetch that worked, or found that the
+    /// checkpoint ships none, is passed through either way.
+    #[test]
+    fn a_failed_sidecar_fetch_fails_only_a_request_by_name() {
+        let model = Model::Qwen3827B;
+        let offline = || -> Result<Option<PathBuf>> { bail!("the hub is unreachable") };
+        assert_eq!(drafter_or_plain(model, false, offline()).unwrap(), None);
+        let refused = drafter_or_plain(model, true, offline()).unwrap_err();
+        assert_eq!(refused.to_string(), "the hub is unreachable");
+        let path = PathBuf::from("/hub/mtp.gguf");
+        for explicit in [false, true] {
+            assert_eq!(
+                drafter_or_plain(model, explicit, Ok(Some(path.clone()))).unwrap(),
+                Some(path.clone())
+            );
+            assert_eq!(drafter_or_plain(model, explicit, Ok(None)).unwrap(), None);
+        }
     }
 
     /// What a zero-flag `generate`/`chat` run does per checkpoint, and what an
