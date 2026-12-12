@@ -2235,7 +2235,14 @@ fn cache() -> Option<Cache> {
 /// The cached path of `file` in `repo` at the `main` ref, or `None` when it
 /// is not present. Offline — never downloads.
 pub fn cached_file(repo: &str, file: &str) -> Option<PathBuf> {
-    cache()?.model(repo.to_string()).get(file)
+    cached_file_at(&hub_cache_root()?, repo, file)
+}
+
+/// [`cached_file`] against the cache at `root`. The ref is held to the rule
+/// every other lookup holds it to ([`ref_commit`]): only a bare commit name
+/// is ever joined onto a cache path.
+fn cached_file_at(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
+    cached_set_in(&repo_cache_dir(root, repo), &[file])?.pop()
 }
 
 /// The cached target GGUF for `model`, or `None`. Offline.
@@ -2436,61 +2443,101 @@ pub fn cached_drafter(model: Model) -> Option<PathBuf> {
 /// `refs/main` has moved to a commit whose snapshot lacks files that earlier
 /// commits fetched, their bytes are usually still on disk. Every miss first
 /// asks the hub which commit `main` is at and which blob the file is there,
-/// links every cached file the hub vouches for at that commit into its
-/// snapshot ([`carry_into`]), and downloads only when the requested blob is
-/// not in `blobs/`. A file is never downloaded whose blob is already cached
-/// under the etag the hub reports.
+/// and downloads only when that blob is not in `blobs/`. A file is never
+/// downloaded whose blob is already cached under the etag the hub reports.
+///
+/// `refs/main` moves last ([`publish_commit`]): after the file is in the
+/// commit's snapshot and every other cached file the hub vouches for at that
+/// commit is linked beside it. When that cannot be established the fetch is
+/// an error and the ref stays put, so a fetch of one file never hides the
+/// rest of the repo from the lookups.
 pub fn ensure_file(repo: &str, file: &str) -> Result<PathBuf> {
     if let Some(path) = cached_file(repo, file) {
         return Ok(path);
     }
     let cache = cache().context("cannot locate the Hugging Face cache (HOME is unset)")?;
-    let repo_dir = repo_cache_dir(cache.path(), repo);
+    fetch_file(cache, std::env::var("HF_ENDPOINT").ok(), true, repo, file)
+}
+
+/// The network half of [`ensure_file`], against an explicit cache and
+/// endpoint.
+fn fetch_file(
+    cache: Cache,
+    endpoint: Option<String>,
+    progress: bool,
+    repo: &str,
+    file: &str,
+) -> Result<PathBuf> {
+    let root = cache.path().clone();
+    let repo_dir = repo_cache_dir(&root, repo);
     let cache_repo = cache.model(repo.to_string());
-    let mut builder = ApiBuilder::from_cache(cache).with_progress(true);
-    if let Ok(endpoint) = std::env::var("HF_ENDPOINT") {
+    let mut builder = ApiBuilder::from_cache(cache).with_progress(progress);
+    if let Some(endpoint) = endpoint {
         builder = builder.with_endpoint(endpoint);
     }
     let api = builder
         .build()
         .context("building the Hugging Face client")?;
-    let mut carried_into: Option<String> = None;
+    let fetching = || format!("fetching {repo}/{file} into the Hugging Face cache");
     let mut waiting = false;
     loop {
-        // What `main` serves now. When this fails (offline, rate-limited) the
-        // download below fails the same way or reports why.
-        match api.metadata(&api.model(repo.to_string()).url(file)) {
-            Ok(meta) if is_cache_name(meta.commit_hash()) => {
-                let commit = meta.commit_hash().to_string();
-                if carried_into.as_deref() != Some(&commit) {
-                    carry_forward(&api, repo, &repo_dir, &commit);
-                    carried_into = Some(commit.clone());
-                }
-                if let Some(path) = adopt_cached_blob(&repo_dir, &commit, file, meta.etag()) {
-                    // The ref moves only once the snapshot holds everything
-                    // that could be carried into it.
-                    if let Err(err) = cache_repo.create_ref(&commit) {
-                        eprintln!("xwen: could not point {repo}'s refs/main at {commit}: {err}");
-                    }
-                    return Ok(path);
-                }
+        // What `main` serves now. A hub that cannot answer this cannot serve
+        // the file either, so its error is the fetch's.
+        let meta = api
+            .metadata(&api.model(repo.to_string()).url(file))
+            .with_context(fetching)?;
+        let commit = meta.commit_hash().to_string();
+        // Every request from here on names the commit, never the branch: the
+        // blob is filed under the etag of one response and must hold the
+        // bytes of that same revision, whatever `main` does meanwhile.
+        let downloaded = if !is_cache_name(&commit) {
+            eprintln!(
+                "xwen: the hub named {repo}'s revision {commit:?}, which is not a commit name; \
+                 downloading {file} without reusing cached files"
+            );
+            api.model(repo.to_string()).get(file)
+        } else if let Some(path) = adopt_cached_blob(&repo_dir, &commit, file, meta.etag()) {
+            Ok(path)
+        } else {
+            let pinned = api.repo(hf_hub::Repo::with_revision(
+                repo.to_string(),
+                hf_hub::RepoType::Model,
+                commit.clone(),
+            ));
+            let fetched = pinned.get(file);
+            // hf-hub records a ref under the revision it was asked for; the
+            // cache keeps refs for branches only.
+            if commit != "main" {
+                std::fs::remove_file(repo_dir.join("refs").join(&commit)).ok();
             }
-            Ok(meta) => eprintln!(
-                "xwen: the hub named {repo}'s revision {:?}, which is not a commit name; \
-                 downloading {file} without reusing cached files",
-                meta.commit_hash()
-            ),
-            Err(_) => {}
-        }
-        match api.model(repo.to_string()).get(file) {
+            fetched
+        };
+        match downloaded {
+            Ok(path) if is_cache_name(&commit) => {
+                ensure!(
+                    path.starts_with(repo_dir.join("snapshots").join(&commit)),
+                    "{repo}/{file} was fetched at revision {commit} and landed at {}",
+                    path.display()
+                );
+                publish_commit(
+                    &cache_repo,
+                    repo,
+                    &repo_dir,
+                    &commit,
+                    hub_etag_at(&api, repo, &commit),
+                )?;
+                return Ok(path);
+            }
             Ok(path) => {
-                // The download published its own commit to `refs/main`. When
-                // `main` moved past the commit carried into above, carry into
-                // the one the cache is on now.
-                if let Some(now) = ref_commit(&repo_dir)
-                    && carried_into.as_deref() != Some(&now)
-                {
-                    carry_forward(&api, repo, &repo_dir, &now);
+                // The unpinned download published its own commit.
+                if let Some(now) = ref_commit(&repo_dir) {
+                    carry_settled(repo, &repo_dir, &now, hub_etag_at(&api, repo, &now))
+                        .with_context(|| {
+                            format!(
+                                "{file} is downloaded, and {repo}'s refs/main is at {now} \
+                                 without them; run the command again, nothing is downloaded twice"
+                            )
+                        })?;
                 }
                 return Ok(path);
             }
@@ -2500,17 +2547,37 @@ pub fn ensure_file(repo: &str, file: &str) -> Result<PathBuf> {
                     waiting = true;
                 }
                 std::thread::sleep(std::time::Duration::from_secs(3));
-                if let Some(path) = cached_file(repo, file) {
+                if let Some(path) = cached_file_at(&root, repo, file) {
                     return Ok(path);
                 }
             }
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("fetching {repo}/{file} into the Hugging Face cache")
-                });
-            }
+            Err(err) => return Err(err).with_context(fetching),
         }
     }
+}
+
+/// Point `refs/main` at `commit`, once its snapshot holds every cached file
+/// the hub vouches for there ([`carry_settled`]). A carry that cannot be
+/// completed, or a ref that cannot be written, is an error and leaves the ref
+/// where it was: the lookups keep resolving the snapshot they resolved
+/// before, and what was fetched into `commit`'s snapshot is adopted, not
+/// downloaded, by the next fetch.
+fn publish_commit(
+    cache_repo: &hf_hub::CacheRepo,
+    repo: &str,
+    repo_dir: &Path,
+    commit: &str,
+    etag_at: impl FnMut(&str) -> std::result::Result<Option<String>, String>,
+) -> Result<()> {
+    carry_settled(repo, repo_dir, commit, etag_at).with_context(|| {
+        format!(
+            "{repo}'s refs/main was left where it was; run the command again, nothing is \
+             downloaded twice"
+        )
+    })?;
+    cache_repo
+        .create_ref(commit)
+        .with_context(|| format!("pointing {repo}'s refs/main at {commit}"))
 }
 
 /// The snapshot path of `file` at `commit` when the hub's `etag` for it is a
@@ -2533,40 +2600,69 @@ fn adopt_cached_blob(repo_dir: &Path, commit: &str, file: &str, etag: &str) -> O
     }
 }
 
-/// [`carry_into`] against the hub, with every question pinned to `commit`
-/// so a `main` that moves mid-carry cannot change the answers, and its
-/// outcome logged. Best-effort: nothing here fails the caller's fetch.
-fn carry_forward(api: &hf_hub::api::sync::Api, repo: &str, repo_dir: &Path, commit: &str) {
+/// What the hub says of one file at `commit`, for [`carry_into`]: its etag,
+/// or `None` when the commit has no such file. Every question is pinned to
+/// the commit, so a `main` that moves mid-carry cannot change the answers.
+fn hub_etag_at(
+    api: &hf_hub::api::sync::Api,
+    repo: &str,
+    commit: &str,
+) -> impl FnMut(&str) -> std::result::Result<Option<String>, String> {
     let pinned = api.repo(hf_hub::Repo::with_revision(
         repo.to_string(),
         hf_hub::RepoType::Model,
         commit.to_string(),
     ));
-    let report = carry_into(repo_dir, commit, |name| {
-        let meta = api
-            .metadata(&pinned.url(name))
-            .map_err(|err| err.to_string())?;
+    move |name| {
+        let meta = match api.metadata(&pinned.url(name)) {
+            Ok(meta) => meta,
+            Err(hf_hub::api::sync::ApiError::RequestError(err))
+                if matches!(*err, ureq::Error::StatusCode(404)) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err.to_string()),
+        };
         if meta.commit_hash() != commit {
             return Err(format!(
                 "the hub answered for {:?}, not {commit}",
                 meta.commit_hash()
             ));
         }
-        Ok(meta.etag().to_string())
-    });
-    if !report.carried.is_empty() {
+        Ok(Some(meta.etag().to_string()))
+    }
+}
+
+/// [`carry_into`] until nothing is left unanswered: a pass that could not
+/// establish some file is run once more, and what is still unestablished
+/// after that is an error naming the first file. A snapshot is only fit to
+/// be the one `refs/main` names when this returns `Ok`.
+fn carry_settled(
+    repo: &str,
+    repo_dir: &Path,
+    commit: &str,
+    mut etag_at: impl FnMut(&str) -> std::result::Result<Option<String>, String>,
+) -> Result<()> {
+    let mut report = carry_into(repo_dir, commit, &mut etag_at);
+    let mut carried = report.carried.len();
+    if !report.failed.is_empty() {
+        report = carry_into(repo_dir, commit, &mut etag_at);
+        carried += report.carried.len();
+    }
+    if carried > 0 {
         eprintln!(
-            "xwen: {} cached file(s) of {repo} are unchanged at revision {commit} and were kept",
-            report.carried.len()
+            "xwen: {carried} cached file(s) of {repo} are unchanged at revision {commit} and \
+             were kept"
         );
     }
     if let Some((name, err)) = report.failed.first() {
-        eprintln!(
-            "xwen: could not check {} cached file(s) of {repo} against revision {commit} \
-             (first: {name}: {err}); they are checked again on the next miss",
+        anyhow::bail!(
+            "could not check {} cached file(s) of {repo} against revision {commit} \
+             (first: {name}: {err})",
             report.failed.len()
         );
     }
+    Ok(())
 }
 
 /// What one [`carry_into`] pass did.
@@ -2584,7 +2680,8 @@ struct CarryReport {
 /// repo points to, that `commit` lacks, and whose blob at `commit` is
 /// already in `blobs/`.
 ///
-/// `etag_at` answers with the blob a file is at `commit`. The other snapshots
+/// `etag_at` answers with the blob a file is at `commit`, or `None` when the
+/// commit has no such file, which leaves it out. The other snapshots
 /// only supply the candidate names: what is linked is the blob the answer
 /// names, verified on disk, so nothing is linked on the strength of a name or
 /// an old pointer alone, and a file that changed is left missing for the next
@@ -2593,7 +2690,7 @@ struct CarryReport {
 fn carry_into(
     repo_dir: &Path,
     commit: &str,
-    mut etag_at: impl FnMut(&str) -> std::result::Result<String, String>,
+    mut etag_at: impl FnMut(&str) -> std::result::Result<Option<String>, String>,
 ) -> CarryReport {
     let mut report = CarryReport::default();
     let Ok(repo_canon) = std::fs::canonicalize(repo_dir) else {
@@ -2612,7 +2709,8 @@ fn carry_into(
             continue;
         }
         let etag = match etag_at(&name) {
-            Ok(etag) => etag,
+            Ok(Some(etag)) => etag,
+            Ok(None) => continue,
             Err(err) => {
                 report.failed.push((name, err));
                 continue;
@@ -2995,9 +3093,7 @@ mod tests {
     /// Offline lookup against an explicit cache root — the same call
     /// `cached_file` makes, minus the env-derived root.
     fn cached_file_in(root: &Path, repo: &str, file: &str) -> Option<PathBuf> {
-        Cache::new(root.to_path_buf())
-            .model(repo.to_string())
-            .get(file)
+        cached_file_at(root, repo, file)
     }
 
     /// The cache figures, spelled out so a typo in the geometry table is a test
@@ -4442,10 +4538,10 @@ mod tests {
         let report = carry_into(&repo, "new2", |name| {
             asked.borrow_mut().push(name.to_string());
             match name {
-                "trunk-1.gguf" => Ok("aa".into()),
-                "trunk-2.gguf" => Ok("bb".into()),
-                "changed.gguf" => Ok("c9".into()),
-                "sub/nested.json" => Ok("ff".into()),
+                "trunk-1.gguf" => Ok(Some("aa".into())),
+                "trunk-2.gguf" => Ok(Some("bb".into())),
+                "changed.gguf" => Ok(Some("c9".into())),
+                "sub/nested.json" => Ok(Some("ff".into())),
                 _ => Err("offline".into()),
             }
         });
@@ -4490,7 +4586,7 @@ mod tests {
         let again = carry_into(&repo, "new2", |name| {
             asked.borrow_mut().push(name.to_string());
             match name {
-                "gone.gguf" => Ok("dd".into()),
+                "gone.gguf" => Ok(Some("dd".into())),
                 _ => Err("offline".into()),
             }
         });
@@ -4501,12 +4597,12 @@ mod tests {
         // A repo that is not there, or a commit that is not a commit name, is
         // nothing to carry and not an error.
         assert!(
-            carry_into(&root.join("absent"), "new2", |_| Ok("aa".into()))
+            carry_into(&root.join("absent"), "new2", |_| Ok(Some("aa".into())))
                 .carried
                 .is_empty()
         );
         assert!(
-            carry_into(&repo, "../new2", |_| Ok("aa".into()))
+            carry_into(&repo, "../new2", |_| Ok(Some("aa".into())))
                 .carried
                 .is_empty()
         );
@@ -4644,6 +4740,302 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A hub on the loopback interface, serving what hf-hub asks of the real
+    /// one: `GET /<repo>/resolve/<revision>/<file>` with a `Range`, answered
+    /// with the commit, the etag and the size of the file at that revision.
+    struct FakeHub {
+        endpoint: String,
+        state: std::sync::Arc<std::sync::Mutex<FakeHubState>>,
+    }
+
+    #[derive(Default)]
+    struct FakeHubState {
+        /// The commit `main` is at.
+        main: String,
+        /// `(commit, file)` to `(etag, bytes)`.
+        files: std::collections::HashMap<(String, String), (String, Vec<u8>)>,
+        /// `(revision as asked, file)` pairs answered with a 500.
+        failing: std::collections::HashSet<(String, String)>,
+        /// Every request served: revision as asked, file, `Range` value.
+        requests: Vec<(String, String, String)>,
+    }
+
+    impl FakeHub {
+        fn start(main: &str) -> Self {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let state = std::sync::Arc::new(std::sync::Mutex::new(FakeHubState {
+                main: main.to_string(),
+                ..Default::default()
+            }));
+            let served = state.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => break,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default();
+                    let range = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("range")
+                                .then(|| value.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let (revision, file) = path
+                        .split_once("/resolve/")
+                        .and_then(|(_, rest)| rest.split_once('/'))
+                        .unwrap_or_default();
+                    let mut state = served.lock().unwrap();
+                    state
+                        .requests
+                        .push((revision.to_string(), file.to_string(), range.clone()));
+                    let commit = if revision == "main" {
+                        state.main.clone()
+                    } else {
+                        revision.to_string()
+                    };
+                    let failing = state
+                        .failing
+                        .contains(&(revision.to_string(), file.to_string()));
+                    let found = state.files.get(&(commit.clone(), file.to_string()));
+                    let response = match found {
+                        _ if failing => b"HTTP/1.1 500 Internal Server Error\r\n\
+                              content-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_vec(),
+                        None => b"HTTP/1.1 404 Not Found\r\n\
+                              content-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_vec(),
+                        Some((etag, bytes)) => {
+                            let (from, to) = range
+                                .trim_start_matches("bytes=")
+                                .split_once('-')
+                                .unwrap_or_default();
+                            let from: usize = from.parse().unwrap_or(0);
+                            let to = to.parse().unwrap_or(bytes.len() - 1).min(bytes.len() - 1);
+                            let body = &bytes[from..=to];
+                            let mut response = format!(
+                                "HTTP/1.1 206 Partial Content\r\nx-repo-commit: {commit}\r\n\
+                                 etag: \"{etag}\"\r\ncontent-range: bytes {from}-{to}/{}\r\n\
+                                 content-length: {}\r\nconnection: close\r\n\r\n",
+                                bytes.len(),
+                                body.len()
+                            )
+                            .into_bytes();
+                            response.extend_from_slice(body);
+                            response
+                        }
+                    };
+                    drop(state);
+                    let _ = stream.write_all(&response);
+                }
+            });
+            Self { endpoint, state }
+        }
+
+        fn publish(&self, commit: &str, file: &str, etag: &str, bytes: &[u8]) {
+            self.state.lock().unwrap().files.insert(
+                (commit.to_string(), file.to_string()),
+                (etag.to_string(), bytes.to_vec()),
+            );
+        }
+
+        fn fail(&self, revision: &str, file: &str, failing: bool) {
+            let key = (revision.to_string(), file.to_string());
+            let mut state = self.state.lock().unwrap();
+            if failing {
+                state.failing.insert(key);
+            } else {
+                state.failing.remove(&key);
+            }
+        }
+
+        /// The requests served since the last call, oldest first.
+        fn take_requests(&self) -> Vec<(String, String, String)> {
+            std::mem::take(&mut self.state.lock().unwrap().requests)
+        }
+
+        fn fetch(&self, root: &Path, file: &str) -> Result<PathBuf> {
+            fetch_file(
+                Cache::new(root.to_path_buf()),
+                Some(self.endpoint.clone()),
+                false,
+                "owner/repo",
+                file,
+            )
+        }
+    }
+
+    /// A cache holding a two-shard trunk and a file the hub has since
+    /// deleted at commit `c1`, and a hub whose `main` is at `c2` with the
+    /// trunk unchanged and a sidecar the cache does not have.
+    fn trunk_cached_sidecar_upstream(label: &str) -> (PathBuf, PathBuf, FakeHub) {
+        // The cache root sits one level down, so the token hf-hub looks for
+        // beside it is inside the scratch directory too.
+        let root = scratch(label).join("hub");
+        let repo = repo_dir(&root, "owner/repo");
+        let old = repo.join("snapshots/c1");
+        for dir in [repo.join("blobs"), repo.join("refs"), old.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for (file, blob) in [("m-1.gguf", "aa"), ("m-2.gguf", "bb"), ("gone.gguf", "dd")] {
+            std::fs::write(repo.join("blobs").join(blob), blob.as_bytes()).unwrap();
+            std::os::unix::fs::symlink(format!("../../blobs/{blob}"), old.join(file)).unwrap();
+        }
+        std::fs::write(repo.join("refs/main"), "c1").unwrap();
+        let hub = FakeHub::start("c2");
+        hub.publish("c2", "m-1.gguf", "aa", b"aa");
+        hub.publish("c2", "m-2.gguf", "bb", b"bb");
+        hub.publish("c2", "side.gguf", "e2", b"the sidecar");
+        (root, repo, hub)
+    }
+
+    /// Fetching a sidecar at a commit the trunk has not been carried to must
+    /// not leave the trunk unfindable. When the hub cannot say what one shard
+    /// is at the new commit, the fetch is an error after one more try, the
+    /// ref stays on the snapshot that holds the whole trunk, and the sidecar
+    /// stays downloaded; the next fetch finishes without downloading anything.
+    #[test]
+    fn a_sidecar_fetch_never_hides_a_trunk_it_could_not_carry() {
+        let (root, repo, hub) = trunk_cached_sidecar_upstream("sidecar-carry");
+        let shards = ["m-1.gguf", "m-2.gguf"];
+        hub.fail("c2", "m-2.gguf", true);
+
+        let err = hub.fetch(&root, "side.gguf").unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("m-2.gguf"), "{text}");
+        assert!(text.contains("refs/main was left where it was"), "{text}");
+        // The trunk still resolves, from the snapshot it was in.
+        assert_eq!(ref_commit(&repo).as_deref(), Some("c1"));
+        let set = cached_set_in(&repo, &shards).unwrap();
+        assert!(
+            set.iter()
+                .all(|path| path.starts_with(repo.join("snapshots/c1")))
+        );
+        // The download is kept, in the snapshot of the commit it came from.
+        assert_eq!(
+            std::fs::read(repo.join("snapshots/c2/side.gguf")).unwrap(),
+            b"the sidecar"
+        );
+        // Only a branch has a ref.
+        assert_eq!(std::fs::read_dir(repo.join("refs")).unwrap().count(), 1);
+        let requests = hub.take_requests();
+        // `main` is asked once, for the commit; the bytes come from the commit.
+        let on_main: Vec<_> = requests.iter().filter(|r| r.0 == "main").collect();
+        assert_eq!(on_main.len(), 1, "{requests:?}");
+        assert_eq!(on_main[0].2, "bytes=0-0");
+        let bodies: Vec<_> = requests.iter().filter(|r| r.2 != "bytes=0-0").collect();
+        assert_eq!(bodies.len(), 1, "{requests:?}");
+        assert_eq!(
+            (bodies[0].0.as_str(), bodies[0].1.as_str()),
+            ("c2", "side.gguf")
+        );
+        // The shard that could not be checked was asked about twice.
+        let asked = |file: &str| requests.iter().filter(|r| r.1 == file).count();
+        assert_eq!(asked("m-2.gguf"), 2, "{requests:?}");
+
+        // The hub answers again: the sidecar is adopted, the trunk carried,
+        // and only then does the ref move. Nothing is downloaded.
+        hub.fail("c2", "m-2.gguf", false);
+        let path = hub.fetch(&root, "side.gguf").unwrap();
+        assert_eq!(path, repo.join("snapshots/c2/side.gguf"));
+        assert_eq!(ref_commit(&repo).as_deref(), Some("c2"));
+        let set = cached_set_in(&repo, &shards).unwrap();
+        assert!(
+            set.iter()
+                .all(|path| path.starts_with(repo.join("snapshots/c2")))
+        );
+        assert_eq!(cached_file_at(&root, "owner/repo", "side.gguf"), Some(path));
+        let requests = hub.take_requests();
+        assert!(requests.iter().all(|r| r.2 == "bytes=0-0"), "{requests:?}");
+        // A file the commit no longer has is not carried and not a failure.
+        assert!(
+            repo.join("snapshots/c2/gone.gguf")
+                .symlink_metadata()
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// A miss downloads from the commit `main` named when it was asked, and
+    /// the lookups find the file once the fetch returns.
+    #[test]
+    fn a_miss_downloads_at_the_commit_and_publishes_it() {
+        let (root, repo, hub) = trunk_cached_sidecar_upstream("pinned-download");
+        let path = hub.fetch(&root, "side.gguf").unwrap();
+        assert_eq!(path, repo.join("snapshots/c2/side.gguf"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"the sidecar");
+        assert_eq!(std::fs::read(repo.join("refs/main")).unwrap(), b"c2");
+        assert_eq!(std::fs::read_dir(repo.join("refs")).unwrap().count(), 1);
+        assert!(cached_set_in(&repo, &["m-1.gguf", "m-2.gguf", "side.gguf"]).is_some());
+        let requests = hub.take_requests();
+        assert_eq!(
+            requests.iter().filter(|r| r.0 == "main").count(),
+            1,
+            "{requests:?}"
+        );
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// A hub that cannot say what `main` is fails the fetch on that one
+    /// request, and the cache is as it was.
+    #[test]
+    fn a_hub_that_cannot_answer_is_asked_once() {
+        let (root, repo, hub) = trunk_cached_sidecar_upstream("asked-once");
+        hub.fail("main", "side.gguf", true);
+        let err = hub.fetch(&root, "side.gguf").unwrap_err();
+        assert!(format!("{err:#}").contains("fetching owner/repo/side.gguf"));
+        assert_eq!(hub.take_requests().len(), 1);
+        assert_eq!(ref_commit(&repo).as_deref(), Some("c1"));
+        assert!(repo.join("snapshots/c2").symlink_metadata().is_err());
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// A ref that cannot be written is the fetch's error: a fetch that
+    /// returned a path the lookups cannot find would be asked for again on
+    /// every run.
+    #[test]
+    fn a_ref_that_cannot_be_written_fails_the_fetch() {
+        let root = scratch("ref-unwritable");
+        let repo = repo_dir(&root, "owner/repo");
+        std::fs::create_dir_all(repo.join("snapshots/c2")).unwrap();
+        // A plain file where the `refs` directory belongs.
+        std::fs::write(repo.join("refs"), b"").unwrap();
+        let cache_repo = Cache::new(root.clone()).model("owner/repo".to_string());
+        let err = publish_commit(&cache_repo, "owner/repo", &repo, "c2", |_| Ok(None)).unwrap_err();
+        assert!(format!("{err:#}").contains("refs/main at c2"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One file's lookup holds the ref to the rule a set's does: a ref that
+    /// is not a bare commit name is a miss, even where joining it onto the
+    /// snapshot directory would land on a file.
+    #[test]
+    fn a_lookup_never_walks_a_ref_that_is_not_a_commit_name() {
+        let root = scratch("ref-walk");
+        install(&root, "cafe01", "owner/repo", "m.gguf");
+        assert!(cached_file_in(&root, "owner/repo", "m.gguf").is_some());
+        let repo = repo_dir(&root, "owner/repo");
+        for text in ["../snapshots/cafe01", "cafe01/", "cafe01\n"] {
+            std::fs::write(repo.join("refs/main"), text).unwrap();
+            assert_eq!(
+                cached_file_in(&root, "owner/repo", "m.gguf"),
+                None,
+                "{text:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A split checkpoint resolves from the ONE snapshot the ref names: shards
     /// spread over two snapshots are not a set, whichever of them the ref
     /// points at.
@@ -4666,7 +5058,7 @@ mod tests {
         install(&root, "c2", "owner/repo", files[0]);
         assert!(cached_set_in(&repo, &files).is_none());
         // Carrying shard 2 forward completes the set at the new commit.
-        let report = carry_into(&repo, "c2", |_| Ok("aa00".into()));
+        let report = carry_into(&repo, "c2", |_| Ok(Some("aa00".into())));
         assert_eq!(report.carried, ["m-2.gguf"]);
         let set = cached_set_in(&repo, &files).unwrap();
         assert!(

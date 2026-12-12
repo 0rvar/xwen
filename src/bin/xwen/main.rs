@@ -1633,7 +1633,7 @@ fn batch_request(
 
     let load_start = std::time::Instant::now();
     let mut generator = build_generator(
-        &resolve_model(model, size)?,
+        model,
         size,
         tokenizer.as_deref(),
         moe_impl,
@@ -1684,13 +1684,70 @@ fn expert_runner(name: &str) -> Result<ExpertRunner> {
     }
 }
 
+/// The drafter a run attaches, ensured in the Hugging Face cache, or `None`
+/// when it decodes plain, with the line that says why.
+///
+/// Speculation is opt-out per checkpoint: a zero-flag run speculates with the
+/// official drafter on a checkpoint whose `draft_default_on` is true, which a
+/// first run fetches into the Hugging Face cache (3.5 GB on the 27B, 3.2 GB
+/// on the 3.8-27B, with the same download notice the target gets).
+/// `--no-draft` decodes plain, and so does a checkpoint that ships no sidecar
+/// — with a line saying so, unless the run asked for one by name.
+fn run_draft_path(size: Model, draft: &DraftArgs) -> Result<Option<PathBuf>> {
+    // resolve_draft keeps `--draft official` — and the default, which is
+    // that same symbolic path — meaning the same thing here as in the serve
+    // config.
+    let explicit = draft.draft.is_some();
+    // Asked for nothing, on a checkpoint that ships a drafter it does not
+    // attach unasked (the 35B-A3B since 2026-09-06). Decided BEFORE
+    // `resolve_draft` so a default run does not fetch a sidecar it will not
+    // load. A checkpoint with no sidecar at all falls through instead, so it
+    // keeps saying the other, truer thing about itself below.
+    if draft_defaults_off(size, explicit) {
+        eprintln!(
+            "xwen: {}",
+            size.draft_default_off_message("pass --draft official")
+        );
+        return Ok(None);
+    }
+    let requested = draft
+        .draft
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("official"));
+    let Some(path) = resolve_draft(&requested, size, explicit)? else {
+        // Two different facts, and the zero-flag default run hits the first
+        // one: a checkpoint with no verify seam was never going to
+        // speculate, so that is a statement of how it decodes, not a
+        // warning that something went missing.
+        if !size.supports_drafting() {
+            eprintln!(
+                "xwen: {} decodes without speculation (no drafter exists for its graph yet)",
+                size.full_name()
+            );
+        } else {
+            eprintln!(
+                "xwen: no drafter available for {}; decoding without speculation",
+                size.full_name()
+            );
+        }
+        return Ok(None);
+    };
+    Ok(Some(path))
+}
+
 /// Load the model + tokenizer + sampler and assemble a Generator on Metal.
 /// Speculation is opt-out: with `draft` present and not `--no-draft`, the
 /// drafter (custom `--draft` path, else the hub-ensured official one)
 /// is loaded on the SAME Metal device (its ops interleave with the target's
 /// shared embeddings/lm_head, so they must share a device) and attached.
+///
+/// `model` is `-m`'s path, or `None` for the official checkpoint
+/// ([`resolve_model`]). The drafter is ensured in the cache BEFORE the model
+/// is resolved: fetching a sidecar can move the repo's `refs/main`, and the
+/// model path has to come from the snapshot the cache names once every fetch
+/// of the run is done.
 fn build_generator(
-    model: &PathBuf,
+    model: Option<PathBuf>,
     size: Model,
     tokenizer: Option<&Path>,
     moe_impl: &str,
@@ -1699,13 +1756,19 @@ fn build_generator(
     draft: Option<&DraftArgs>,
 ) -> Result<Generator> {
     let runner = expert_runner(moe_impl)?;
+    let draft = draft.filter(|d| !d.no_draft);
+    let draft_path = match draft {
+        Some(draft) => run_draft_path(size, draft)?,
+        None => None,
+    };
+    let model = resolve_model(model, size)?;
     let device = gguf::metal_device()?;
     let _drain = xwen::memory::DeviceDrain(device.clone());
 
     let load_start = std::time::Instant::now();
     let mut generator = Generator::load(
         &device,
-        model,
+        &model,
         Some(size),
         tokenizer,
         runner,
@@ -1717,51 +1780,7 @@ fn build_generator(
         load_start.elapsed().as_secs_f64()
     );
 
-    // Speculation is opt-out per checkpoint: a zero-flag run speculates with the
-    // official drafter on a checkpoint whose `draft_default_on` is true, which a
-    // first run fetches into the Hugging Face cache (3.5 GB on the 27B, 3.2 GB
-    // on the 3.8-27B, with the same download notice the target gets).
-    // `--no-draft` decodes plain, and so does a checkpoint that ships no sidecar
-    // — with a line saying so, unless the run asked for one by name.
-    if let Some(draft) = draft.filter(|d| !d.no_draft) {
-        // resolve_draft keeps `--draft official` — and the default, which is
-        // that same symbolic path — meaning the same thing here as in the serve
-        // config.
-        let explicit = draft.draft.is_some();
-        // Asked for nothing, on a checkpoint that ships a drafter it does not
-        // attach unasked (the 35B-A3B since 2026-09-06). Decided BEFORE
-        // `resolve_draft` so a default run does not fetch a sidecar it will not
-        // load. A checkpoint with no sidecar at all falls through instead, so it
-        // keeps saying the other, truer thing about itself below.
-        if draft_defaults_off(size, explicit) {
-            eprintln!(
-                "xwen: {}",
-                size.draft_default_off_message("pass --draft official")
-            );
-            return Ok(generator);
-        }
-        let requested = draft
-            .draft
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("official"));
-        let Some(path) = resolve_draft(&requested, size, explicit)? else {
-            // Two different facts, and the zero-flag default run hits the first
-            // one: a checkpoint with no verify seam was never going to
-            // speculate, so that is a statement of how it decodes, not a
-            // warning that something went missing.
-            if !size.supports_drafting() {
-                eprintln!(
-                    "xwen: {} decodes without speculation (no drafter exists for its graph yet)",
-                    size.full_name()
-                );
-            } else {
-                eprintln!(
-                    "xwen: no drafter available for {}; decoding without speculation",
-                    size.full_name()
-                );
-            }
-            return Ok(generator);
-        };
+    if let (Some(draft), Some(path)) = (draft, draft_path) {
         let draft_start = std::time::Instant::now();
         let dgguf = gguf::open(&path, &device)?;
         // The drafter's cache is sized by --draft-ctx (capped at the target's
@@ -1862,9 +1881,13 @@ fn main() -> Result<()> {
                 );
             }
             let size = select.named().unwrap_or_default();
+            // The sidecar first: its fetch can move the repo's `refs/main`,
+            // and the model path printed has to be the one the cache
+            // resolves to when the command is done.
+            let drafter = ensure_drafter(size)?;
             let model = resolve_model(None, size)?;
             println!("model    {}", model.display());
-            match ensure_drafter(size)? {
+            match drafter {
                 Some(drafter) => println!("drafter  {}", drafter.display()),
                 None => println!("drafter  none ({} ships no sidecar)", size.full_name()),
             }
@@ -2040,7 +2063,7 @@ fn main() -> Result<()> {
             ensure_servable(size)?;
             let chat_opts = think.chat_options(size)?;
             let mut generator = build_generator(
-                &resolve_model(model, size)?,
+                model,
                 size,
                 tokenizer.as_deref(),
                 &moe_impl,
@@ -2282,7 +2305,7 @@ fn main() -> Result<()> {
             ensure_servable(size)?;
             let chat_opts = think.chat_options(size)?;
             let mut generator = build_generator(
-                &resolve_model(model, size)?,
+                model,
                 size,
                 tokenizer.as_deref(),
                 &moe_impl,

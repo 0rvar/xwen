@@ -587,9 +587,7 @@ fn checkpoint_paths(
     // The served file answers for this target only when it IS this target — which
     // for a custom GGUF means its own id and nothing else.
     let local = target == default_target;
-    let model = if local {
-        settings.model.clone()
-    } else {
+    if !local {
         // Backstop, not the gate: every API surface already refused a
         // checkpoint this server will not run (`super::checkpoint_selectable`).
         // What is left is a future caller that reaches here without passing it —
@@ -600,17 +598,10 @@ fn checkpoint_paths(
             "{}",
             super::unselectable_model_message(size)
         );
-        if hub::cached_model(size).is_none() {
-            logger.log(ServeLog::CheckpointDownloading {
-                repo: size.repo(),
-                file: size.file(),
-                size: size.size(),
-            });
-        }
-        hub::ensure_model(size).with_context(|| {
-            format!("fetching the {size} checkpoint from the Hugging Face cache")
-        })?
-    };
+    }
+    // The sidecar before the model: its fetch can move the repo's `refs/main`,
+    // and the model path has to come from the snapshot the cache names once
+    // both are in it.
     let draft = match draft_source(&settings.draft, size, local, hub::cached_drafter(size))? {
         DraftSource::Off => None,
         DraftSource::Attach(path) => Some(path),
@@ -629,6 +620,20 @@ fn checkpoint_paths(
             hub::ensure_drafter(size)
                 .with_context(|| format!("fetching the {size} drafter sidecar"))?
         }
+    };
+    let model = if local {
+        settings.model.clone()
+    } else {
+        if hub::cached_model(size).is_none() {
+            logger.log(ServeLog::CheckpointDownloading {
+                repo: size.repo(),
+                file: size.file(),
+                size: size.size(),
+            });
+        }
+        hub::ensure_model(size).with_context(|| {
+            format!("fetching the {size} checkpoint from the Hugging Face cache")
+        })?
     };
     Ok((model, draft))
 }
