@@ -915,6 +915,32 @@ impl XwenModel {
         )
     }
 
+    /// Admit what a one-shot prefill of `len` tokens can take beyond the scratch
+    /// the load was admitted with.
+    ///
+    /// The load prices the tiered walk a server feeds
+    /// ([`peak_prefill_transient_bytes`]). The one-shot paths do not tier, so
+    /// deep into a long prompt their forwards are wider than anything that walk
+    /// holds, and the difference is asked for here, where the prompt's length
+    /// is known, before the first chunk goes in.
+    pub fn admit_oneshot_prefill(&self, len: usize) -> Result<()> {
+        if !crate::memory::is_managed() || !self.cfg.arch.tapers_prefill_chunk() {
+            return Ok(());
+        }
+        let need = oneshot_peak_transient_bytes(
+            self.cfg.arch,
+            self.wide_prefill,
+            crate::ops::prefill_chunk_override(),
+            len,
+        );
+        let covered =
+            language_scratch_bytes(&self.cfg, self.wide_prefill, self.kv_slots, self.max_ctx);
+        if need > covered {
+            crate::memory::admit_additional("one-shot prefill", need - covered)?;
+        }
+        Ok(())
+    }
+
     /// Whether a caller feeding a span chunk by chunk should drain the device
     /// after a chunk that starts at `pos` instead of letting the next one
     /// pipeline behind it.
@@ -1247,6 +1273,12 @@ impl XwenModel {
     /// logits [vocab] f32.
     pub fn forward(&mut self, tokens: &Tensor, pos: usize) -> Result<Tensor> {
         let seq = tokens.elem_count();
+        #[cfg(test)]
+        FORWARD_LOG.with(|log| {
+            if let Some(log) = log.borrow_mut().as_mut() {
+                log.push((pos, seq));
+            }
+        });
         let (normed, mut taps, spec_captured) = self.run_stack(tokens, pos)?;
         self.publish_spec_taps(spec_captured);
 
@@ -2225,6 +2257,34 @@ fn flint_scratch_bytes(arch: Arch, n_kv: usize) -> u64 {
 /// at a 65,536 window the 2048-wide chunk ending at 51,200 takes 10.1 GB where
 /// the 1024-wide chunk ending at 65,536 takes 6.4. A pinned chunk is used at
 /// every position and makes the last forward the peak after all.
+/// The largest transient a ONE-SHOT prefill of `len` tokens takes: the same
+/// `chunk x cache length` product as [`peak_prefill_transient_bytes`], over the
+/// walk the one-shot paths feed, which keeps the architecture's fitted width at
+/// every position (`XwenConfig::oneshot_chunk_widths`). Its last forward is
+/// its widest.
+fn oneshot_peak_transient_bytes(
+    arch: crate::config::Arch,
+    wide: Option<crate::hub::WidePrefillChunk>,
+    pinned: Option<usize>,
+    len: usize,
+) -> u64 {
+    let mut pos = 0usize;
+    let mut peak = 0u64;
+    for chunk in arch.oneshot_chunk_widths(wide, pinned, len) {
+        pos += chunk;
+        peak = peak.max(crate::memory::prefill_transient_bytes(chunk, pos));
+    }
+    peak
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `(pos, rows)` of every [`XwenModel::forward`] on this thread while a
+    /// test has it switched on.
+    pub(crate) static FORWARD_LOG: std::cell::RefCell<Option<Vec<(usize, usize)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn peak_prefill_transient_bytes(
     arch: crate::config::Arch,
     wide: Option<crate::hub::WidePrefillChunk>,
@@ -2559,6 +2619,27 @@ mod tests {
         assert_eq!(
             peak_prefill_transient_bytes(Arch::Qwen4Exp, None, 100),
             per * 100 * 100
+        );
+
+        // The one-shot walk does not tier, so past the taper it is wider than
+        // the tiered walk the load prices: four times at the full window, the
+        // same below the first tier boundary.
+        assert_eq!(
+            oneshot_peak_transient_bytes(Arch::Qwen4Exp, None, None, 262_144),
+            per * 2048 * 262_144
+        );
+        assert_eq!(
+            oneshot_peak_transient_bytes(Arch::Qwen4Exp, None, None, 262_144),
+            4 * peak_prefill_transient_bytes(Arch::Qwen4Exp, None, 262_144)
+        );
+        assert_eq!(
+            oneshot_peak_transient_bytes(Arch::Qwen4Exp, None, None, 8192),
+            peak_prefill_transient_bytes(Arch::Qwen4Exp, None, 8192)
+        );
+        // A pinned width is the walk at every position.
+        assert_eq!(
+            oneshot_peak_transient_bytes(Arch::Qwen4Exp, Some(wide), Some(512), 102_400),
+            per * 512 * 102_400
         );
 
         // An architecture that does not taper feeds a constant chunk, so its

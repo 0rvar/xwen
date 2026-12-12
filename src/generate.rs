@@ -1912,6 +1912,7 @@ impl Generator {
             self.model.reset_stack_profile();
         }
 
+        self.model.admit_oneshot_prefill(tokens.len())?;
         // ---- Prefill: feed the prompt in chunks, advancing the absolute pos.
         self.model.set_phase(Phase::Prefill);
         let prefill_start = Instant::now();
@@ -3611,6 +3612,7 @@ impl Generator {
             model.reset_stack_profile();
         }
 
+        model.admit_oneshot_prefill(tokens.len())?;
         // ---- Prefill: feed the prompt in chunks. After each chunk, fuse the
         // target taps through the drafter's encoder and inject them into the
         // drafter's KV cache at the same absolute positions.
@@ -4112,15 +4114,18 @@ impl Generator {
             ..
         } = self;
         let device = model.device().clone();
+        model.admit_oneshot_prefill(tokens.len())?;
         let mut pos = 0usize;
-        // The checkpoint's own chunk widths, which narrow deep into a long
-        // context, and its drain between chunks there: the head's sync rides
-        // on each chunk's forward and must not widen it.
-        for width in model.prefill_span_chunks(0, tokens.len()) {
+        // The chunks the plain one-shot prefill feeds, so a drafted reply and
+        // a plain one start decoding from the same state at every prompt
+        // length. Deep into a long context the device is drained between
+        // chunks: the head's sync rides on each chunk's forward and must not
+        // widen what is queued beside it.
+        for chunk in model.oneshot_chunks(tokens) {
             if should_stop() {
                 break;
             }
-            let chunk = &tokens[pos..pos + width];
+            let width = chunk.len();
             let input = Tensor::new(chunk, &device)?;
             *last_logits = Some(model.forward(&input, pos)?);
             let head = drafter
@@ -7064,6 +7069,14 @@ mod tests {
         /// device: the qwen4exp fixture reads its PLE table from the GGUF
         /// mapping, which `gguf::open` builds only on Metal.
         fn new(tag: &str) -> Option<Self> {
+            Self::with_context(
+                tag,
+                crate::qwen4exp::tiny_gguf::TinyGeometry::default().context_length,
+            )
+        }
+
+        /// [`Self::new`] with the context length the target's file declares.
+        fn with_context(tag: &str, context_length: usize) -> Option<Self> {
             let device = crate::test_support::metal_or_skip()?;
             use crate::qwen4exp::tiny_gguf::{
                 TinyGeometry, write_tiny_qwen4exp_mtp_sidecar, write_tiny_qwen4exp_peaked,
@@ -7075,6 +7088,7 @@ mod tests {
             let rig = Self { dir, device };
             let geo = TinyGeometry {
                 vocab: TINY_VOCAB,
+                context_length,
                 ..TinyGeometry::default()
             };
             let hot: Vec<usize> = TINY_HOT.iter().map(|&b| b as usize).collect();
@@ -7108,11 +7122,22 @@ mod tests {
         /// head context below the target's puts the head's capacity inside a
         /// reply, and depth 0 makes every round a plain step.
         fn generator_with(&self, drafted: bool, head_ctx: usize, draft_max: usize) -> Generator {
+            self.generator_sized(drafted, TINY_CTX, head_ctx, draft_max)
+        }
+
+        /// [`Self::generator_with`] with the target's context chosen too.
+        fn generator_sized(
+            &self,
+            drafted: bool,
+            target_ctx: usize,
+            head_ctx: usize,
+            draft_max: usize,
+        ) -> Generator {
             let gguf = crate::gguf::open(self.target(), &self.device).unwrap();
             let model = XwenModel::load(
                 crate::checkpoint::CheckpointSource::Gguf(gguf),
                 ExpertRunner::Reference,
-                TINY_CTX,
+                target_ctx,
             )
             .unwrap();
             let tok = LagunaTokenizer::from_file(self.tokenizer()).unwrap();
@@ -7254,13 +7279,13 @@ mod tests {
         }
     }
 
-    /// Run `case` drafted at `margin` and require plain's tokens, stop and
-    /// cache length. Returns the drafted run's speculation stats.
     /// A pause margin under which the controller pauses as soon as it has its
     /// warm-up samples, whatever the rounds cost on this machine: a drafted
     /// round never costs less than a millionth of a plain one.
     const TINY_FORCED_PAUSE: f32 = 1e-6;
 
+    /// Run `case` drafted at `margin` and require plain's tokens, stop and
+    /// cache length. Returns the drafted run's speculation stats.
     fn drafted_matches_plain(
         drafted: &mut Generator,
         case: &TinyCase,
@@ -7456,6 +7481,44 @@ mod tests {
         // covered accepted spans, rollbacks and the head resync after both.
         assert!(total.accepted > 0, "no drafted token was ever accepted");
         assert!(total.rejected() > 0, "no drafted token was ever rejected");
+    }
+
+    /// A drafted one-shot prefill feeds the trunk the chunks the plain one-shot
+    /// prefill feeds, at a prompt long enough that the tiered walk a server
+    /// uses would feed different ones, and the first token decoded from that
+    /// state is plain decode's.
+    #[test]
+    fn a_drafted_one_shot_prefill_feeds_the_plain_chunks_past_the_taper() {
+        use crate::model::FORWARD_LOG;
+        let len = crate::ops::QSA_SPARSE_MIN_KV_DEFAULT + 2 * 2048 + 100;
+        let ctx = len + 64;
+        let Some(rig) = TinyMtpRig::with_context("walk", ctx) else {
+            return;
+        };
+        let prompt: String = (0..len)
+            .map(|i| TINY_HOT[(i * 7 + i / 5) % TINY_HOT.len()] as char)
+            .collect();
+        let run = |drafted: bool| {
+            let mut g = rig.generator_sized(drafted, ctx, ctx, 3);
+            assert_eq!(g.tokenizer().encode(&prompt).unwrap().len(), len);
+            let tiered = g.prefill_span_chunks(0, len);
+            FORWARD_LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+            let mut text = String::new();
+            g.generate(&prompt, 2, &mut |t| text.push_str(t), &mut || false)
+                .unwrap();
+            let log = FORWARD_LOG.with(|log| log.borrow_mut().take().unwrap());
+            let chunks: Vec<(usize, usize)> =
+                log.into_iter().filter(|&(pos, _)| pos < len).collect();
+            (chunks, tiered, text)
+        };
+        let (plain, tiered, plain_text) = run(false);
+        let (drafted, _, drafted_text) = run(true);
+        assert_eq!(plain.iter().map(|c| c.1).sum::<usize>(), len);
+        assert_eq!(drafted, plain, "the drafted prefill fed other chunks");
+        assert_eq!(drafted_text, plain_text);
+        // Not vacuous: at this length the tiered walk is a different one.
+        let plain_widths: Vec<usize> = plain.iter().map(|c| c.1).collect();
+        assert_ne!(plain_widths, tiered);
     }
 
     /// A reply that ends on a stop token ends on it drafted too, at the same
