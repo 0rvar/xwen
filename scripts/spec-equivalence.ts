@@ -58,16 +58,21 @@
 // `verify_rows_are_plain_steps_to_rounding_on_the_real_checkpoint` and its long-text
 // twins in src/qwen4exp/mtp.rs.
 //
-// Sampled mode runs under the exact arm, where it is an exact check of the sampler
-// stream: any difference is a draw too many or too few and never a near tie.
+// Sampled mode runs under the exact arm, where it checks the sampler stream: a
+// difference is almost always a draw too many or too few. Not always: a verified row's
+// probabilities are computed on the host and plain decode's on the device, the two
+// softmaxes are not bitwise equal, and a draw landing within a last place of a
+// cumulative boundary can pick a neighbour. So a sampled divergence prints each run's
+// probability for both picks at the fork: equal rows mean the stream slipped, rows that
+// differ in the last place mean the boundary case.
 //
 // Auto-pause is off in both modes, so the rounds and the coverage are the same on
 // every run; the text would be equal under any pause pattern.
-// Coverage is asserted per checkpoint, over its greedy prompts: rounds that accepted
-// all, some and none of a draft all occurred, and on qwen4-35b, whose attention
-// selects from 2048 tokens on, at least one round ran past that (its third prompt is
-// 3851 tokens for this). --trace records XWEN_PICK_TRACE on both arms and prints the
-// top five at the first differing pick, for reading a failure.
+// Coverage is asserted per checkpoint and per verify arm, over its greedy prompts:
+// rounds that accepted all, some and none of a draft all occurred, and on qwen4-35b,
+// whose attention selects from 2048 tokens on, at least one round ran past that (its
+// third prompt is 3851 tokens for this). Every run records XWEN_PICK_TRACE, and a
+// divergence prints the top five at the first differing pick.
 //
 // Measured 2026-07-29 on the P9 adaptation: see docs/log.md.
 //
@@ -82,7 +87,7 @@
 import { mkdirSync, writeFileSync, statSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { DRAFT_PROMPTS } from "./lib/draft-prompts";
-import { CHECKPOINTS, officialDrafter, officialModel, rejectUnknownFlags, type ModelSize } from "./hf";
+import { CHECKPOINTS, officialDrafter, officialModel, parseModelRef, rejectUnknownFlags, type ModelSize } from "./hf";
 
 const repo = dirname(import.meta.dir);
 const args = process.argv.slice(2);
@@ -92,7 +97,7 @@ const opt = (n: string, d: string) => {
 };
 
 rejectUnknownFlags("spec-equivalence", args, [
-  "models", "modes", "n", "out-dir", "p-min", "presence-penalty", "seed", "temp", "trace",
+  "models", "modes", "n", "out-dir", "p-min", "presence-penalty", "seed", "temp",
 ]);
 // A sweep over official checkpoints by alias: $XWEN_MODEL names one model for
 // the single-model scripts and would be silently ignored here, so say so.
@@ -100,7 +105,22 @@ if (process.env.XWEN_MODEL && !args.includes("--models")) {
   console.error("spec-equivalence: $XWEN_MODEL is set, and this sweep does not read it: pass --models <aliases>, or unset it");
   process.exit(2);
 }
-const models = opt("models", "27b,35b,3.8-27b,qwen4-35b").split(",");
+// Every spelling the binary takes for a checkpoint names one row of the tables
+// below, so the list is canonical aliases from here on.
+const models = opt("models", "27b,35b,3.8-27b,qwen4-35b").split(",").map((name) => {
+  let ref;
+  try {
+    ref = parseModelRef(name);
+  } catch (e) {
+    console.error(`spec-equivalence: --models ${name}: ${(e as Error).message}`);
+    process.exit(2);
+  }
+  if (ref.kind !== "registry") {
+    console.error(`spec-equivalence: --models ${name} is not a registry checkpoint; this sweep runs official checkpoints by name`);
+    process.exit(2);
+  }
+  return ref.size as string;
+});
 // The checkpoints whose attention selects past a token budget, and the budget: their
 // greedy mode gets a prompt longer than it and must run a round there.
 const INDEXER_BUDGET: Record<string, number> = { "qwen4-35b": 2048 };
@@ -229,11 +249,18 @@ function gradeFork(plain: Pick[], draft: Pick[]) {
   const n = Math.min(plain.length, draft.length);
   for (let t = 0; t < n; t++) {
     if (plain[t].pick === draft[t].pick) continue;
-    const mine = plain[t].top.find(([id]) => id === plain[t].pick)?.[1] ?? null;
-    const theirs = plain[t].top.find(([id]) => id === draft[t].pick)?.[1] ?? null;
+    const value = (row: Pick, id: number) => row.top.find(([i]) => i === id)?.[1] ?? null;
+    const mine = value(plain[t], plain[t].pick);
+    const theirs = value(plain[t], draft[t].pick);
     const margin = mine !== null && theirs !== null ? mine - theirs : null;
     const five = (p: Pick) => p.top.slice(0, 5).map(([id, v]) => `${id}:${v === null ? "-inf" : v.toFixed(3)}`).join(" ");
-    return { t, margin, plain: `pick ${plain[t].pick} [${five(plain[t])}]`, draft: `pick ${draft[t].pick} [${five(draft[t])}]` };
+    return {
+      t, margin, mine, theirs,
+      picks: [plain[t].pick, draft[t].pick],
+      draftMine: value(draft[t], plain[t].pick),
+      draftTheirs: value(draft[t], draft[t].pick),
+      plain: `pick ${plain[t].pick} [${five(plain[t])}]`, draft: `pick ${draft[t].pick} [${five(draft[t])}]`,
+    };
   }
   return null;
 }
@@ -336,9 +363,17 @@ const skippedModels: string[] = [];
 
 /// Say how a drafted run differs from the plain one. `fork` is the graded
 /// first differing pick when both runs were traced.
-function printDivergence(tag: string, plain: Run, spec: Run, plainTrace?: string, draftTrace?: string) {
+function printDivergence(tag: string, plain: Run, spec: Run, plainTrace?: string, draftTrace?: string, sampled = false) {
   const fork = plainTrace && draftTrace ? gradeFork(readTrace(plainTrace), readTrace(draftTrace)) : null;
-  if (fork) {
+  if (fork && sampled) {
+    // The traced rows are probabilities here: what each run gave both picks.
+    const p = (v: number | null) => (v === null ? "outside its top 20" : v.toPrecision(9));
+    console.log(`FORK      ${tag}: draw ${fork.t}, plain drew ${fork.picks[0]} and the drafted run ${fork.picks[1]}`);
+    console.log(`  plain's row:   p(${fork.picks[0]}) = ${p(fork.mine)}, p(${fork.picks[1]}) = ${p(fork.theirs)}`);
+    console.log(`  drafted's row: p(${fork.picks[0]}) = ${p(fork.draftMine)}, p(${fork.picks[1]}) = ${p(fork.draftTheirs)}`);
+    console.log(`  plain: ${fork.plain}`);
+    console.log(`  draft: ${fork.draft}`);
+  } else if (fork) {
     const held = fork.margin === null ? "by an unknown margin (the drafted pick is outside its top 20)" : `by ${fork.margin.toFixed(3)}`;
     console.log(`FORK      ${tag}: token ${fork.t}, plain held its pick ${held}`);
     console.log(`  plain: ${fork.plain}`);
@@ -405,23 +440,29 @@ for (const model of models) {
         "Here is a document:\n\n" + readFileSync(LONG_PROMPT_FILE, "utf8") +
         "\n\nSummarize the document above in a few paragraphs.";
     }
-    const shapes = { full: 0, partial: 0, zero: 0, deepest: 0 };
+    // Accept shapes per verify arm: the batch arm's equality is only as wide
+    // as the rounds the batch arm ran.
+    const tally = () => ({ full: 0, partial: 0, zero: 0, deepest: 0 });
+    const shapes = { exact: tally(), batch: tally() };
+    const count = (into: ReturnType<typeof tally>, run: Run) => {
+      into.full += run.full;
+      into.partial += run.partial;
+      into.zero += run.zero;
+      into.deepest = Math.max(into.deepest, run.deepest);
+    };
     for (const [name, prompt] of Object.entries(runPrompts)) {
       const tag = `${model}-${mode}-${name}`;
-      // Greedy runs trace, so a batch arm that parts from plain decode prints
-      // its fork and how firmly plain held the pick, excused or not.
-      const traced = mode === "greedy";
-      const plainTrace = traced ? join(outDir, `${tag}-plain.picks.jsonl`) : undefined;
-      const exactTrace = traced ? join(outDir, `${tag}-draft.picks.jsonl`) : undefined;
-      const batchTrace = traced ? join(outDir, `${tag}-batch.picks.jsonl`) : undefined;
+      // Every run traces its picks, so a run that parts from plain decode
+      // prints its fork: how firmly plain held a greedy pick, and what each
+      // run's row gave the two picks of a sampled one.
+      const plainTrace = join(outDir, `${tag}-plain.picks.jsonl`);
+      const exactTrace = join(outDir, `${tag}-draft.picks.jsonl`);
+      const batchTrace = join(outDir, `${tag}-batch.picks.jsonl`);
       const plain = generate(model, prompt, plainArgs, join(outDir, `${tag}-plain.txt`), plainTrace);
 
       // The exact arm, on every checkpoint and in both modes.
       const spec = generate(model, prompt, specArgs, join(outDir, `${tag}-draft.txt`), exactTrace, EXACT);
-      shapes.full += spec.full;
-      shapes.partial += spec.partial;
-      shapes.zero += spec.zero;
-      shapes.deepest = Math.max(shapes.deepest, spec.deepest);
+      count(shapes.exact, spec);
       comparisons++;
       if (!covered(tag, spec, true)) {
         failures++;
@@ -438,7 +479,7 @@ for (const model of models) {
       } else {
         failures++;
         console.log(`DIVERGED  ${tag}: the exact arm`);
-        const at = printDivergence(tag, plain, spec, plainTrace, exactTrace);
+        const at = printDivergence(tag, plain, spec, plainTrace, exactTrace, mode === "sampled");
         if (mode === "sampled" && at <= 0) {
           console.log(
             "  NOTE: diverging on the very first line under a fixed seed points at the sampler " +
@@ -451,6 +492,7 @@ for (const model of models) {
 
       // The batch arm, the one that ships.
       const batch = generate(model, prompt, specArgs, join(outDir, `${tag}-batch.txt`), batchTrace);
+      count(shapes.batch, batch);
       comparisons++;
       if (!covered(`${tag}-batch`, batch, false)) {
         failures++;
@@ -460,7 +502,7 @@ for (const model of models) {
             `${batch.verifyPositions} verified positions, ${batch.batched} spans batched)`,
         );
       } else {
-        const fork = gradeFork(readTrace(plainTrace!), readTrace(batchTrace!));
+        const fork = gradeFork(readTrace(plainTrace), readTrace(batchTrace));
         const margin = fork?.margin ?? null;
         if (margin !== null && margin < BATCH_BAND) {
           excused++;
@@ -483,20 +525,22 @@ for (const model of models) {
     // shape must have occurred, and where attention selects past a budget, a
     // round past it.
     if (mode === "greedy") {
-      const missing = [
-        shapes.full === 0 ? "a fully accepted draft" : "",
-        shapes.partial === 0 ? "a partly accepted draft" : "",
-        shapes.zero === 0 ? "a fully rejected draft" : "",
-        budget !== undefined && shapes.deepest <= budget ? `a round past ${budget} tokens` : "",
-      ].filter(Boolean);
-      if (missing.length > 0) {
-        console.log(`NO COVERAGE ${model}-greedy: no round with ${missing.join(", ")}`);
-        failures++;
-      } else {
-        console.log(
-          `COVERAGE  ${model}-greedy: ${shapes.full} full, ${shapes.partial} partial, ${shapes.zero} zero ` +
-            `accepts; deepest round ended at position ${shapes.deepest}`,
-        );
+      for (const [arm, seen] of Object.entries(shapes)) {
+        const missing = [
+          seen.full === 0 ? "a fully accepted draft" : "",
+          seen.partial === 0 ? "a partly accepted draft" : "",
+          seen.zero === 0 ? "a fully rejected draft" : "",
+          budget !== undefined && seen.deepest <= budget ? `a round past ${budget} tokens` : "",
+        ].filter(Boolean);
+        if (missing.length > 0) {
+          console.log(`NO COVERAGE ${model}-greedy: the ${arm} arm ran no round with ${missing.join(", ")}`);
+          failures++;
+        } else {
+          console.log(
+            `COVERAGE  ${model}-greedy, ${arm} arm: ${seen.full} full, ${seen.partial} partial, ${seen.zero} zero ` +
+              `accepts; deepest round ended at position ${seen.deepest}`,
+          );
+        }
       }
     }
   }

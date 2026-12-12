@@ -394,16 +394,18 @@ impl SampleControl<'_> {
     }
 }
 
-/// `XWEN_PICK_TRACE=<file>`: append one JSON line per greedy draw, the pick
-/// and the twenty largest logits it was taken from, after the controls.
+/// `XWEN_PICK_TRACE=<file>`: append one JSON line per draw, the pick and the
+/// twenty largest values of the row it was taken from, after the controls:
+/// logits on a greedy draw, probabilities on a sampled one.
 ///
-/// For grading where two greedy runs part ways: a drafted run and a plain one
-/// draw once per committed token in the same order, so line `n` of each trace
-/// is the same position, and the margin the plain run held at the first line
-/// that differs says whether the fork was a near tie
-/// (scripts/spec-equivalence.ts). Greedy only: the values are already on the
-/// host there, so an unset variable costs one check per draw.
-fn trace_greedy_pick(values: &[f32], pick: u32) {
+/// For grading where two runs part ways: a drafted run and a plain one draw
+/// once per committed token in the same order, so line `n` of each trace is
+/// the same position. On a greedy fork the margin the plain run held at the
+/// first line that differs says whether it was a near tie, and on a sampled
+/// one the two rows say whether the runs drew from the same distribution
+/// (scripts/spec-equivalence.ts). The row is already on the host on both
+/// paths, so an unset variable costs one check per draw.
+fn trace_pick(values: &[f32], pick: u32) {
     use std::io::Write;
     static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
         std::sync::OnceLock::new();
@@ -542,7 +544,7 @@ impl Sampler {
                     apply_control(&mut values, ctl)?;
                 }
                 let pick = argmax(&values)?;
-                trace_greedy_pick(&values, pick);
+                trace_pick(&values, pick);
                 return Ok(pick);
             }
             Strategy::TopKThenTopP { k, p, temperature } => (k, p, temperature),
@@ -579,7 +581,9 @@ impl Sampler {
             softmax_in_place(&mut values, temperature);
             values
         };
-        self.draw(&probs, k, top_p)
+        let pick = self.draw(&probs, k, top_p)?;
+        trace_pick(&probs, pick);
+        Ok(pick)
     }
 
     /// Draw from the candidate set, consuming exactly one RNG step.
