@@ -3192,8 +3192,9 @@ impl Generator {
             // The head is asked for the rows this round can write, the owed
             // ones and a full chain, before anything is sized from its
             // context: a head the host will not grow lowers it here, and from
-            // that position on the rounds below are plain ones.
-            head.reserve(n_past + 1 + draft_max)?;
+            // that position on the rounds below are plain ones. A head that
+            // is out of step with the target is not asked: it writes nothing.
+            reserve_in_step(head, backlog.len(), n_past, n_past + 1 + draft_max)?;
             let draft_ctx = head.max_ctx();
             if draft_ctx < configured_draft_ctx {
                 // The head said why it stops short. The horizon line below
@@ -4342,6 +4343,28 @@ fn note_draft_horizon(logged: &mut bool, live: bool, pos: usize, draft_ctx: usiz
     ));
 }
 
+/// Ask a chain head for room up to `upto`, when it is in step with the
+/// target: it holds, with the `owed` rows waiting in a backlog, exactly the
+/// positions before `pos`. Returns whether it is.
+///
+/// A head that is out of step takes no row ([`drafter_span_rows`]), so room
+/// asked for it would be planes it never fills: a head paged in at zero under
+/// a conversation at 64k positions would grow to all of them, wait on the
+/// host for the memory, and on a refusal say that drafting stops there when
+/// it had stopped already.
+fn reserve_in_step<H: ChainHead + ?Sized>(
+    head: &mut H,
+    owed: usize,
+    pos: usize,
+    upto: usize,
+) -> Result<bool> {
+    if head.committed_len() + owed != pos {
+        return Ok(false);
+    }
+    head.reserve(upto)?;
+    Ok(true)
+}
+
 fn drafter_span_rows(committed: usize, draft_ctx: usize, pos: usize, len: usize) -> usize {
     if pos != committed {
         return 0;
@@ -4401,7 +4424,9 @@ fn mtp_sync_capped<H: ChainHead + ?Sized>(
         "mtp sync: {} tokens against {rows_available} hidden rows",
         tokens.len()
     );
-    head.reserve(pos + tokens.len())?;
+    if !reserve_in_step(head, 0, pos, pos + tokens.len())? {
+        return Ok(());
+    }
     let rows = drafter_span_rows(head.committed_len(), head.max_ctx(), pos, tokens.len());
     if rows == 0 {
         return Ok(());
@@ -5389,6 +5414,68 @@ mod tests {
         assert!(!logged);
         note_draft_horizon(&mut logged, false, 8192, 8192);
         assert!(logged);
+    }
+
+    /// A chain head is asked for room only while it is in step with the
+    /// target. One that is behind or ahead takes no row, so it is not grown.
+    #[test]
+    fn a_head_out_of_step_is_not_asked_for_room() {
+        struct Head {
+            committed: usize,
+            asked: Vec<usize>,
+            carry: Tensor,
+        }
+        impl ChainHead for Head {
+            fn committed_len(&self) -> usize {
+                self.committed
+            }
+            fn max_ctx(&self) -> usize {
+                1 << 20
+            }
+            fn reserve(&mut self, upto: usize) -> Result<()> {
+                self.asked.push(upto);
+                Ok(())
+            }
+            fn max_chain_len(&self) -> usize {
+                3
+            }
+            fn carry(&self) -> &Tensor {
+                &self.carry
+            }
+            fn chain_step(
+                &mut self,
+                _: &Tensor,
+                _: &Tensor,
+                _: usize,
+            ) -> Result<crate::drafter::ChainStep> {
+                unreachable!("no chain runs in this test")
+            }
+            fn chain_sync(&mut self, _: &Tensor, _: &Tensor, _: usize) -> Result<()> {
+                unreachable!("no sync runs in this test")
+            }
+            fn draft_rollback(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn take_target_hidden(&self, _: &mut XwenModel) -> Result<Tensor> {
+                unreachable!("no forward runs in this test")
+            }
+        }
+        let mut head = Head {
+            committed: 100,
+            asked: Vec::new(),
+            carry: Tensor::zeros(1, DType::F32, &Device::Cpu).unwrap(),
+        };
+        // In step, with and without rows waiting in the backlog.
+        assert!(reserve_in_step(&mut head, 0, 100, 104).unwrap());
+        assert!(reserve_in_step(&mut head, 5, 105, 109).unwrap());
+        assert_eq!(head.asked, [104, 109]);
+        // Behind the target, as after a page-in that restored no head rows,
+        // and ahead of it, as after a rewind the head did not follow.
+        head.committed = 0;
+        assert!(!reserve_in_step(&mut head, 0, 65_536, 65_540).unwrap());
+        head.committed = 120;
+        assert!(!reserve_in_step(&mut head, 0, 100, 104).unwrap());
+        assert_eq!(head.asked, [104, 109]);
     }
 
     // A drafter is fed a span only when its cache ends exactly where the span
