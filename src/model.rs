@@ -814,9 +814,12 @@ impl XwenModel {
         &self.cfg
     }
 
-    /// Prompt tokens per prefill forward on every surface: the architecture's
-    /// fitted default (`Arch::prefill_chunk_default`) unless `XWEN_PREFILL_CHUNK`
-    /// overrides it.
+    /// The architecture's fitted prefill chunk (`Arch::prefill_chunk_default`)
+    /// unless `XWEN_PREFILL_CHUNK` overrides it. A prefill loop does not read
+    /// this: it asks [`XwenModel::oneshot_chunks`] or
+    /// [`XwenModel::prefill_span_chunks`], which know the checkpoint's wide
+    /// chunk and the context tiering. This is the encoder's width and the
+    /// number the parity tests pin.
     pub fn prefill_chunk(&self) -> usize {
         crate::ops::prefill_chunk_override().unwrap_or(self.cfg.arch.prefill_chunk_default())
     }
@@ -827,7 +830,30 @@ impl XwenModel {
     /// position. A caller that re-chunks a span asks again at each chunk's own
     /// start, so a span that crosses a tier boundary narrows inside itself.
     pub fn prefill_chunk_at(&self, pos: usize) -> usize {
-        crate::ops::prefill_chunk_override().unwrap_or(self.cfg.arch.prefill_chunk_at(pos))
+        crate::ops::prefill_chunk_override().unwrap_or_else(|| self.cfg.prefill_chunk_at(pos))
+    }
+
+    /// A whole prompt split into the chunks a one-shot prefill from position 0
+    /// feeds: the checkpoint's wide chunk while it applies
+    /// ([`crate::hub::Model::wide_prefill_chunk`]), then the architecture's
+    /// fitted width at every position. The one-shot paths do not tier with the
+    /// context, which is what separates this from
+    /// [`XwenModel::prefill_span_chunks`]. A pinned width is used throughout.
+    pub fn oneshot_chunks<'a>(&self, tokens: &'a [u32]) -> Vec<&'a [u32]> {
+        let pinned = crate::ops::prefill_chunk_override();
+        let widths = crate::config::prefill_span_chunks(
+            |pos| pinned.unwrap_or_else(|| self.cfg.prefill_chunk_untiered_at(pos)),
+            0,
+            tokens.len(),
+        );
+        let mut rest = tokens;
+        let mut chunks = Vec::with_capacity(widths.len());
+        for width in widths {
+            let (chunk, tail) = rest.split_at(width);
+            chunks.push(chunk);
+            rest = tail;
+        }
+        chunks
     }
 
     /// The chunk widths a prefill span of `len` tokens starting at `start` is
@@ -2056,7 +2082,7 @@ fn language_peak_bytes(
         + crate::qwen4exp::stack::extra_state_bytes(cfg, max_ctx)
         + swa_ring_bytes(cfg);
     let scratch = if cfg.arch.tapers_prefill_chunk() {
-        peak_prefill_transient_bytes(cfg.arch, max_ctx).max(8 * GIB)
+        peak_prefill_transient_bytes(cfg.arch, cfg.wide_prefill_chunk(), max_ctx).max(8 * GIB)
     } else {
         flint_scratch_bytes(cfg.arch, slots).max(8 * GIB)
     };
@@ -2099,12 +2125,20 @@ fn flint_scratch_bytes(arch: Arch, n_kv: usize) -> u64 {
 /// at a 65,536 window the 2048-wide chunk ending at 51,200 takes 10.1 GB where
 /// the 1024-wide chunk ending at 65,536 takes 6.4. A pinned chunk is used at
 /// every position and makes the last forward the peak after all.
-fn peak_prefill_transient_bytes(arch: crate::config::Arch, max_ctx: usize) -> u64 {
+fn peak_prefill_transient_bytes(
+    arch: crate::config::Arch,
+    wide: Option<crate::hub::WidePrefillChunk>,
+    max_ctx: usize,
+) -> u64 {
     let pinned = crate::ops::prefill_chunk_override();
     let mut pos = 0usize;
     let mut peak = 0u64;
     for chunk in crate::config::prefill_span_chunks(
-        |at| pinned.unwrap_or_else(|| arch.prefill_chunk_at(at)),
+        |at| {
+            pinned.unwrap_or_else(|| {
+                crate::hub::WidePrefillChunk::at(wide, at, arch.prefill_chunk_at(at))
+            })
+        },
         0,
         max_ctx,
     ) {
@@ -2345,25 +2379,40 @@ mod tests {
         use crate::config::Arch;
         let per = crate::memory::TRANSIENT_BYTES_PER_CHUNK_CONTEXT_TOKEN;
 
+        // A checkpoint's wide chunk is priced where it is the widest forward:
+        // its last wide chunk ends at the bound, and past the point where the
+        // tiered walk's own peak overtakes it the estimate is the walk's.
+        let wide = crate::hub::Model::Qwen4_35BA3B
+            .wide_prefill_chunk()
+            .unwrap();
+        assert_eq!(
+            peak_prefill_transient_bytes(Arch::Qwen4Exp, Some(wide), wide.below),
+            per * (wide.width * wide.below) as u64
+        );
+        assert!(
+            peak_prefill_transient_bytes(Arch::Qwen4Exp, Some(wide), 262_144)
+                >= peak_prefill_transient_bytes(Arch::Qwen4Exp, None, 262_144)
+        );
+
         // A 64k window ends inside the 1024 tier, and the 2048-wide chunk that
         // ends at 51,200 is half again larger than anything after it.
         assert_eq!(
-            peak_prefill_transient_bytes(Arch::Qwen4Exp, 65536),
+            peak_prefill_transient_bytes(Arch::Qwen4Exp, None, 65536),
             per * 2048 * 51_200
         );
         // At the default window the floor tier runs long enough to win.
         assert_eq!(
-            peak_prefill_transient_bytes(Arch::Qwen4Exp, 262_144),
+            peak_prefill_transient_bytes(Arch::Qwen4Exp, None, 262_144),
             per * 512 * 262_144
         );
         // A window inside the first tier is one flat walk.
         assert_eq!(
-            peak_prefill_transient_bytes(Arch::Qwen4Exp, 8192),
+            peak_prefill_transient_bytes(Arch::Qwen4Exp, None, 8192),
             per * 2048 * 8192
         );
         // A window shorter than one chunk is that one short forward.
         assert_eq!(
-            peak_prefill_transient_bytes(Arch::Qwen4Exp, 100),
+            peak_prefill_transient_bytes(Arch::Qwen4Exp, None, 100),
             per * 100 * 100
         );
 
@@ -2371,7 +2420,7 @@ mod tests {
         // last forward is its widest — and `language_peak_bytes` does not apply
         // this term to it at all, the 96 bytes being Flash-Next's sparse route.
         assert_eq!(
-            peak_prefill_transient_bytes(Arch::Moe, 262_144),
+            peak_prefill_transient_bytes(Arch::Moe, None, 262_144),
             per * 2048 * 262_144
         );
         assert!(!Arch::Moe.tapers_prefill_chunk());

@@ -175,7 +175,10 @@ impl Arch {
     /// (docs/decisions.md "The prefill chunk is per architecture"): 2048 is +10% prefill over 512 on
     /// Flash-Next and +8% on the 35B-A3B at 3.9k tokens, where the dense 27B
     /// has no expert batch to feed and reads 5-6% SLOWER at 2048, so it keeps
-    /// 512. 4096 loses on both counts. `XWEN_PREFILL_CHUNK` overrides.
+    /// 512. 4096 lost on both counts THEN, under an attention kernel whose mask
+    /// and score tile grew with the chunk squared; one checkpoint takes it
+    /// back on the tensor attention kernel while its cache is short
+    /// ([`crate::hub::Model::wide_prefill_chunk`]). `XWEN_PREFILL_CHUNK` overrides.
     ///
     /// Qwen3-4B takes the dense arm unmeasured, for the reason the dense 27B is
     /// on it: with no experts, a wider chunk buys no expert batch and pays the
@@ -505,6 +508,39 @@ impl XwenConfig {
             return Some(model);
         }
         self.arch.model()
+    }
+
+    /// The wide prefill chunk of the checkpoint this file is, read off the
+    /// file's own metadata: the checkpoint its `general.name` names, else the
+    /// one its architecture and declared vocabulary imply
+    /// ([`crate::hub::Model::wide_prefill_chunk`]). A file's path is not
+    /// consulted, so a copy that names nothing takes what its metadata implies.
+    pub fn wide_prefill_chunk(&self) -> Option<crate::hub::WidePrefillChunk> {
+        crate::hub::Model::identify(self.arch, self.general_name.as_deref(), None)
+            .or_else(|| self.assumed_model())
+            .and_then(crate::hub::Model::wide_prefill_chunk)
+    }
+
+    /// The prefill chunk for a forward that starts at absolute position `pos`
+    /// on this file: its checkpoint's wide chunk while that applies, else the
+    /// architecture's context tiering ([`Arch::prefill_chunk_at`]).
+    pub fn prefill_chunk_at(&self, pos: usize) -> usize {
+        crate::hub::WidePrefillChunk::at(
+            self.wide_prefill_chunk(),
+            pos,
+            self.arch.prefill_chunk_at(pos),
+        )
+    }
+
+    /// The same for the one-shot paths, which do not tier: the checkpoint's
+    /// wide chunk while that applies, else the architecture's fitted width at
+    /// every position ([`Arch::prefill_chunk_default`]).
+    pub fn prefill_chunk_untiered_at(&self, pos: usize) -> usize {
+        crate::hub::WidePrefillChunk::at(
+            self.wide_prefill_chunk(),
+            pos,
+            self.arch.prefill_chunk_default(),
+        )
     }
 
     /// The longest context this file runs at: what it was converted with,
@@ -1839,6 +1875,71 @@ mod tests {
             }
         }
         XwenConfig::from_gguf(&content(metadata)).unwrap()
+    }
+
+    /// The wide prefill chunk follows the checkpoint the FILE is, read off its
+    /// own metadata: Qwen4-35B-A3B by name or by declared vocabulary, and
+    /// never Flash-Next, which shares the architecture. A span on the wide
+    /// file runs 4096 to the bound and the architecture's widths after it, on
+    /// the tiered walk and on the one-shot walk alike.
+    #[test]
+    fn the_wide_prefill_chunk_follows_the_file_and_not_the_architecture() {
+        use crate::hub::Model;
+        let wide = Model::Qwen4_35BA3B.wide_prefill_chunk();
+        assert!(wide.is_some());
+        assert_eq!(
+            qwen4exp_named("Qwen4-35B-A3B", Some("qwen4")).wide_prefill_chunk(),
+            wide
+        );
+        assert_eq!(
+            qwen4exp_named("Somebody's finetune", Some("qwen4")).wide_prefill_chunk(),
+            wide
+        );
+        for (name, pre) in [
+            ("Qwen3.8-Flash-Next", Some("qwen35")),
+            ("Somebody's finetune", Some("qwen35")),
+            ("Somebody's finetune", None),
+        ] {
+            let cfg = qwen4exp_named(name, pre);
+            assert_eq!(cfg.wide_prefill_chunk(), None, "{name} {pre:?}");
+            for pos in [0usize, 4096, 49_152, 49_153, 131_072] {
+                assert_eq!(
+                    cfg.prefill_chunk_at(pos),
+                    Arch::Qwen4Exp.prefill_chunk_at(pos)
+                );
+                assert_eq!(cfg.prefill_chunk_untiered_at(pos), 2048);
+            }
+        }
+        for arch in [Arch::Dense, Arch::Moe, Arch::Flint] {
+            let cfg = named(arch, None);
+            assert_eq!(cfg.wide_prefill_chunk(), None, "{arch:?}");
+            assert_eq!(cfg.prefill_chunk_at(0), arch.prefill_chunk_default());
+            assert_eq!(
+                cfg.prefill_chunk_untiered_at(0),
+                arch.prefill_chunk_default()
+            );
+        }
+
+        let cfg = qwen4exp_named("Qwen4-35B-A3B", Some("qwen4"));
+        let below = wide.unwrap().below;
+        // A span that crosses the bound: wide chunks while one still fits
+        // under it, then 2048.
+        let widths =
+            prefill_span_chunks(|pos| cfg.prefill_chunk_at(pos), below - 8192, 8192 + 4096);
+        assert_eq!(widths, vec![4096, 4096, 2048, 2048]);
+        // A span that starts where a wide chunk no longer fits is the
+        // architecture's from its first chunk.
+        let widths = prefill_span_chunks(|pos| cfg.prefill_chunk_at(pos), below - 4095, 4096);
+        assert_eq!(widths, vec![2048, 2048]);
+        // Past the bound the tiered walk tapers as the architecture does and
+        // the one-shot walk holds 2048.
+        assert_eq!(cfg.prefill_chunk_at(65_536), 1024);
+        assert_eq!(cfg.prefill_chunk_untiered_at(65_536), 2048);
+        // A short prompt is one chunk.
+        assert_eq!(
+            prefill_span_chunks(|pos| cfg.prefill_chunk_at(pos), 0, 3851),
+            vec![3851]
+        );
     }
 
     /// Two checkpoints share the qwen4exp graph and differ in vocabulary, and

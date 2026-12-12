@@ -940,12 +940,13 @@ fn run_ppl(
     let mut per_chunk_means: Vec<f64> = Vec::new();
     let mut nonfinite: u64 = 0;
     let mut pos = 0usize;
-    // The real prefill chunk (`XwenModel::prefill_chunk`), so the fused side
-    // exercises the mm_id prefill kernel at the shape the generate path runs
+    // The real prefill chunks (`XwenModel::oneshot_chunks`), so the fused side
+    // exercises the mm_id prefill kernel at the shapes the generate path runs
     // (and `>= MM_ID_MIN_SEQ`, so the mm_id path is active); `XWEN_PREFILL_CHUNK`
     // moves both together.
-    let ppl_chunk = model.prefill_chunk();
-    for chunk in tokens.chunks(ppl_chunk) {
+    let chunks = model.oneshot_chunks(&tokens[..]);
+    let ppl_chunk = chunks.iter().map(|c| c.len()).max().unwrap_or(0);
+    for chunk in chunks {
         let input = Tensor::new(chunk, device)?;
         let chunk_logits = model.forward_all_logits(&input, pos)?; // [chunk, vocab]
         let host = chunk_logits
@@ -1290,13 +1291,15 @@ fn run_all_positions(
             .with_context(|| format!("creating {}", f32_path.display()))?,
     );
 
-    let chunk = model.prefill_chunk();
+    // The generate path's own chunks; the sidecar records the widest.
+    let chunks = model.oneshot_chunks(&tokens[..]);
+    let chunk = chunks.iter().map(|c| c.len()).max().unwrap_or(0);
     let mut argmax: Vec<u32> = Vec::with_capacity(n_tokens);
     let mut last_row: Vec<f32> = Vec::new();
     let mut nonfinite: u64 = 0;
     let mut pos = 0usize;
     let started = std::time::Instant::now();
-    for c in tokens.chunks(chunk) {
+    for c in chunks {
         let input = Tensor::new(c, device)?;
         let logits = model.forward_all_logits(&input, pos)?; // [chunk, vocab]
         let host = logits.to_dtype(DType::F32)?.to_device(&Device::Cpu)?;

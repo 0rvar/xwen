@@ -923,6 +923,28 @@ const FLINT: Checkpoint = Checkpoint {
     format: Format::Gguf,
 };
 
+/// A checkpoint's wide prefill chunk ([`Model::wide_prefill_chunk`]): `width`
+/// tokens per forward for as long as the forward's LAST row stays at or below
+/// cache position `below`, and the architecture's own width after that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WidePrefillChunk {
+    pub width: usize,
+    pub below: usize,
+}
+
+impl WidePrefillChunk {
+    /// The width of a forward that starts at `pos`, given what the
+    /// architecture would take there (`narrow`). Never narrower than `narrow`,
+    /// and non-increasing in `pos` wherever `narrow` is, so a span that
+    /// re-asks at each chunk's start never widens mid-prompt.
+    pub fn at(wide: Option<Self>, pos: usize, narrow: usize) -> usize {
+        match wide {
+            Some(wide) if pos.saturating_add(wide.width) <= wide.below => wide.width.max(narrow),
+            _ => narrow,
+        }
+    }
+}
+
 impl Model {
     const fn checkpoint(self) -> &'static Checkpoint {
         match self {
@@ -1058,6 +1080,32 @@ impl Model {
         [Model::Qwen38FlashNext, Model::Qwen4_35BA3B]
             .into_iter()
             .find(|model| model.vocab_family() == family)
+    }
+
+    /// A prefill chunk wider than the architecture's fitted one, taken while
+    /// the cache is short. `None` on every checkpoint but Qwen4-35B-A3B, which
+    /// keeps the architecture's width and tiering exactly.
+    ///
+    /// Per checkpoint and not per architecture because the two `qwen4exp`
+    /// files do not have the same room: Flash-Next holds 93 GB of weights
+    /// resident against a 107.5 GiB working set and keeps its 2048, where
+    /// Qwen4-35B-A3B holds 34.9 GB. Measured 2026-12-11 on Qwen4-35B-A3B
+    /// (decisions.md "The prefill chunk is per architecture"): 4096 against
+    /// 2048 is +7.0% prefill at 3851 tokens with bit-identical logits, the win
+    /// coming from fuller routed-expert tiles and fuller launches of the small
+    /// gemms. The bound is measured too: a 16,415-token prompt is +6.7% with
+    /// the wide chunk under 16,384 (half of it from each 8k), and widening the
+    /// 16k-to-32k stretch of a 32k prompt as well reads -0.3 to -1.7%, so past
+    /// 16,384 the architecture's width stands. The peak footprint moves from
+    /// 11.7 to 13.9 GB.
+    pub fn wide_prefill_chunk(self) -> Option<WidePrefillChunk> {
+        match self {
+            Model::Qwen4_35BA3B => Some(WidePrefillChunk {
+                width: 4096,
+                below: 16_384,
+            }),
+            _ => None,
+        }
     }
 
     /// The longest context this build will run the checkpoint at, which is its
@@ -3262,6 +3310,84 @@ mod tests {
         assert!(
             Model::Qwen3827B.draft_kv_bytes_per_token() < Model::Qwen27B.draft_kv_bytes_per_token()
         );
+    }
+
+    /// One checkpoint takes a wide prefill chunk and every other one keeps its
+    /// architecture's width and tiering at every position, Flash-Next
+    /// included: it shares Qwen4-35B-A3B's architecture and not its headroom.
+    #[test]
+    fn only_qwen4_35b_takes_a_wide_prefill_chunk() {
+        let positions = [
+            0usize, 1, 2048, 4096, 8192, 16_384, 32_768, 49_152, 49_153, 65_536, 98_305, 262_144,
+        ];
+        for model in MODELS {
+            if model == Model::Qwen4_35BA3B {
+                continue;
+            }
+            assert_eq!(model.wide_prefill_chunk(), None, "{model}");
+            let arch = model.arch();
+            for pos in positions {
+                assert_eq!(
+                    WidePrefillChunk::at(
+                        model.wide_prefill_chunk(),
+                        pos,
+                        arch.prefill_chunk_at(pos)
+                    ),
+                    arch.prefill_chunk_at(pos),
+                    "{model} at {pos}"
+                );
+            }
+        }
+        // Flash-Next by name, because it is the one that could inherit the
+        // width through the shared architecture: 2048 to the sparse gate, then
+        // the taper.
+        let flash = Model::Qwen38FlashNext;
+        let at = |pos| {
+            WidePrefillChunk::at(
+                flash.wide_prefill_chunk(),
+                pos,
+                flash.arch().prefill_chunk_at(pos),
+            )
+        };
+        assert_eq!(
+            [at(0), at(49_152), at(49_153), at(98_305)],
+            [2048, 2048, 1024, 512]
+        );
+
+        let wide = Model::Qwen4_35BA3B.wide_prefill_chunk().unwrap();
+        assert_eq!(
+            wide,
+            WidePrefillChunk {
+                width: 4096,
+                below: 16_384
+            }
+        );
+        let arch = Model::Qwen4_35BA3B.arch();
+        let at = |pos| WidePrefillChunk::at(Some(wide), pos, arch.prefill_chunk_at(pos));
+        // Wide while the forward's last row stays inside the bound, and the
+        // architecture's own answer from the first forward that would cross it.
+        assert_eq!(at(0), 4096);
+        assert_eq!(at(wide.below - 4096), 4096);
+        assert_eq!(at(wide.below - 4095), 2048);
+        for pos in positions.into_iter().filter(|&pos| pos + 4096 > wide.below) {
+            assert_eq!(at(pos), arch.prefill_chunk_at(pos), "at {pos}");
+        }
+        // The bound sits below the first taper boundary, so the width goes
+        // 4096, 2048, 1024, 512 and never back up.
+        assert!(wide.below <= crate::ops::QSA_SPARSE_MIN_KV_DEFAULT);
+        let mut previous = at(0);
+        for pos in (0..300_000).step_by(512) {
+            assert!(at(pos) <= previous, "chunk widened at {pos}");
+            previous = at(pos);
+        }
+        // No wide chunk leaves the narrow width alone, and a wide chunk
+        // narrower than the architecture's never narrows it.
+        assert_eq!(WidePrefillChunk::at(None, 0, 2048), 2048);
+        let thin = WidePrefillChunk {
+            width: 1024,
+            below: 8192,
+        };
+        assert_eq!(WidePrefillChunk::at(Some(thin), 0, 2048), 2048);
     }
 
     /// Everything speculation needs travels together, so a checkpoint either
