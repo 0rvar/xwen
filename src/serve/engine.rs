@@ -869,7 +869,10 @@ fn attach_drafter(
     logger: &ServeLogger,
 ) -> Result<()> {
     let started = Instant::now();
-    let draft_ctx = settings.draft_ctx.min(max_ctx);
+    let draft_ctx = settings
+        .draft_ctx
+        .unwrap_or(size.model.draft_ctx_default())
+        .min(max_ctx);
     // Classified through the same reader startup preflights with, so the two
     // cannot disagree about what a file is.
     let target = generator.model_config().clone();

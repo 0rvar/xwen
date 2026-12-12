@@ -1809,6 +1809,26 @@ impl Model {
         }
     }
 
+    /// How many positions this checkpoint's drafter is given when nothing says
+    /// (`--draft-ctx`, the serve config's `draft.ctx`), which is also how far
+    /// into a conversation speculation stays active.
+    ///
+    /// The two block and chain drafters of the 3.6 and 3.8 files keep the shared
+    /// 8192: their proposal quality falls with depth and their planes are
+    /// imaged per cache slot. The Qwen4 head is a trunk-flavour layer with the
+    /// trunk's own indexer, so its default is the checkpoint's whole usable
+    /// context and drafting never stops silently partway into a conversation.
+    /// That costs 896 bytes a position up front (the indexer's raw and block
+    /// keys, 640, and the rope table, 256), 0.23 GB at 262,144; the head's K and
+    /// V, 2048 bytes a position, grow with the conversation and reach 0.54 GB
+    /// only at the full context. The caller caps it at the target's context.
+    pub fn draft_ctx_default(self) -> usize {
+        match self.drafter_kind() {
+            Some(DrafterKind::Qwen4Mtp) => self.usable_context(),
+            Some(DrafterKind::Dflash | DrafterKind::Mtp) | None => crate::dflash::DEFAULT_DRAFT_CTX,
+        }
+    }
+
     /// The drafting confidence floor (`--draft-p-min`) this checkpoint decodes
     /// fastest at: a round stops proposing at the first drafter token whose
     /// full-vocab probability falls below it, so a higher floor drafts shorter

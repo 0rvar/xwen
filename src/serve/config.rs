@@ -635,9 +635,11 @@ pub struct ServeSettings {
     /// names. An explicit value pins one floor for every checkpoint.
     pub draft_p_min: Option<f32>,
     pub draft_pause_margin: f32,
-    /// Positions the drafter's cache is sized for, at least 1. Also how far into a
+    /// Positions the drafter's cache is sized for, at least 1, or `None` for
+    /// the checkpoint's own default (`Model::draft_ctx_default`), which is only
+    /// known when the engine attaches the drafter. Also how far into a
     /// conversation speculation stays active.
-    pub draft_ctx: usize,
+    pub draft_ctx: Option<usize>,
     /// Denoising steps the images route renders at when a request names no
     /// count of its own, or `None` for the pipeline's own default
     /// ([`crate::zimage::pipeline::DEFAULT_STEPS`]). A request's `steps` /
@@ -1138,12 +1140,11 @@ pub fn resolve(
             origin,
             &mut warnings,
         ),
-        draft_ctx: pick(
+        draft_ctx: pick_opt(
             "draft-ctx",
             "draft.ctx",
             cli.draft_ctx,
             file.draft.ctx,
-            DEFAULT_DRAFT_CTX,
             origin,
             &mut warnings,
         ),
@@ -1206,7 +1207,7 @@ pub fn resolve(
     // announced at startup, and then never actually happens. Refused rather than warned
     // about, so "speculating over the first N positions" is never a lie.
     ensure!(
-        settings.draft_ctx >= 1,
+        settings.draft_ctx.is_none_or(|ctx| ctx >= 1),
         "draft_ctx must be at least 1 (it sizes the drafter's KV cache, so zero \
          positions is speculation that can never run)"
     );
@@ -1784,8 +1785,9 @@ pause_margin = {draft_pause_margin}
 # {draft_kib_per_token} KiB per token: about {draft_ctx_gb:.1} GB at {draft_ctx}, and that again for every warm
 # conversation that has an image (see cache.slots above), where inheriting the
 # target's context would spend several times as much on positions speculation
-# rarely reaches.
-ctx = {draft_ctx}
+# rarely reaches. Absent means the checkpoint's own default: {draft_ctx}, and the
+# whole usable context on Qwen4-35B-A3B, whose head images no planes.
+# ctx = {draft_ctx}
 
 [image]
 # Denoising steps POST /v1/images/generations renders at when a request names
@@ -1938,7 +1940,7 @@ mod tests {
         assert_eq!(s.draft_max, None);
         assert_eq!(s.draft_p_min, None);
         assert_eq!(s.draft_pause_margin, DEFAULT_DRAFT_PAUSE_MARGIN);
-        assert_eq!(s.draft_ctx, DEFAULT_DRAFT_CTX);
+        assert_eq!(s.draft_ctx, None);
         // Unresolved too: absent means the image pipeline's own step count, and
         // that number belongs to the pipeline rather than to the server.
         assert_eq!(s.image_steps, None);
@@ -2070,7 +2072,7 @@ mod tests {
         assert_eq!(from_file.draft_max, Some(8));
         assert_eq!(from_file.draft_p_min, Some(0.25));
         assert_eq!(from_file.draft_pause_margin, 0.0);
-        assert_eq!(from_file.draft_ctx, 12288);
+        assert_eq!(from_file.draft_ctx, Some(12288));
         assert!(warnings.is_empty());
 
         let cli = CliOverrides {
@@ -2089,7 +2091,7 @@ mod tests {
         assert_eq!(merged.draft_max, Some(4));
         assert_eq!(merged.draft_p_min, Some(0.75));
         assert_eq!(merged.draft_pause_margin, 2.0);
-        assert_eq!(merged.draft_ctx, 4096);
+        assert_eq!(merged.draft_ctx, Some(4096));
         assert_eq!(
             warnings,
             vec![
@@ -2244,7 +2246,7 @@ mod tests {
             ..model_only()
         };
         let (settings, _) = resolve(&ServeToml::default(), None, &cli).unwrap();
-        assert_eq!(settings.draft_ctx, 1);
+        assert_eq!(settings.draft_ctx, Some(1));
     }
 
     /// The other drafter knobs are range-checked for the same reason `draft_ctx` is: each
@@ -3032,5 +3034,7 @@ mod tests {
         assert_eq!(parsed.disk_cache, Some(DEFAULT_DISK_CACHE));
         // The image step count is the same case: absent means the pipeline's own.
         assert_eq!(parsed.image.steps, None);
+        // And the drafter's context: absent means the checkpoint's own default.
+        assert_eq!(parsed.draft.ctx, None);
     }
 }

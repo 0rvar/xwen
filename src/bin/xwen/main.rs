@@ -319,9 +319,11 @@ struct DraftArgs {
     /// which is also the drafting depth limit: past this many tokens of
     /// context, decode continues plain. The drafter forward's cost grows
     /// linearly with depth while its proposal quality collapses, so beyond
-    /// the default drafting is a pure loss on every text.
-    #[arg(long, value_name = "TOKENS", default_value_t = xwen::dflash::DEFAULT_DRAFT_CTX)]
-    draft_ctx: usize,
+    /// the default drafting is a pure loss on every text. Default: 8192, and
+    /// the checkpoint's whole usable context on Qwen4-35B-A3B, whose head is a
+    /// trunk layer and costs 896 bytes a position up front.
+    #[arg(long, value_name = "TOKENS")]
+    draft_ctx: Option<usize>,
 }
 
 impl DraftArgs {
@@ -864,7 +866,9 @@ struct ServeArgs {
     /// 35B-A3B — about 0.4 GB at the default 8192 — against f16 at 4 KiB on the
     /// 3.8's single-layer MTP head, an order of magnitude less. And that again
     /// per warm conversation, since each cache slot images its own drafter
-    /// planes (see --cache-slots).
+    /// planes (see --cache-slots). Default: 8192, and the whole usable context
+    /// on Qwen4-35B-A3B, whose head images no planes and costs 896 bytes a
+    /// position up front.
     #[arg(long)]
     draft_ctx: Option<usize>,
     /// Denoising steps `POST /v1/images/generations` renders at when a request
@@ -1764,7 +1768,10 @@ fn build_generator(
         // serve engine applies. Sizing it at the target's max_ctx would buy
         // 4-48 KiB/token of cache for depths where drafting never pays (and
         // OOMs outright at 262k alongside the 68 GB target).
-        let draft_ctx = draft.draft_ctx.min(max_ctx);
+        let draft_ctx = draft
+            .draft_ctx
+            .unwrap_or(size.draft_ctx_default())
+            .min(max_ctx);
         let drafter = load_drafter(&dgguf, &generator, runner, &device, draft_ctx)
             .with_context(|| format!("loading the drafter {}", path.display()))?;
         generator.attach_drafter(drafter, draft.params(size))?;
