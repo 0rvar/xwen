@@ -325,6 +325,18 @@ impl SpecStats {
         }
     }
 
+    /// What the sync ahead of a drafted round costs that round, in
+    /// milliseconds: its time, less what the plain steps that owed its rows
+    /// were already charged ([`Self::sync_ms_per_row`] each).
+    ///
+    /// A sync of one row is the usual case while drafting is active, one plain
+    /// step or empty draft leaving one row owing, and a launch for one row is
+    /// several batched rows' worth. Charged to nobody, it would make the
+    /// drafted rounds look cheaper than they are.
+    fn lead_sync_charge(&self, ms: f64, rows: usize) -> f64 {
+        (ms - rows as f64 * self.sync_ms_per_row()).max(0.0)
+    }
+
     /// Fraction of proposed drafts the target accepted (0.0 if none proposed).
     pub fn acceptance_rate(&self) -> f64 {
         if self.drafted > 0 {
@@ -3128,8 +3140,14 @@ impl Generator {
             // no further row: nothing would flush it before the loop ends.
             // Either way the sync is drained and timed here, ahead of the
             // round's own timer, so no round's draft or verify time carries it.
+            // The pause controller is charged for it below: a round that is
+            // about to draft is why the head is read now.
+            let mut lead_sync_ms = 0.0;
             if drafter_ran || !spec_live {
-                backlog.flush_timed(model, head, &device, &mut stats)?;
+                let (ms, rows) = backlog.flush_timed(model, head, &device, &mut stats)?;
+                if drafter_ran {
+                    lead_sync_ms = stats.lead_sync_charge(ms, rows);
+                }
             }
             let round_start = Instant::now();
 
@@ -3358,7 +3376,16 @@ impl Generator {
                 } else {
                     0.0
                 };
-                pause.record(round_kind, round_ms + owed_ms, draft_ms, retained, ran_spec);
+                // The sync a drafted round opened with is drafting cost: it
+                // joins the round and its draft share, so the speculative
+                // ledger carries it and the plain comparator never does.
+                pause.record(
+                    round_kind,
+                    round_ms + owed_ms + lead_sync_ms,
+                    draft_ms + lead_sync_ms,
+                    retained,
+                    ran_spec,
+                );
                 if round_kind == RoundKind::PausedPlain
                     || (round_kind == RoundKind::Probe && !ran_spec)
                 {
@@ -4391,22 +4418,24 @@ impl SyncBacklog {
 
     /// [`SyncBacklog::flush`], drained and timed on its own into `stats`. The
     /// caller has nothing of its own in flight on the device, so the time is
-    /// the sync's alone.
+    /// the sync's alone. Answers with that time in milliseconds and the rows
+    /// it wrote, both zero when nothing was owed.
     fn flush_timed<H: ChainHead + ?Sized>(
         &mut self,
         model: &XwenModel,
         head: &mut H,
         device: &Device,
         stats: &mut SpecStats,
-    ) -> Result<()> {
+    ) -> Result<(f64, usize)> {
         if self.tokens.is_empty() {
-            return Ok(());
+            return Ok((0.0, 0));
         }
         let started = Instant::now();
         let rows = self.flush(model, head)?;
         device.synchronize()?;
-        stats.note_sync(started.elapsed().as_secs_f64() * 1000.0, rows);
-        Ok(())
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        stats.note_sync(ms, rows);
+        Ok((ms, rows))
     }
 
     /// [`SyncBacklog::flush`] with the sync as a parameter: the tokens owed,
@@ -5155,6 +5184,10 @@ mod tests {
         assert_eq!(s.full_accept_tokens, 4);
         // A plain step is charged a batched row, never a one-row launch.
         assert_eq!(s.sync_ms_per_row(), 0.0);
+        // The drafted round a sync opens is charged the sync, less what the
+        // plain steps that owed its rows already carried: all of it before any
+        // batch has priced a row.
+        assert_eq!(s.lead_sync_charge(0.8, 1), 0.8);
         s.note_sync(0.8, 1);
         assert_eq!(s.sync_ms_per_row(), 0.0);
         s.note_sync(4.0, 32);
@@ -5162,6 +5195,11 @@ mod tests {
         s.note_sync(1.0, 8);
         assert_eq!(s.sync_ms_per_row(), 5.0 / 40.0);
         assert_eq!((s.sync_rows, s.sync_ms), (42, 0.8 + 4.0 + 0.9 + 1.0));
+        // A one-row launch leaves most of its cost with the drafted round, and
+        // a batch its rows already paid for leaves nothing.
+        assert_eq!(s.lead_sync_charge(0.9, 1), 0.9 - 0.125);
+        assert_eq!(s.lead_sync_charge(1.0, 8), 0.0);
+        assert_eq!(s.lead_sync_charge(0.5, 8), 0.0);
         // The accept shapes: all, some and none of a draft, and no draft.
         s.note_accept_shape(3, 3, 4, 100);
         s.note_accept_shape(1, 3, 2, 2100);
