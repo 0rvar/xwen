@@ -2226,6 +2226,14 @@ fn main() -> Result<()> {
                         spec.zero_accept_rounds,
                         spec.deepest_spec_pos,
                     );
+                    if spec.sync_rows > 0 {
+                        eprintln!(
+                            "         head sync: {} rows in {:.1}ms ({:.2}ms/row), outside the rounds",
+                            spec.sync_rows,
+                            spec.sync_ms,
+                            spec.sync_ms / spec.sync_rows as f64,
+                        );
+                    }
                 }
             }
             Ok(())

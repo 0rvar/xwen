@@ -258,6 +258,10 @@ pub struct SpecStats {
     /// The furthest cache length a speculative round left behind, 0 when none
     /// ran: how deep into the context a verify span and its rollback reached.
     pub deepest_spec_pos: usize,
+    /// Wall time of the chain head's deferred syncs, each drained and timed on
+    /// its own, and the rows they wrote. Outside every round's time.
+    pub sync_ms: f64,
+    pub sync_rows: usize,
 }
 
 impl SpecStats {
@@ -274,6 +278,23 @@ impl SpecStats {
             _ => {}
         }
         self.deepest_spec_pos = self.deepest_spec_pos.max(cache_len);
+    }
+
+    /// Record one deferred head sync of `rows` rows that took `ms`.
+    fn note_sync(&mut self, ms: f64, rows: usize) {
+        self.sync_ms += ms;
+        self.sync_rows += rows;
+    }
+
+    /// What one owed head row has cost so far in this reply, in milliseconds:
+    /// the deferred syncs' time over the rows they wrote, and zero until the
+    /// first one has run.
+    fn sync_ms_per_row(&self) -> f64 {
+        if self.sync_rows == 0 {
+            0.0
+        } else {
+            self.sync_ms / self.sync_rows as f64
+        }
     }
 
     /// Fraction of proposed drafts the target accepted (0.0 if none proposed).
@@ -3054,20 +3075,25 @@ impl Generator {
             let want_draft =
                 spec_live && !serial && matches!(round_kind, RoundKind::Spec | RoundKind::Probe);
             let accounted = spec_live && !serial;
+            let n_draft = draft_max
+                .min(target_max_ctx.saturating_sub(n_past + 1))
+                .min(draft_ctx.saturating_sub(n_past + 1));
+            let drafter_ran = want_draft && n_draft > 0;
+            // A chain starts from the head's carry at `n_past - 1`, so whatever
+            // the plain steps since the last chain left owing is synced first,
+            // in one head forward. So is everything owed once the head can take
+            // no further row: nothing would flush it before the loop ends.
+            // Either way the sync is drained and timed here, ahead of the
+            // round's own timer, so no round's draft or verify time carries it.
+            if drafter_ran || !spec_live {
+                backlog.flush_timed(model, head, &device, &mut stats)?;
+            }
             let round_start = Instant::now();
 
             // ---- Draft: chain the head forward from `id_last`, keeping the
             // leading run of steps that cleared the confidence floor.
-            let n_draft = draft_max
-                .min(target_max_ctx.saturating_sub(n_past + 1))
-                .min(draft_ctx.saturating_sub(n_past + 1));
             let mut drafts: Vec<u32> = Vec::new();
-            let drafter_ran = want_draft && n_draft > 0;
             if drafter_ran {
-                // The chain starts from the head's carry at `n_past - 1`, so
-                // whatever the plain steps since the last chain left owing is
-                // synced first, in one head forward.
-                backlog.flush(model, head, n_past)?;
                 stats.draft_rounds += 1;
                 drafts =
                     mtp_draft_chain(model, head, id_last, n_past, n_draft, params.draft_p_min)?;
@@ -3092,6 +3118,7 @@ impl Generator {
             let committed: Vec<u32>;
             let mut verified: Option<(KvCheckpoint, Tensor)> = None;
             let mut matched = 0usize;
+            let mut owes_sync = false;
             if drafts.is_empty() {
                 // No usable draft: a plain single-token decode step, the same
                 // target forward + sampler draw plain decode runs.
@@ -3102,10 +3129,8 @@ impl Generator {
                     // Owed, not synced: nothing reads the head until the next
                     // chain, and a paused stretch of plain steps costs one
                     // batched head forward there instead of one per step.
-                    backlog.push(id_last, hidden);
-                    if backlog.is_full() {
-                        backlog.flush(model, head, n_past + 1)?;
-                    }
+                    backlog.push(n_past, id_last, hidden)?;
+                    owes_sync = true;
                 }
                 let banned = if decoded < min_think && section.in_thinking {
                     &ban_floor
@@ -3280,12 +3305,28 @@ impl Generator {
             );
             stats.note_accept_shape(matched, drafts.len(), n_past);
             if accounted {
-                pause.record(round_kind, round_ms, draft_ms, retained, ran_spec);
+                // A plain step that left a head row owing is charged that row's
+                // share of the batched sync it will go in with, so the plain
+                // comparator carries what keeping the head in step costs, spread
+                // evenly over the steps that owe it and not on whichever round
+                // the flush happens to follow.
+                let owed_ms = if owes_sync {
+                    stats.sync_ms_per_row()
+                } else {
+                    0.0
+                };
+                pause.record(round_kind, round_ms + owed_ms, draft_ms, retained, ran_spec);
                 if round_kind == RoundKind::PausedPlain
                     || (round_kind == RoundKind::Probe && !ran_spec)
                 {
                     stats.paused_rounds += 1;
                 }
+            }
+
+            // A full backlog goes in between rounds, after this round's sample
+            // is recorded and before the next round's timer starts.
+            if backlog.is_full() {
+                backlog.flush_timed(model, head, &device, &mut stats)?;
             }
 
             if grammar.as_ref().is_some_and(|g| g.is_done()) {
@@ -3297,10 +3338,12 @@ impl Generator {
         }
 
         // The head leaves this loop describing every token the target holds,
-        // as every caller outside it assumes (`spec_ready_at`, the prefill
-        // sync, a rewind). An error exit above skips this and leaves the head
-        // short, which the next sync refuses and a reset repairs.
-        backlog.flush(model, head, n_past)?;
+        // up to the head's own capacity, as every caller outside it assumes
+        // (`spec_ready_at`, the prefill sync, a rewind). An error exit above
+        // skips this and leaves the head short of the target; from then on
+        // `drafter_span_rows` reads the two as out of step, so nothing is
+        // synced or drafted until a reset.
+        backlog.flush_timed(model, head, &device, &mut stats)?;
         device.synchronize()?;
         Ok(finish(
             decoded,
@@ -4214,11 +4257,15 @@ fn mtp_sync_capped<H: ChainHead + ?Sized>(
 /// A plain step has no use for the head, and a head sync of one row costs
 /// about as much per row as five do together, so the rows wait here until a
 /// chain is about to read the head and go in as one batched forward. The
-/// backlog is contiguous and ends at the target's cache length, which is what
-/// lets a flush name its start position from where it ends.
+/// backlog is contiguous and remembers the position of its first row, so a
+/// flush names where the rows go whatever the target has done since: the
+/// target runs on past the head's capacity, and a start derived from the
+/// target's length would then point past the head.
 struct SyncBacklog {
     tokens: Vec<u32>,
     hiddens: Vec<Tensor>,
+    /// The position of `tokens[0]`; meaningful while rows are owed.
+    start: usize,
     max: usize,
 }
 
@@ -4239,6 +4286,7 @@ impl SyncBacklog {
         Self {
             tokens: Vec::new(),
             hiddens: Vec::new(),
+            start: 0,
             max,
         }
     }
@@ -4251,49 +4299,85 @@ impl SyncBacklog {
         self.tokens.len() >= self.max
     }
 
-    /// `token` at the position the backlog ends at, with the target's hidden
-    /// there, `[1, width]`.
-    fn push(&mut self, token: u32, hidden: Tensor) {
+    /// `token` at position `pos`, with the target's hidden there,
+    /// `[1, width]`. Rows arrive in position order with no gap.
+    fn push(&mut self, pos: usize, token: u32, hidden: Tensor) -> Result<()> {
+        if self.tokens.is_empty() {
+            self.start = pos;
+        }
+        ensure!(
+            pos == self.start + self.tokens.len(),
+            "mtp sync backlog: a row at position {pos} does not follow {} rows from {}",
+            self.tokens.len(),
+            self.start
+        );
         self.tokens.push(token);
         self.hiddens.push(hidden);
+        Ok(())
     }
 
-    /// Sync everything owed. `end` is the position after the last owed row,
-    /// the target's cache length when the last of them was forwarded.
-    fn flush<H: ChainHead + ?Sized>(
-        &mut self,
-        model: &XwenModel,
-        head: &mut H,
-        end: usize,
-    ) -> Result<()> {
-        self.flush_with(end, |tokens, hiddens, start| {
-            mtp_sync_capped(model, head, tokens, hiddens, start)
+    /// Sync everything owed and return how many rows the head took.
+    ///
+    /// The head must hold exactly the positions before the first owed row,
+    /// and must end holding every owed row that fits under its capacity; a
+    /// head that is anywhere else is an error, never a silent no-op. Rows past
+    /// the capacity are dropped on purpose: the head is full there and drafts
+    /// nothing further.
+    fn flush<H: ChainHead + ?Sized>(&mut self, model: &XwenModel, head: &mut H) -> Result<usize> {
+        self.flush_with(|tokens, hiddens, start| {
+            let before = head.committed_len();
+            ensure!(
+                before == start,
+                "mtp sync backlog: {} rows start at position {start} but the head holds {before}",
+                tokens.len()
+            );
+            let fit = drafter_span_rows(before, head.max_ctx(), start, tokens.len());
+            mtp_sync_capped(model, head, tokens, hiddens, start)?;
+            let after = head.committed_len();
+            ensure!(
+                after == before + fit,
+                "mtp sync backlog: the head went from {before} to {after} positions on {fit} rows"
+            );
+            Ok(fit)
         })
     }
 
-    /// [`SyncBacklog::flush`] with the sync as a parameter: the tokens owed,
-    /// their hiddens as one `[rows, width]` tensor in the same order, and the
-    /// position of the first.
-    fn flush_with(
+    /// [`SyncBacklog::flush`], drained and timed on its own into `stats`. The
+    /// caller has nothing of its own in flight on the device, so the time is
+    /// the sync's alone.
+    fn flush_timed<H: ChainHead + ?Sized>(
         &mut self,
-        end: usize,
-        sync: impl FnOnce(&[u32], &Tensor, usize) -> Result<()>,
+        model: &XwenModel,
+        head: &mut H,
+        device: &Device,
+        stats: &mut SpecStats,
     ) -> Result<()> {
         if self.tokens.is_empty() {
             return Ok(());
         }
-        ensure!(
-            end >= self.tokens.len(),
-            "mtp sync backlog: {} rows cannot end at position {end}",
-            self.tokens.len()
-        );
+        let started = Instant::now();
+        let rows = self.flush(model, head)?;
+        device.synchronize()?;
+        stats.note_sync(started.elapsed().as_secs_f64() * 1000.0, rows);
+        Ok(())
+    }
+
+    /// [`SyncBacklog::flush`] with the sync as a parameter: the tokens owed,
+    /// their hiddens as one `[rows, width]` tensor in the same order, and the
+    /// position of the first. It answers with the rows it wrote.
+    fn flush_with(
+        &mut self,
+        sync: impl FnOnce(&[u32], &Tensor, usize) -> Result<usize>,
+    ) -> Result<usize> {
+        if self.tokens.is_empty() {
+            return Ok(0);
+        }
         let hiddens = if self.hiddens.len() == 1 {
             self.hiddens[0].clone()
         } else {
             Tensor::cat(&self.hiddens, 0)?
         };
-        let start = end - self.tokens.len();
-        let synced = sync(&self.tokens, &hiddens, start);
+        let synced = sync(&self.tokens, &hiddens, self.start);
         // Cleared either way: after a failed sync the rows describe a head
         // that is no longer where they start.
         self.tokens.clear();
@@ -4699,50 +4783,54 @@ mod tests {
         let mut backlog = SyncBacklog {
             tokens: Vec::new(),
             hiddens: Vec::new(),
+            start: 0,
             max: 3,
         };
         // Nothing owed: the sync is not called at all.
-        backlog
-            .flush_with(7, |_, _, _| panic!("an empty backlog synced"))
+        let none = backlog
+            .flush_with(|_, _, _| panic!("an empty backlog synced"))
             .unwrap();
+        assert_eq!(none, 0);
 
         // Plain steps at positions 10, 11 and 12.
         for (i, token) in [40u32, 41, 42].into_iter().enumerate() {
             assert!(!backlog.is_full());
-            backlog.push(token, row(i as f32));
+            backlog.push(10 + i, token, row(i as f32)).unwrap();
         }
         assert!(backlog.is_full());
         assert_eq!(backlog.len(), 3);
         let mut seen = None;
-        backlog
-            .flush_with(13, |tokens, hiddens, start| {
+        let wrote = backlog
+            .flush_with(|tokens, hiddens, start| {
                 seen = Some((tokens.to_vec(), hiddens.to_vec2::<f32>().unwrap(), start));
-                Ok(())
+                Ok(tokens.len())
             })
             .unwrap();
+        assert_eq!(wrote, 3);
         let (tokens, hiddens, start) = seen.expect("the backlog synced");
         assert_eq!(tokens, [40, 41, 42]);
         assert_eq!(hiddens, [[0.0, 0.5], [1.0, 1.5], [2.0, 2.5]]);
         assert_eq!(start, 10);
         assert_eq!(backlog.len(), 0);
 
-        // One row goes through as it is, and a failed sync still clears: the
-        // rows no longer start where the head ends.
-        backlog.push(50, row(9.0));
-        let failed = backlog.flush_with(21, |tokens, hiddens, start| {
+        // The start is the first row's own position, whatever the target has
+        // done since: a flush long after the push still names position 20.
+        backlog.push(20, 50, row(9.0)).unwrap();
+        let failed = backlog.flush_with(|tokens, hiddens, start| {
             assert_eq!(
                 (tokens, hiddens.dims(), start),
                 (&[50u32][..], &[1usize, 2][..], 20)
             );
             anyhow::bail!("the head refused")
         });
+        // A failed sync still clears: the rows no longer start where the head
+        // ends.
         assert!(failed.is_err());
         assert_eq!(backlog.len(), 0);
 
-        // More rows than positions before `end` is a caller's bug, not a sync.
-        backlog.push(60, row(0.0));
-        backlog.push(61, row(0.0));
-        assert!(backlog.flush_with(1, |_, _, _| Ok(())).is_err());
+        // A row that does not follow the one before it is a caller's bug.
+        backlog.push(60, 60, row(0.0)).unwrap();
+        assert!(backlog.push(62, 61, row(0.0)).is_err());
     }
     use std::cell::Cell;
 
@@ -6990,6 +7078,13 @@ mod tests {
         /// drafting three deep with no confidence floor so every chain step is
         /// verified.
         fn generator(&self, drafted: bool) -> Generator {
+            self.generator_with(drafted, TINY_CTX, 3)
+        }
+
+        /// The same with the head's context and the draft depth chosen: a
+        /// head context below the target's puts the head's capacity inside a
+        /// reply, and depth 0 makes every round a plain step.
+        fn generator_with(&self, drafted: bool, head_ctx: usize, draft_max: usize) -> Generator {
             let gguf = crate::gguf::open(self.target(), &self.device).unwrap();
             let model = XwenModel::load(
                 crate::checkpoint::CheckpointSource::Gguf(gguf),
@@ -7014,13 +7109,13 @@ mod tests {
                     g.model_config(),
                     ExpertRunner::Reference,
                     &self.device,
-                    TINY_CTX,
+                    head_ctx,
                 )
                 .unwrap();
                 g.attach_drafter(
                     AttachedDrafter::Qwen4Mtp(head),
                     SpecParams {
-                        draft_max: 3,
+                        draft_max,
                         draft_min: 0,
                         draft_p_min: 0.0,
                         pause_margin: 0.0,
@@ -7089,6 +7184,11 @@ mod tests {
     /// Run `case` from a fresh cache: the plain loop without a drafter, the
     /// speculative one with.
     fn tiny_run(g: &mut Generator, case: &TinyCase) -> TinyRun {
+        tiny_run_until(g, case, usize::MAX)
+    }
+
+    /// [`tiny_run`], cancelled once `stop_after` tokens have been emitted.
+    fn tiny_run_until(g: &mut Generator, case: &TinyCase, stop_after: usize) -> TinyRun {
         g.reset_cache().unwrap();
         g.reset_drafter().unwrap();
         g.set_sampler(case.sampling());
@@ -7103,25 +7203,26 @@ mod tests {
         g.set_grammar(grammar);
         let prompt: Vec<u32> = TINY_PROMPT.iter().map(|&b| u32::from(b)).collect();
         g.prefill_tokens(&prompt, 0).unwrap();
-        let mut ids = Vec::new();
+        let ids = std::cell::RefCell::new(Vec::new());
         let outcome = if g.has_drafter() {
             g.decode_loop_spec(
                 prompt.len(),
                 case.entry,
                 case.max_new,
-                &mut |e| ids.push(e.id()),
-                &mut || false,
+                &mut |e| ids.borrow_mut().push(e.id()),
+                &mut || ids.borrow().len() >= stop_after,
             )
         } else {
             g.decode_loop(
                 prompt.len(),
                 case.entry,
                 case.max_new,
-                &mut |e| ids.push(e.id()),
-                &mut || false,
+                &mut |e| ids.borrow_mut().push(e.id()),
+                &mut || ids.borrow().len() >= stop_after,
             )
         }
         .unwrap();
+        let ids = ids.into_inner();
         TinyRun {
             ids,
             outcome,
@@ -7183,6 +7284,50 @@ mod tests {
         assert_eq!(got.cache_len, plain.cache_len, "{label}: cache length");
         assert_eq!(got.head_len, got.cache_len, "{label}: head length");
         stats
+    }
+
+    /// Plain steps owe the head a row each and the rows go in batched, so the
+    /// loop's exits are where a row could be lost: one short of a full
+    /// backlog, exactly full, one over, a cancel, and the head's own capacity
+    /// arriving mid-reply with rows still owed. The head ends holding every
+    /// position the target holds, up to its capacity, on each.
+    #[test]
+    fn the_head_holds_every_owed_row_when_the_loop_ends() {
+        let Some(rig) = TinyMtpRig::new("owed") else {
+            return;
+        };
+        let prompt = TINY_PROMPT.len();
+        // Every round a plain step, so every token owes a row.
+        let mut all_plain = rig.generator_with(true, TINY_CTX, 0);
+        for owed in [31usize, 32, 33, 65] {
+            // The reply's last token is drawn and never forwarded, so a reply
+            // of `owed + 1` tokens runs `owed` plain steps.
+            let run = tiny_run(&mut all_plain, &TinyCase::greedy("owed", owed + 1));
+            assert_eq!(run.outcome.tokens_out, owed + 1, "{owed} owed rows: tokens");
+            assert_eq!(run.cache_len, prompt + owed, "{owed} owed rows: cache");
+            assert_eq!(run.head_len, run.cache_len, "{owed} owed rows: head");
+            let stats = run.outcome.spec.unwrap();
+            assert_eq!(stats.sync_rows, owed, "{owed} owed rows: rows synced");
+        }
+        // A cancel partway through a backlog.
+        let run = tiny_run_until(&mut all_plain, &TinyCase::greedy("cancel", 64), 20);
+        assert!(run.outcome.cancelled);
+        assert_eq!(run.head_len, run.cache_len, "cancelled: head");
+
+        // The head's capacity ten tokens into the reply: it fills to exactly
+        // its capacity and the target runs on, plain and drafting alike, and
+        // the drafted reply is still plain decode's.
+        let head_ctx = prompt + 10;
+        let case = TinyCase::greedy("horizon", 40);
+        let plain = tiny_run(&mut rig.generator(false), &case);
+        for draft_max in [0usize, 3] {
+            let mut g = rig.generator_with(true, head_ctx, draft_max);
+            let run = tiny_run(&mut g, &case);
+            assert_eq!(run.ids, plain.ids, "depth {draft_max}: tokens");
+            assert_eq!(run.cache_len, plain.cache_len, "depth {draft_max}: cache");
+            assert!(run.cache_len > head_ctx, "the target ran past the head");
+            assert_eq!(run.head_len, head_ctx, "depth {draft_max}: head");
+        }
     }
 
     /// Greedy, sampled, presence-penalized and think-capped replies decode the
