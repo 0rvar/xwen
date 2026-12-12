@@ -17,7 +17,9 @@
 //!   split between stages is the point, not the total.
 //!
 //! Flags exist to attribute the fixed cost to its parts: `--no-checkpoint` runs
-//! the forward UNARMED (no K-snapshot trail built inside the DeltaNet mixers),
+//! the forward UNARMED (no K-snapshot trail built inside the DeltaNet mixers,
+//! and on a `qwen4exp` checkpoint no row-by-row QSA verify route, which opens
+//! only for an armed span of 2 to 8 rows),
 //! `--keep` selects which rollback branch runs, and `--readback lastrow` moves
 //! one row instead of the whole span.
 //!
@@ -81,7 +83,11 @@ struct Args {
     /// layers UNARMED. An armed layer builds the K-snapshot trail inside the
     /// mixer (one state plane per token of the span), so the difference against
     /// a default run is what arming costs inside the forward itself, separate
-    /// from what the checkpoint and rollback cost around it.
+    /// from what the checkpoint and rollback cost around it. On a `qwen4exp`
+    /// checkpoint it also closes the verify row route, which runs the QSA
+    /// layers of an armed span of 2 to 8 rows one row at a time on the
+    /// one-token path: unarmed, every span takes the multi-row route, so the
+    /// difference there includes the attention route as well.
     #[arg(long)]
     no_checkpoint: bool,
     /// Tokens the rollback keeps, i.e. the accepted-draft count a real round

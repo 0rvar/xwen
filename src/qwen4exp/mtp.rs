@@ -1779,7 +1779,10 @@ mod tests {
         }
         for (what, v) in [
             ("head layer alone", median(&mut head_only)),
-            ("lm head, argmax and readback alone", median(&mut lm_only)),
+            (
+                "lm head, device argmax and readback alone (argmax only, no sampler)",
+                median(&mut lm_only),
+            ),
         ] {
             println!(
                 "BENCH chain step, {what}: {v:.3} ms ({:.3} of a plain step)",

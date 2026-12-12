@@ -2234,6 +2234,13 @@ fn main() -> Result<()> {
                             spec.sync_ms / spec.sync_rows as f64,
                         );
                     }
+                    let routes = xwen::ops::verify_span_routes();
+                    if routes != xwen::ops::VerifySpanRoutes::default() {
+                        eprintln!(
+                            "         verify spans: {} on the row route, {} too wide for it, {} with it closed",
+                            routes.rows, routes.wide, routes.closed,
+                        );
+                    }
                 }
             }
             Ok(())

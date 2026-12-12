@@ -645,7 +645,11 @@ pub fn run_stack_hc(
             .qwen4exp
             .as_ref()
             .is_some_and(|parts| parts.armed_for(pos, seq));
-    let verify_rows = verify_rows_route(armed_span, seq, crate::ops::verify_attn_rows());
+    let span_route = verify_span_route(armed_span, seq, verify_attn_open());
+    if let Some(route) = span_route {
+        crate::ops::count_verify_span(route);
+    }
+    let verify_rows = span_route == Some(crate::ops::VerifySpanRoute::Rows);
     let full_mask = if seq > 1 && !verify_rows {
         let parts = model
             .qwen4exp
@@ -761,7 +765,7 @@ pub fn run_stack_hc(
                         block.forward(&xi, cache, pos + i, None, qsa.as_ref())?
                     ));
                 }
-                Tensor::cat(&rows, 0)?
+                stage!(Stage::MixerFullAttn, Tensor::cat(&rows, 0)?)
             }
             Mixer::Full(block) => {
                 if armed_span {
@@ -875,12 +879,47 @@ fn span_is_armed(pending: Option<(usize, usize)>, pos: usize, seq: usize) -> boo
     pending == Some((pos, seq))
 }
 
-/// Whether a forward's QSA layers run row by row on the one-token path: only
-/// an armed span of 2 to [`crate::ops::VERIFY_ATTN_ROWS_MAX`] rows, and only
-/// with the route open. One row is a decode step already, and a longer span
-/// is cheaper per row on the multi-row route.
-fn verify_rows_route(armed_span: bool, seq: usize, open: bool) -> bool {
-    open && armed_span && (2..=crate::ops::VERIFY_ATTN_ROWS_MAX).contains(&seq)
+/// Which route a forward's QSA layers take. Row by row on the one-token path
+/// (`Rows`) is only for an armed span of 2 to
+/// [`crate::ops::VERIFY_ATTN_ROWS_MAX`] rows, and only with the route open.
+/// One row is a decode step already, and a longer span is cheaper per row on
+/// the multi-row route.
+///
+/// The other answers say why a span stays on the multi-row route: `None` for a
+/// forward that is not an armed span of at least two rows, `Wide` for one past
+/// the maximum whatever `open` says, `Closed` for one the closed switch keeps
+/// there, `Rows` for the row route.
+fn verify_span_route(
+    armed_span: bool,
+    seq: usize,
+    open: bool,
+) -> Option<crate::ops::VerifySpanRoute> {
+    use crate::ops::VerifySpanRoute;
+    if !armed_span || seq < 2 {
+        None
+    } else if seq > crate::ops::VERIFY_ATTN_ROWS_MAX {
+        Some(VerifySpanRoute::Wide)
+    } else if !open {
+        Some(VerifySpanRoute::Closed)
+    } else {
+        Some(VerifySpanRoute::Rows)
+    }
+}
+
+/// Whether the row route is open: [`crate::ops::verify_attn_rows`], which a
+/// test can close on its own thread without touching the process environment.
+fn verify_attn_open() -> bool {
+    #[cfg(test)]
+    if CLOSE_VERIFY_ATTN_ROWS.with(std::cell::Cell::get) {
+        return false;
+    }
+    crate::ops::verify_attn_rows()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The calling thread's stand-in for `XWEN_VERIFY_ATTN_CLASSIC`.
+    static CLOSE_VERIFY_ATTN_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -901,12 +940,31 @@ mod tests {
         assert!(!span_is_armed(Some((600, 3)), 601, 3));
         assert!(!span_is_armed(Some((600, 3)), 0, 3));
 
+        use crate::ops::VerifySpanRoute::{Closed, Rows, Wide};
         for seq in 0..=2 * max {
-            let want = (2..=max).contains(&seq);
-            assert_eq!(verify_rows_route(true, seq, true), want, "{seq} rows");
-            // Not armed, or the route closed: never, at any width.
-            assert!(!verify_rows_route(false, seq, true), "{seq} rows unarmed");
-            assert!(!verify_rows_route(true, seq, false), "{seq} rows closed");
+            let (open, closed) = match seq {
+                0 | 1 => (None, None),
+                s if s <= max => (Some(Rows), Some(Closed)),
+                _ => (Some(Wide), Some(Wide)),
+            };
+            assert_eq!(verify_span_route(true, seq, true), open, "{seq} rows");
+            // The closed switch moves only the spans the row route would take.
+            assert_eq!(
+                verify_span_route(true, seq, false),
+                closed,
+                "{seq} rows closed"
+            );
+            // Not armed: no route to count, at any width.
+            assert_eq!(
+                verify_span_route(false, seq, true),
+                None,
+                "{seq} rows unarmed"
+            );
+            assert_eq!(
+                verify_span_route(false, seq, false),
+                None,
+                "{seq} rows unarmed"
+            );
         }
     }
     use crate::checkpoint::CheckpointSource;
@@ -972,17 +1030,41 @@ mod tests {
         device: &Device,
         max_ctx: usize,
     ) -> (XwenModel, PathBuf) {
-        let dir = fixture_dir(&format!("{tag}_{}", fixture.label()));
+        tiny_model_layers(fixture, 4, tag, device, max_ctx)
+    }
+
+    /// [`tiny_model_of`] at `n_layer` layers, QSA at every fourth: at 8 the
+    /// first QSA layer (index 3) feeds four more layers and the second QSA
+    /// layer's cache, so what its attention returns for a row reaches state a
+    /// later forward reads. At 4 it reaches only the logits.
+    fn tiny_model_layers(
+        fixture: Fixture,
+        n_layer: usize,
+        tag: &str,
+        device: &Device,
+        max_ctx: usize,
+    ) -> (XwenModel, PathBuf) {
+        let dir = fixture_dir(&format!("{tag}_{}_{n_layer}", fixture.label()));
         let path = dir.join("tiny-qwen4exp.gguf");
         match fixture {
-            Fixture::Exact => write_tiny_qwen4exp(&path, &TinyGeometry::default()).unwrap(),
+            Fixture::Exact => write_tiny_qwen4exp(
+                &path,
+                &TinyGeometry {
+                    n_layer,
+                    ..TinyGeometry::default()
+                },
+            )
+            .unwrap(),
             // The quantizable geometry, not the default: ggml quantizes along
             // the row, so every quantized plane's row has to be a whole number
             // of blocks (see `TinyGeometry::quantizable`).
             Fixture::Mixed => {
                 super::super::tiny_gguf::write_tiny_qwen4exp_mixed(
                     &path,
-                    &TinyGeometry::quantizable(),
+                    &TinyGeometry {
+                        n_layer,
+                        ..TinyGeometry::quantizable()
+                    },
                 )
                 .unwrap();
             }
@@ -1262,39 +1344,60 @@ mod tests {
         }
     }
 
+    /// The model the rollback tests below run: eight layers, so the first QSA
+    /// layer's output for a verify row reaches the DeltaNet states, the gates
+    /// and the second QSA layer's cache that a probe after the rollback reads.
+    fn rollback_model(fixture: Fixture, tag: &str, device: &Device) -> (XwenModel, PathBuf) {
+        tiny_model_layers(fixture, 8, tag, device, 128)
+    }
+
     /// What a drafted round does to the caches: checkpoint, ONE batched forward
     /// over the whole span, roll back to the accepted prefix. Probed with the
-    /// next two tokens' logits, which read every carried state.
+    /// next two tokens' logits, which read every carried state. `closed` keeps
+    /// the span's QSA layers on the multi-row route, as
+    /// `XWEN_VERIFY_ATTN_CLASSIC` does; the span routes this thread counted
+    /// during the forward come back beside the probe.
     fn probe_after_batched_verify(
         fixture: Fixture,
         device: &Device,
         base: usize,
         span: usize,
         commit: usize,
-    ) -> Vec<f32> {
-        let (mut model, dir) = tiny_model_of(fixture, "verify_got", device, 128);
-        model.forward(&ids(device, &SEQ[..base]), 0).unwrap();
+        closed: bool,
+    ) -> (Vec<f32>, crate::ops::VerifySpanRoutes) {
+        let (mut model, dir) = rollback_model(fixture, "verify_got", device);
+        model.forward(&ids(device, &LONG[..base]), 0).unwrap();
         let ckpt = model.kv_checkpoint(span).unwrap();
-        model
-            .forward_all_logits(&ids(device, &SEQ[base..base + span]), base)
-            .unwrap();
+        let before = crate::ops::thread_verify_span_routes();
+        {
+            let _closed = closed.then(RowsClosed::new);
+            model
+                .forward_all_logits(&ids(device, &LONG[base..base + span]), base)
+                .unwrap();
+        }
+        let after = crate::ops::thread_verify_span_routes();
         model.kv_rollback(&ckpt, commit).unwrap();
         assert_eq!(model.cache_len(), base + commit);
         let out = probe(&mut model, device, base + commit);
         let _ = std::fs::remove_dir_all(&dir);
-        out
+        let moved = crate::ops::VerifySpanRoutes {
+            rows: after.rows - before.rows,
+            wide: after.wide - before.wide,
+            closed: after.closed - before.closed,
+        };
+        (out, moved)
     }
 
     /// The logits of the two tokens after `pos`, decoded one at a time.
     fn probe(model: &mut XwenModel, device: &Device, pos: usize) -> Vec<f32> {
         let mut out = host(
             &model
-                .forward(&ids(device, &SEQ[pos..pos + 1]), pos)
+                .forward(&ids(device, &LONG[pos..pos + 1]), pos)
                 .unwrap(),
         );
         out.extend(host(
             &model
-                .forward(&ids(device, &SEQ[pos + 1..pos + 2]), pos + 1)
+                .forward(&ids(device, &LONG[pos + 1..pos + 2]), pos + 1)
                 .unwrap(),
         ));
         out
@@ -1302,12 +1405,18 @@ mod tests {
 
     /// A batched verify forward followed by a partial commit leaves every
     /// state where a run that only ever saw the accepted tokens leaves it, for
-    /// every span a draft chain produces and every prefix of it.
+    /// every span a draft chain produces and every prefix of it: spans of 2 to
+    /// 5 rows on the row route, and a span of 9, past
+    /// [`crate::ops::VERIFY_ATTN_ROWS_MAX`], on the multi-row route.
     ///
     /// The rollback restores exactly what the span's own forward wrote, so
-    /// the two ends are bitwise: nothing kept is the run that never forwarded
-    /// the span, and everything kept is the run that forwarded it with no
-    /// checkpoint. In between the straight lines are a batch of the accepted
+    /// the two ends are bitwise against a straight line that ran the same
+    /// route: nothing kept is the run that never forwarded the span, and
+    /// everything kept is the run that forwarded it with no checkpoint, which
+    /// takes the multi-row route. A full accept is therefore graded bitwise on
+    /// the multi-row route (the 9-row span, and the shorter ones with the row
+    /// route closed) and to the bound below on the row route, whose rows round
+    /// otherwise. In between the straight lines are a batch of the accepted
     /// tokens alone and their one-token decode, and neither is bitwise, because
     /// a row's rounding depends on how many rows its batch holds and a decode
     /// step runs other kernels. Those are held to the chunking bound, which a
@@ -1320,25 +1429,40 @@ mod tests {
             return;
         };
         let base = 8usize;
+        let routes =
+            |rows: u64, wide: u64, closed: u64| crate::ops::VerifySpanRoutes { rows, wide, closed };
         for fixture in [Fixture::Exact, Fixture::Mixed] {
             let what = fixture.label();
-            for span in 2..=5usize {
-                for commit in 0..=span {
-                    let got = probe_after_batched_verify(fixture, &device, base, span, commit);
+            for span in [2usize, 3, 4, 5, 9] {
+                let on_rows = span <= crate::ops::VERIFY_ATTN_ROWS_MAX;
+                let commits: Vec<usize> = if on_rows {
+                    (0..=span).collect()
+                } else {
+                    vec![0, 1, span / 2, span - 1, span]
+                };
+                for commit in commits {
+                    let (got, moved) =
+                        probe_after_batched_verify(fixture, &device, base, span, commit, false);
+                    let want_moved = if on_rows {
+                        routes(1, 0, 0)
+                    } else {
+                        routes(0, 1, 0)
+                    };
+                    assert_eq!(moved, want_moved, "{what}: span {span}: the route counted");
 
-                    let (mut batch, dir_a) = tiny_model_of(fixture, "verify_batch", &device, 128);
-                    batch.forward(&ids(&device, &SEQ[..base]), 0).unwrap();
+                    let (mut batch, dir_a) = rollback_model(fixture, "verify_batch", &device);
+                    batch.forward(&ids(&device, &LONG[..base]), 0).unwrap();
                     if commit > 0 {
                         batch
-                            .forward_all_logits(&ids(&device, &SEQ[base..base + commit]), base)
+                            .forward_all_logits(&ids(&device, &LONG[base..base + commit]), base)
                             .unwrap();
                     }
                     let want_batch = probe(&mut batch, &device, base + commit);
                     let _ = std::fs::remove_dir_all(&dir_a);
 
-                    let (mut plain, dir_b) = tiny_model_of(fixture, "verify_plain", &device, 128);
-                    plain.forward(&ids(&device, &SEQ[..base]), 0).unwrap();
-                    for (i, &tok) in SEQ[base..base + commit].iter().enumerate() {
+                    let (mut plain, dir_b) = rollback_model(fixture, "verify_plain", &device);
+                    plain.forward(&ids(&device, &LONG[..base]), 0).unwrap();
+                    for (i, &tok) in LONG[base..base + commit].iter().enumerate() {
                         plain.forward(&ids(&device, &[tok]), base + i).unwrap();
                     }
                     let want_plain = probe(&mut plain, &device, base + commit);
@@ -1352,29 +1476,52 @@ mod tests {
                         );
                     }
                     if commit == span {
+                        // The unarmed straight line runs the multi-row route,
+                        // so the armed run is graded on the same one.
+                        let same_route = if on_rows {
+                            let (closed, moved) = probe_after_batched_verify(
+                                fixture, &device, base, span, span, true,
+                            );
+                            assert_eq!(
+                                moved,
+                                routes(0, 0, 1),
+                                "{what}: span {span}: the closed route counted"
+                            );
+                            closed
+                        } else {
+                            got.clone()
+                        };
                         assert!(
-                            got == want_batch,
+                            same_route == want_batch,
                             "{what}: span {span}: a fully accepted span differs from the \
                              same forward with no checkpoint"
                         );
                     }
+                    // The chunking bound for a span of at most 8 rows. A 9-row
+                    // span's own forward is past the 8-row ceiling of the
+                    // small-batch projections (`ops::MV_EXT_MAX_SEQ`, and the
+                    // Q8_0 decode representation in attention.rs), so the rows
+                    // it keeps round further from either straight line. Read
+                    // 2026-12-12: at most 5.7e-5 (f32) and 1.3e-4 (mixed) over
+                    // spans 2 to 5, and 1.6e-3 and 2.0e-3 over the 9-row span.
+                    let bound = if on_rows { 2e-3 } else { 5e-3 };
                     for (line, want) in
                         [("a batch", &want_batch), ("one-token decode", &want_plain)]
                     {
                         let e = rel_l2(&got, want);
                         assert!(
-                            e < 2e-3,
+                            e < bound,
                             "{what}: span {span} commit {commit}: the probe after a rollback \
-                             is {e} from {line} of the accepted tokens"
+                             is {e} from {line} of the accepted tokens (bound {bound})"
                         );
                     }
                     // The bracket: the same probe tokens over a state one token
-                    // short of the accepted prefix.
+                    // short of the accepted prefix. Read 2026-12-12: 1.23 to
+                    // 1.45 on every span and fixture.
                     if commit > 0 {
-                        let (mut shifted, dir_c) =
-                            tiny_model_of(fixture, "verify_short", &device, 128);
-                        shifted.forward(&ids(&device, &SEQ[..base]), 0).unwrap();
-                        for (i, &tok) in SEQ[base..base + commit - 1].iter().enumerate() {
+                        let (mut shifted, dir_c) = rollback_model(fixture, "verify_short", &device);
+                        shifted.forward(&ids(&device, &LONG[..base]), 0).unwrap();
+                        for (i, &tok) in LONG[base..base + commit - 1].iter().enumerate() {
                             shifted.forward(&ids(&device, &[tok]), base + i).unwrap();
                         }
                         // Probed with the tokens the full prefix is probed with,
@@ -1382,7 +1529,7 @@ mod tests {
                         let mut wrong = host(
                             &shifted
                                 .forward(
-                                    &ids(&device, &SEQ[base + commit..base + commit + 1]),
+                                    &ids(&device, &LONG[base + commit..base + commit + 1]),
                                     base + commit - 1,
                                 )
                                 .unwrap(),
@@ -1390,7 +1537,7 @@ mod tests {
                         wrong.extend(host(
                             &shifted
                                 .forward(
-                                    &ids(&device, &SEQ[base + commit + 1..base + commit + 2]),
+                                    &ids(&device, &LONG[base + commit + 1..base + commit + 2]),
                                     base + commit,
                                 )
                                 .unwrap(),
@@ -1474,6 +1621,176 @@ mod tests {
                         got == want,
                         "{what}: span {span} commit {commit}: the state after a row-wise \
                          verify and rollback is not plain decode's"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Closes the row route on this thread until dropped.
+    struct RowsClosed;
+
+    impl RowsClosed {
+        fn new() -> Self {
+            CLOSE_VERIFY_ATTN_ROWS.with(|c| c.set(true));
+            RowsClosed
+        }
+    }
+
+    impl Drop for RowsClosed {
+        fn drop(&mut self) {
+            CLOSE_VERIFY_ATTN_ROWS.with(|c| c.set(false));
+        }
+    }
+
+    /// [`SEQ`] and five more ids, for a verify span past
+    /// [`crate::ops::VERIFY_ATTN_ROWS_MAX`] rows with tokens left to probe.
+    const LONG: [u32; 20] = [
+        7, 91, 12, 200, 3, 44, 44, 8, 130, 17, 3, 61, 5, 249, 33, 52, 9, 140, 23, 77,
+    ];
+
+    /// One verify forward of `tokens` at `base` under a checkpoint armed for
+    /// it, from a fresh 8-layer model prefilled with `LONG[..base]`: the
+    /// logits per row, and the span routes this thread counted during it.
+    fn armed_verify_rows(
+        fixture: Fixture,
+        device: &Device,
+        base: usize,
+        tokens: &[u32],
+        tag: &str,
+    ) -> (Vec<Vec<f32>>, crate::ops::VerifySpanRoutes) {
+        let (mut model, dir) = tiny_model_layers(fixture, 8, tag, device, 128);
+        model.forward(&ids(device, &LONG[..base]), 0).unwrap();
+        let ckpt = model.kv_checkpoint(tokens.len()).unwrap();
+        let before = crate::ops::thread_verify_span_routes();
+        let logits = model
+            .forward_all_logits(&ids(device, tokens), base)
+            .unwrap();
+        let after = crate::ops::thread_verify_span_routes();
+        model.kv_rollback(&ckpt, 0).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let vocab = logits.dims()[1];
+        let rows = host(&logits).chunks(vocab).map(<[f32]>::to_vec).collect();
+        let moved = crate::ops::VerifySpanRoutes {
+            rows: after.rows - before.rows,
+            wide: after.wide - before.wide,
+            closed: after.closed - before.closed,
+        };
+        (rows, moved)
+    }
+
+    /// Relative L2 over whole spans of rows, the rows taken in pairs.
+    fn span_rel_l2(got: &[Vec<f32>], want: &[Vec<f32>]) -> f64 {
+        assert_eq!(got.len(), want.len());
+        rel_l2(&got.concat(), &want.concat())
+    }
+
+    /// A verify span on the row route is plain decode over the same tokens: row
+    /// `i`'s logits are the one-token step's at `pos + i`, to rounding, on a
+    /// model whose first QSA layer feeds four more layers and a second QSA
+    /// layer. The spans start one token below the indexer's budget of 8, so
+    /// every one crosses it and its later rows select.
+    ///
+    /// Not bitwise: the QSA layers run the decode path given the same input,
+    /// but the DeltaNet layers, the gates and the experts run the span as one
+    /// multi-row batch, so each row's input to the first QSA layer differs from
+    /// the decode step's in low bits. The bar is per fixture, taken from what
+    /// the row route reads, and two wrong graphs are asserted outside it: the
+    /// span's tokens fed in reverse, and the right rows compared one step
+    /// apart. Widths 2 and 8 take the row route and 9 does not, read from the
+    /// route counter.
+    #[test]
+    fn verify_rows_on_the_row_route_are_plain_decode_steps() {
+        let Some(device) = device_or_skip("verify_rows_on_the_row_route_are_plain_decode_steps")
+        else {
+            return;
+        };
+        let base = 7usize;
+        for fixture in [Fixture::Exact, Fixture::Mixed] {
+            let what = fixture.label();
+            for span in [2usize, 3, 5, 8, 9] {
+                let tokens = &LONG[base..base + span];
+
+                let (mut plain, dir) = tiny_model_layers(fixture, 8, "rows_plain", &device, 128);
+                plain.forward(&ids(&device, &LONG[..base]), 0).unwrap();
+                let want: Vec<Vec<f32>> = tokens
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &tok)| host(&plain.forward(&ids(&device, &[tok]), base + i).unwrap()))
+                    .collect();
+                let _ = std::fs::remove_dir_all(&dir);
+
+                let (got, moved) = armed_verify_rows(fixture, &device, base, tokens, "rows_got");
+                assert!(got.iter().flatten().all(|v| v.is_finite()));
+                let on_rows = span <= crate::ops::VERIFY_ATTN_ROWS_MAX;
+                let want_moved = crate::ops::VerifySpanRoutes {
+                    rows: u64::from(on_rows),
+                    wide: u64::from(!on_rows),
+                    closed: 0,
+                };
+                assert_eq!(moved, want_moved, "{what}: span {span}: the route counted");
+                // The worst row's distance from its decode step. Read
+                // 2026-12-12: on the row route 2.4e-7 to 3.2e-5 (f32) and
+                // 9.6e-5 to 2.0e-4 (mixed) over widths 2 to 8; at width 9, on
+                // the multi-row route, 1.2e-3 and 2.0e-3 per row (8.1e-4 and
+                // 1.3e-3 over the span).
+                let worst = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(g, w)| rel_l2(g, w))
+                    .fold(0f64, f64::max);
+                let bar = match (fixture, on_rows) {
+                    (Fixture::Exact, true) => 1e-4,
+                    (Fixture::Mixed, true) => 5e-4,
+                    // The multi-row kernels round each row unlike a decode
+                    // step does, so a wide span is held to a looser bar.
+                    (_, false) => 5e-3,
+                };
+                assert!(
+                    worst < bar,
+                    "{what}: span {span}: a verify row is {worst} from its decode step (bar {bar})"
+                );
+
+                // Wrong graph 1: the span's tokens in reverse, so every row
+                // but a middle one reads another token, and that one another
+                // history. Read 2026-12-12: 0.69 to 1.26 over the span.
+                let reversed: Vec<u32> = tokens.iter().rev().copied().collect();
+                let (rev, _) = armed_verify_rows(fixture, &device, base, &reversed, "rows_rev");
+                let far_rev = span_rel_l2(&rev, &want);
+                // Wrong graph 2: the right rows, each graded against the step
+                // after it, as a route that attended one position late would
+                // return them. Read 2026-12-12: 1.15 to 1.45.
+                let far_shift = span_rel_l2(&got[..span - 1], &want[1..]);
+                for (wrong, far) in [("reversed", far_rev), ("shifted", far_shift)] {
+                    assert!(
+                        far > 20.0 * bar,
+                        "{what}: span {span}: the {wrong} span reads only {far} away, \
+                         so the bar {bar} proves nothing"
+                    );
+                }
+
+                // The same span with the route closed: the multi-row route,
+                // counted as closed and not as wide. Read 2026-12-12: 4.2e-5 to
+                // 5.4e-5 (f32) and 1.1e-4 to 1.6e-4 (mixed) over the span,
+                // where the row route reads 2.3e-7 to 2.0e-5 and 7.7e-5 to
+                // 1.3e-4.
+                if on_rows {
+                    let _closed = RowsClosed::new();
+                    let (multi, moved) =
+                        armed_verify_rows(fixture, &device, base, tokens, "rows_closed");
+                    assert_eq!(
+                        moved,
+                        crate::ops::VerifySpanRoutes {
+                            rows: 0,
+                            wide: 0,
+                            closed: 1
+                        },
+                        "{what}: span {span}: the closed route counted"
+                    );
+                    let e = span_rel_l2(&multi, &want);
+                    assert!(
+                        e < bar,
+                        "{what}: span {span}: the closed route is {e} from decode (bar {bar})"
                     );
                 }
             }

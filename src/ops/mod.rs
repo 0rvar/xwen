@@ -1170,6 +1170,81 @@ pub fn verify_attn_counts() -> (u64, u64) {
     )
 }
 
+/// The route an armed verify span's QSA layers took, counted once per span
+/// forward (not per layer) by the `qwen4exp` stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerifySpanRoute {
+    /// Row by row on the one-token path ([`verify_attn_rows`]).
+    Rows,
+    /// The multi-row route because the span is wider than
+    /// [`VERIFY_ATTN_ROWS_MAX`].
+    Wide,
+    /// The multi-row route because `XWEN_VERIFY_ATTN_CLASSIC` closed the row
+    /// route for a span it would have taken.
+    Closed,
+}
+
+/// Armed verify span forwards per route since process start, for a run's
+/// provenance. All three are zero in a process that never armed a checkpoint
+/// on a `qwen4exp` checkpoint, and a span forwarded under
+/// `XWEN_VERIFY_ROWWISE` is plain decode steps and counts in none of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VerifySpanRoutes {
+    /// Spans of 2 to [`VERIFY_ATTN_ROWS_MAX`] rows whose QSA layers ran row by
+    /// row on the one-token path.
+    pub rows: u64,
+    /// Spans wider than [`VERIFY_ATTN_ROWS_MAX`] rows, which ran on the
+    /// multi-row route whatever the switch says.
+    pub wide: u64,
+    /// Spans the row route would have taken, run on the multi-row route
+    /// because `XWEN_VERIFY_ATTN_CLASSIC` is set.
+    pub closed: u64,
+}
+
+static VERIFY_SPANS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_VERIFY_SPANS: std::cell::Cell<VerifySpanRoutes> =
+        const { std::cell::Cell::new(VerifySpanRoutes { rows: 0, wide: 0, closed: 0 }) };
+}
+
+pub(crate) fn count_verify_span(route: VerifySpanRoute) {
+    let slot = match route {
+        VerifySpanRoute::Rows => 0,
+        VerifySpanRoute::Wide => 1,
+        VerifySpanRoute::Closed => 2,
+    };
+    VERIFY_SPANS[slot].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_VERIFY_SPANS.with(|c| {
+        let mut n = c.get();
+        match route {
+            VerifySpanRoute::Rows => n.rows += 1,
+            VerifySpanRoute::Wide => n.wide += 1,
+            VerifySpanRoute::Closed => n.closed += 1,
+        }
+        c.set(n);
+    });
+}
+
+/// Armed verify span forwards per route since process start
+/// ([`VerifySpanRoutes`]).
+pub fn verify_span_routes() -> VerifySpanRoutes {
+    VerifySpanRoutes {
+        rows: VERIFY_SPANS[0].load(Ordering::Relaxed),
+        wide: VERIFY_SPANS[1].load(Ordering::Relaxed),
+        closed: VERIFY_SPANS[2].load(Ordering::Relaxed),
+    }
+}
+
+/// The calling thread's share of [`verify_span_routes`], so a test reads its
+/// own forwards whatever runs beside it.
+#[cfg(test)]
+pub(crate) fn thread_verify_span_routes() -> VerifySpanRoutes {
+    THREAD_VERIFY_SPANS.with(std::cell::Cell::get)
+}
+
 /// `XWEN_ATTN_TENSOR_CLASSIC=1` keeps a full-attention prefill chunk on
 /// candle's steel attention. Unset, a block that asks for it (the
 /// `qwen4exp` checkpoints, head_dim 256) runs the chunk on

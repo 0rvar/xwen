@@ -34,6 +34,11 @@
 //!   ]
 //! }
 //! ```
+
+// The provenance object is one `json!` literal with more keys than the
+// macro's expansion fits in the default recursion limit.
+#![recursion_limit = "256"]
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -386,6 +391,10 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
     let (router_tokens, router_sorted) = xwen::ops::router_arm_stats();
     let (attn_tensor, attn_steel) = xwen::ops::attn_prefill_route_counts();
     let ((qg_fused, qg_chain), (shexp_fused, shexp_chain)) = xwen::ops::prefill_fold_counts();
+    let verify_spans = {
+        let v = xwen::ops::verify_span_routes();
+        json!({ "rows": v.rows, "wide": v.wide, "closed": v.closed })
+    };
     Ok(json!({
         "schema_version": xwen::parity_schema::PROVENANCE_SCHEMA_VERSION,
         "moe_impl": moe_impl,
@@ -545,6 +554,12 @@ fn provenance(model: &XwenModel, moe_impl: &str, seq_len: usize) -> Result<Value
         // (XWEN_VERIFY_ATTN_CLASSIC, or a span past 8 rows), "none" when the
         // dump armed no checkpoint, which is every dump this tool writes today.
         "verify_attn": fold_label(xwen::ops::verify_attn_counts()),
+        // The same, counted per armed verify span forward rather than per QSA
+        // layer, with the reason a span stayed on the multi-row route:
+        // `rows` took the row route, `wide` was past 8 rows, `closed` would
+        // have taken it but XWEN_VERIFY_ATTN_CLASSIC is set. All zero when the
+        // dump armed no checkpoint.
+        "verify_spans": verify_spans,
         // How the mix-and-collapse of this dump's multi-row gate reads ran,
         // OBSERVED from the launch counts: "fused" when every one ran inside
         // the up projection's gemm (ops::hc_up_mix), "classic" when every one
