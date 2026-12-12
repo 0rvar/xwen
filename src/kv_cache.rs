@@ -1095,6 +1095,23 @@ impl<R: Read> RecordReader<R> {
         Ok(buf)
     }
 
+    /// Consume whatever is left of the record without keeping it, for a reader
+    /// that learned from the record's first fields that it has no use for the
+    /// rest. A source that ends before the framed length is the same fault a
+    /// short plane read is.
+    pub(crate) fn skip_rest(mut self) -> Result<()> {
+        let skipped = std::io::copy(
+            &mut (&mut self.inner).take(self.remaining),
+            &mut std::io::sink(),
+        )?;
+        anyhow::ensure!(
+            skipped == self.remaining,
+            "record: the source ended {} bytes short of the record's framed end",
+            self.remaining - skipped
+        );
+        Ok(())
+    }
+
     /// Every byte the directory declared for this record has been consumed. A
     /// record that read short means its own framing disagrees with the
     /// directory's, so nothing it produced can be trusted.

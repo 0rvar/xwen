@@ -42,7 +42,7 @@ use crate::gguf::CheckpointId;
 use crate::kv_cache::{HostFullKv, HostSnapshot, MAX_STORED_SNAPSHOTS};
 
 use super::config::ServeSettings;
-use super::disk_cache::{self, ChainId, DiskImage, ParentRef, Segment, chain_id};
+use super::disk_cache::{self, ChainId, DiskImage, DrafterRecords, ParentRef, Segment, chain_id};
 use super::log::{DiskEvictReason, DiskSegmentRole, ServeLog, ServeLogger};
 
 /// The writer thread's name, for a stack trace that has to say whose it is.
@@ -754,8 +754,18 @@ impl DiskCache {
     /// name is a hash of its token ids, so a hash collision, or a file another build
     /// named by a different rule, would otherwise resume this conversation on another
     /// one's keys. Cheap, and it turns a probabilistic argument into a structural one.
-    pub(super) fn load(&self, candidate: &DiskCandidate, prompt: &[u32]) -> Option<DiskImage> {
-        let chain = self.read_chain(candidate)?;
+    ///
+    /// `drafter` names the drafter records worth bringing into memory. The caller
+    /// budgeted host RAM for the planes its own drafter can take back, so a record
+    /// of any other kind is passed over rather than read into an image nothing
+    /// will upload.
+    pub(super) fn load(
+        &self,
+        candidate: &DiskCandidate,
+        prompt: &[u32],
+        drafter: DrafterRecords,
+    ) -> Option<DiskImage> {
+        let chain = self.read_chain(candidate, drafter)?;
         let tokens = self.verify_chain(&chain, candidate)?;
 
         let restore = candidate.resume;
@@ -828,7 +838,7 @@ impl DiskCache {
     /// [`MAX_CHAIN_BYTES`] as they go. And the depth cap ends it regardless. An
     /// allocation that fails aborts the process, which no amount of error handling
     /// downstream can turn back into a cache miss.
-    fn read_chain(&self, candidate: &DiskCandidate) -> Option<Vec<Read>> {
+    fn read_chain(&self, candidate: &DiskCandidate, drafter: DrafterRecords) -> Option<Vec<Read>> {
         let mut chain: Vec<Read> = Vec::new();
         let mut seen: Vec<u64> = Vec::new();
         let mut charged = 0u64;
@@ -885,6 +895,7 @@ impl DiskCache {
                 file,
                 &self.shared.checkpoint,
                 TOKENIZATION_RULES_VERSION,
+                drafter,
             ) {
                 Ok(segment) => segment,
                 Err(e) => {
@@ -2951,7 +2962,9 @@ mod tests {
         assert_eq!(candidate.resume, 1200);
         assert_eq!(candidate.tokens, 1200);
         assert_eq!(candidate.segments, 3);
-        let image = disk.load(&candidate, &prompt).expect("it reads back");
+        let image = disk
+            .load(&candidate, &prompt, DrafterRecords::All)
+            .expect("it reads back");
 
         assert_eq!(image.tokens, ids, "the cumulative history, not one span");
         assert_eq!(image.full_kv.pos, 1200);
@@ -3013,7 +3026,7 @@ mod tests {
             "root and the segment it forks inside"
         );
         let image = disk
-            .load(&candidate, &forked_prompt)
+            .load(&candidate, &forked_prompt, DrafterRecords::All)
             .expect("it reads back");
         assert_eq!(image.tokens, tokens(1, 800));
         assert_eq!(image.full_kv.pos, 800);
@@ -3023,7 +3036,7 @@ mod tests {
         let candidate = disk.candidate(&early, 0).expect("a candidate");
         assert_eq!(candidate.resume, 200);
         assert_eq!(candidate.segments, 1);
-        assert!(disk.load(&candidate, &early).is_some());
+        assert!(disk.load(&candidate, &early, DrafterRecords::All).is_some());
 
         // A prompt that continues the whole conversation reaches the tail.
         let mut whole = tokens(1, 1200);
@@ -3715,7 +3728,10 @@ mod tests {
         prompt.push(9001);
         let candidate = disk.candidate(&prompt, 0).expect("a candidate");
         assert_eq!(candidate.resume, 800);
-        assert!(disk.load(&candidate, &prompt).is_some());
+        assert!(
+            disk.load(&candidate, &prompt, DrafterRecords::All)
+                .is_some()
+        );
     }
 
     /// A segment whose bytes turn out not to hold together is deleted and forgotten,
@@ -3737,7 +3753,10 @@ mod tests {
         bytes.truncate(bytes.len() - 16);
         std::fs::write(&path, &bytes).unwrap();
 
-        assert!(disk.load(&candidate, &prompt).is_none());
+        assert!(
+            disk.load(&candidate, &prompt, DrafterRecords::All)
+                .is_none()
+        );
         assert!(!path.exists(), "an unusable segment is deleted");
         assert_eq!(tier.indexed(), 0);
         assert!(disk.candidate(&prompt, 0).is_none());
@@ -3765,7 +3784,10 @@ mod tests {
         bytes[at] ^= 0x01;
         std::fs::write(&base, &bytes).unwrap();
 
-        assert!(disk.load(&candidate, &prompt).is_none());
+        assert!(
+            disk.load(&candidate, &prompt, DrafterRecords::All)
+                .is_none()
+        );
         assert!(!base.exists(), "the file that failed is the one deleted");
         assert!(tail.exists(), "the tail's own bytes are not in question");
         assert!(
@@ -3801,7 +3823,10 @@ mod tests {
         let at = bytes.len() - 32;
         bytes[at] ^= 0x01;
         std::fs::write(&base, &bytes).unwrap();
-        assert!(disk.load(&candidate, &prompt).is_none());
+        assert!(
+            disk.load(&candidate, &prompt, DrafterRecords::All)
+                .is_none()
+        );
         assert!(!base.exists());
 
         // Neither descendant is offered any more — including the middle one, which no
@@ -3876,7 +3901,10 @@ mod tests {
             segments: 1,
             bytes: std::fs::metadata(&path).unwrap().len(),
         };
-        assert!(disk.load(&candidate, &prompt).is_none());
+        assert!(
+            disk.load(&candidate, &prompt, DrafterRecords::All)
+                .is_none()
+        );
         assert!(path.exists(), "a chain that cannot be walked is not damage");
         assert!(
             disk.candidate(&prompt, 0).is_none(),
@@ -4101,7 +4129,10 @@ mod tests {
         prompt.push(9001);
         let candidate = disk.candidate(&prompt, 0).expect("a candidate");
         assert_eq!(candidate.resume, 800);
-        assert!(disk.load(&candidate, &prompt).is_none());
+        assert!(
+            disk.load(&candidate, &prompt, DrafterRecords::All)
+                .is_none()
+        );
         assert!(!path.exists(), "the segment that lied is deleted");
         assert!(base.exists(), "the base it pointed at is untouched");
     }
@@ -4154,7 +4185,10 @@ mod tests {
             segments: 1,
             bytes: std::fs::metadata(&path).unwrap().len(),
         };
-        assert!(disk.load(&candidate, &prompt).is_none());
+        assert!(
+            disk.load(&candidate, &prompt, DrafterRecords::All)
+                .is_none()
+        );
         assert!(!path.exists(), "a file holding someone else is deleted");
     }
 
@@ -4175,7 +4209,10 @@ mod tests {
         // `Io` verdict rather than one about the bytes.
         let hidden = tier.shared.dir.join("moved.aside");
         std::fs::rename(&path, &hidden).unwrap();
-        assert!(disk.load(&candidate, &prompt).is_none());
+        assert!(
+            disk.load(&candidate, &prompt, DrafterRecords::All)
+                .is_none()
+        );
         assert_eq!(
             tier.indexed(),
             1,
@@ -4184,7 +4221,10 @@ mod tests {
 
         // Back in place, it reads as it always did.
         std::fs::rename(&hidden, &path).unwrap();
-        assert!(disk.load(&candidate, &prompt).is_some());
+        assert!(
+            disk.load(&candidate, &prompt, DrafterRecords::All)
+                .is_some()
+        );
     }
 
     /// The same rule at scan time: a header that could not be read leaves the file on
@@ -4240,7 +4280,8 @@ mod tests {
         .unwrap();
 
         assert!(
-            disk.load(&candidate, &prompt).is_none(),
+            disk.load(&candidate, &prompt, DrafterRecords::All)
+                .is_none(),
             "the chain cannot resume at 400 any more"
         );
         assert!(path.exists(), "and it is not damaged, so it stays");
@@ -4250,7 +4291,7 @@ mod tests {
         // and it hydrates.
         let next = disk.candidate(&prompt, 0).expect("a shallower candidate");
         assert_eq!(next.resume, 200);
-        assert!(disk.load(&next, &prompt).is_some());
+        assert!(disk.load(&next, &prompt, DrafterRecords::All).is_some());
     }
 
     /// A slot repurposed while its write was in flight gets no link back when that
@@ -4466,7 +4507,9 @@ mod tests {
         let mut prompt = mine.clone();
         prompt.push(9001);
         let candidate = disk.candidate(&prompt, 0).expect("a candidate");
-        let image = disk.load(&candidate, &prompt).expect("it reads back");
+        let image = disk
+            .load(&candidate, &prompt, DrafterRecords::All)
+            .expect("it reads back");
         assert_eq!(image.drafter.map(|planes| planes.pos), Some(600));
 
         // A fork PAST the planes leaves them in the base, where the position they reach

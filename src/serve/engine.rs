@@ -14,7 +14,7 @@ use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
 
 use super::config::{DraftMode, ServeSettings};
-use super::disk_cache::DiskImage;
+use super::disk_cache::{DiskImage, DrafterRecords};
 use super::disk_tier::{DiskCache, DiskCandidate, PendingSlot};
 use super::log::{JobPhase, JobRecord, ServeLog, ServeLogger, SlotSummary};
 use super::queue::{JobQueue, Queued};
@@ -493,8 +493,8 @@ fn request_host_cache_growth(
     host_cache_growth(
         engine.size.model,
         settings.cache_snapshots,
-        imaged_drafter_ctx(
-            engine.generator.drafter_kind(),
+        imaged_drafter_planes(
+            engine.generator.drafter_image_bytes_per_token(),
             engine.generator.drafter_max_ctx(),
         ),
         rows,
@@ -503,19 +503,39 @@ fn request_host_cache_growth(
     )
 }
 
-/// The context of the attached drafter whose cache a page-out images, or `None`
-/// when no drafter is attached or the attached kind writes no image
-/// ([`DrafterKind::image_kind`]): a host image holds no planes for that kind, so
-/// admission budgets none.
-fn imaged_drafter_ctx(kind: Option<DrafterKind>, max_ctx: Option<usize>) -> Option<usize> {
-    kind.and_then(DrafterKind::image_kind).and(max_ctx)
+/// The planes a host image holds for the ATTACHED drafter: the positions its
+/// cache can hold and the bytes each one images at.
+///
+/// Both come from the drafter that is loaded and never from the target's
+/// registry entry. A sidecar attached by path need not be the kind the
+/// checkpoint ships, and the kinds image at rates an order of magnitude apart,
+/// so the registry's rate would underbudget a block drafter attached to a
+/// checkpoint whose own sidecar is a chain head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrafterPlanes {
+    max_ctx: usize,
+    bytes_per_token: usize,
+}
+
+/// The attached drafter's planes, or `None` when no drafter is attached or the
+/// attached kind writes no image ([`DrafterKind::image_kind`]): a host image
+/// holds no planes then, so admission budgets none.
+fn imaged_drafter_planes(
+    bytes_per_token: Option<usize>,
+    max_ctx: Option<usize>,
+) -> Option<DrafterPlanes> {
+    Some(DrafterPlanes {
+        max_ctx: max_ctx?,
+        bytes_per_token: bytes_per_token?,
+    })
 }
 
 /// The host allocations one dispatch can make. The incoming conversation allocates the
 /// snapshots it may keep at its horizon of `rows`; its image is made only by the LATER
 /// dispatch that pages it out, where it is counted as the outgoing term — except with a
 /// disk tier, where a hydration reads a whole stored image into host RAM, so the image
-/// at `rows` (with its drafter planes) is counted then. Paging the live conversation out
+/// at `rows` (with the drafter planes the attached drafter can take back, which are
+/// the only ones a hydration reads) is counted then. Paging the live conversation out
 /// allocates its image at its current length of `outgoing` tokens plus the one tail
 /// snapshot a page-out records. Sized per request rather than from the budget or the
 /// slot cap: the trim brings the warm set back under the budget after the page-out, so
@@ -523,16 +543,15 @@ fn imaged_drafter_ctx(kind: Option<DrafterKind>, max_ctx: Option<usize>) -> Opti
 fn host_cache_growth(
     model: hub::Model,
     snapshots_kept: usize,
-    drafter_max_ctx: Option<usize>,
+    drafter: Option<DrafterPlanes>,
     rows: usize,
     outgoing: Option<usize>,
     disk_tier: bool,
 ) -> u64 {
     let image = |tokens: usize| -> u64 {
         let target = (tokens as u64).saturating_mul(model.kv_bytes_per_token() as u64);
-        let draft = drafter_max_ctx.map_or(0, |max_ctx| {
-            (tokens.min(max_ctx) as u64)
-                .saturating_mul(model.draft_kv_bytes_per_token().unwrap_or(0) as u64)
+        let draft = drafter.map_or(0, |planes| {
+            (tokens.min(planes.max_ctx) as u64).saturating_mul(planes.bytes_per_token as u64)
         });
         target.saturating_add(draft)
     };
@@ -574,7 +593,7 @@ fn release_residency(
 /// server resolves that checkpoint's real hub file, because an official name
 /// must never be answered by weights nobody checked. Everything not served
 /// locally resolves lazily against the Hugging Face cache, downloading on a
-/// miss — the same behavior `xwen batch` has from the CLI.
+/// miss only where the checkpoint allows it ([`hub_checkpoint`]).
 ///
 /// The drafter is [`draft_source`]'s answer for this target.
 fn checkpoint_paths(
@@ -617,25 +636,101 @@ fn checkpoint_paths(
                     size: size.drafter_size().unwrap_or("unknown size"),
                 });
             }
-            hub::ensure_drafter(size)
-                .with_context(|| format!("fetching the {size} drafter sidecar"))?
+            fetch_or_decode_plain(size, logger, || {
+                hub::ensure_drafter(size)
+                    .with_context(|| format!("fetching the {size} drafter sidecar"))
+            })
         }
     };
     let model = if local {
         settings.model.clone()
     } else {
-        if hub::cached_model(size).is_none() {
-            logger.log(ServeLog::CheckpointDownloading {
-                repo: size.repo(),
-                file: size.file(),
-                size: size.size(),
-            });
-        }
-        hub::ensure_model(size).with_context(|| {
-            format!("fetching the {size} checkpoint from the Hugging Face cache")
+        hub_checkpoint(size, hub::cached_model(size), logger, || {
+            hub::ensure_model(size)
         })?
     };
     Ok((model, draft))
+}
+
+/// A checkpoint a request named that this server will not load, with the
+/// sentence the client is answered with. A request fault: the client can name a
+/// checkpoint that is here, or the operator can fetch this one.
+#[derive(Debug)]
+struct UnselectableCheckpoint(String);
+
+impl std::fmt::Display for UnselectableCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnselectableCheckpoint {}
+
+/// The failure a load that did not complete is reported as: the client's fault
+/// when the checkpoint it named is one this server will not load, the server's
+/// otherwise.
+fn load_failure(error: anyhow::Error) -> JobFailure {
+    match error.downcast::<UnselectableCheckpoint>() {
+        Ok(refused) => JobFailure::request(anyhow!(refused)),
+        Err(error) => JobFailure {
+            error: anyhow!("loading the model failed: {error:#}"),
+            request_fault: false,
+        },
+    }
+}
+
+/// The file of a hub checkpoint, given what one look at the cache found
+/// (`cached`).
+///
+/// A checkpoint whose weights a request may download ([`hub::Model::auto_fetch`])
+/// goes through `fetch`, which downloads on a miss. Any other checkpoint is
+/// answered by that one look alone: the cache can move between the API surface
+/// finding the checkpoint selectable and this load, and a miss here is then the
+/// same refusal naming `xwen fetch` the surface would have given, never a
+/// download started inside a request.
+fn hub_checkpoint(
+    size: hub::Model,
+    cached: Option<std::path::PathBuf>,
+    logger: &ServeLogger,
+    fetch: impl FnOnce() -> Result<std::path::PathBuf>,
+) -> Result<std::path::PathBuf> {
+    if !size.auto_fetch() {
+        return cached
+            .ok_or_else(|| UnselectableCheckpoint(super::uncached_model_message(size)).into());
+    }
+    if cached.is_none() {
+        logger.log(ServeLog::CheckpointDownloading {
+            repo: size.repo(),
+            file: size.file(),
+            size: size.size(),
+        });
+    }
+    fetch().with_context(|| format!("fetching the {size} checkpoint from the Hugging Face cache"))
+}
+
+/// Run `fetch` for a drafter sidecar, and on failure decode plain with a line
+/// saying why.
+///
+/// The same rule a sidecar that will not attach follows
+/// ([`attach_or_decode_plain`]): a drafter only ever speeds a request up, so a
+/// download that fails (an unreachable hub, a rate limit) costs speculation and
+/// never a request whose own checkpoint is on disk. The next load of the
+/// checkpoint tries the download again.
+fn fetch_or_decode_plain(
+    model: hub::Model,
+    logger: &ServeLogger,
+    fetch: impl FnOnce() -> Result<Option<std::path::PathBuf>>,
+) -> Option<std::path::PathBuf> {
+    match fetch() {
+        Ok(path) => path,
+        Err(error) => {
+            logger.log(ServeLog::DrafterAttachFailed {
+                model,
+                error: format!("{error:#}"),
+            });
+            None
+        }
+    }
 }
 
 /// Where one load's drafter comes from.
@@ -1186,10 +1281,7 @@ fn engine_loop(
             || {
                 let start = Instant::now();
                 let loaded = EngineState::load(&settings, required, default_target, &logger)
-                    .map_err(|e| JobFailure {
-                        error: anyhow!("loading the model failed: {e:#}"),
-                        request_fault: false,
-                    })?;
+                    .map_err(load_failure)?;
                 crate::memory::log_event(
                     &format!("language loaded: {}", required.model.full_name()),
                     Some(&loaded.device),
@@ -3028,7 +3120,17 @@ fn hydrate_slot(
     // resume. The read validates the whole file and checks the history it holds
     // against this prompt over the positions about to be resumed, so a file found by
     // a conversation it does not hold is refused rather than uploaded.
-    let Some(image) = tier.load(candidate, prompt) else {
+    //
+    // Only drafter records of the kind the attached drafter images are read: any
+    // other record is one `page_in` would leave unused, and admission budgeted
+    // host RAM for the attached drafter's planes alone.
+    let drafter_records = DrafterRecords::Only(
+        engine
+            .generator
+            .drafter_kind()
+            .and_then(DrafterKind::image_kind),
+    );
+    let Some(image) = tier.load(candidate, prompt, drafter_records) else {
         return Ok(Hydration::Unavailable);
     };
     // Everything that decides whether this image can be uploaded at all is settled HERE,
@@ -7398,11 +7500,15 @@ mod tests {
                 .expect("the 27B checkpoints ship a drafter") as u64;
             assert!(planes > 0);
             let draft_ctx = 4096;
+            let attached = Some(DrafterPlanes {
+                max_ctx: draft_ctx,
+                bytes_per_token: planes as usize,
+            });
             let plain = host_cache_growth(model, 4, None, horizon, Some(2000), true);
-            let drafted = host_cache_growth(model, 4, Some(draft_ctx), horizon, Some(2000), true);
+            let drafted = host_cache_growth(model, 4, attached, horizon, Some(2000), true);
             assert_eq!(drafted - plain, (draft_ctx as u64 + 2000) * planes);
             // Without a tier only the outgoing term carries planes.
-            let warm = host_cache_growth(model, 4, Some(draft_ctx), horizon, Some(2000), false);
+            let warm = host_cache_growth(model, 4, attached, horizon, Some(2000), false);
             let warm_plain = host_cache_growth(model, 4, None, horizon, Some(2000), false);
             assert_eq!(warm - warm_plain, 2000 * planes);
         }
@@ -7414,18 +7520,16 @@ mod tests {
     #[test]
     fn host_cache_growth_budgets_no_planes_for_a_drafter_that_images_none() {
         let draft_ctx = Some(4096);
+        // An attached drafter that images nothing reports no rate, whatever its
+        // context; nothing attached reports neither.
+        assert_eq!(imaged_drafter_planes(None, draft_ctx), None);
+        assert_eq!(imaged_drafter_planes(None, None), None);
         assert_eq!(
-            imaged_drafter_ctx(Some(DrafterKind::Qwen4Mtp), draft_ctx),
-            None
-        );
-        assert_eq!(imaged_drafter_ctx(None, None), None);
-        assert_eq!(
-            imaged_drafter_ctx(Some(DrafterKind::Dflash), draft_ctx),
-            draft_ctx
-        );
-        assert_eq!(
-            imaged_drafter_ctx(Some(DrafterKind::Mtp), draft_ctx),
-            draft_ctx
+            imaged_drafter_planes(Some(40_960), draft_ctx),
+            Some(DrafterPlanes {
+                max_ctx: 4096,
+                bytes_per_token: 40_960
+            })
         );
 
         let model = hub::Model::Qwen4_35BA3B;
@@ -7435,12 +7539,146 @@ mod tests {
         let drafted = host_cache_growth(
             model,
             4,
-            imaged_drafter_ctx(Some(DrafterKind::Qwen4Mtp), draft_ctx),
+            imaged_drafter_planes(None, draft_ctx),
             horizon,
             Some(2000),
             true,
         );
         assert_eq!(drafted, plain);
+    }
+
+    /// The planes are priced at the attached drafter's own rate, whatever sidecar
+    /// the target's registry entry ships: the 3.6 DFlash file attached to the 3.8
+    /// checkpoint images ten times what the 3.8's own MTP head does.
+    #[test]
+    fn host_cache_growth_prices_planes_at_the_attached_drafters_rate() {
+        let model = hub::Model::Qwen3827B;
+        let registry = model
+            .draft_kv_bytes_per_token()
+            .expect("the 3.8 ships an MTP head");
+        let dflash = DrafterImageKind::Dflash.plane_bytes_per_token(5, 8, 128);
+        assert_eq!(dflash, 40 * 1024);
+        assert_eq!(dflash, 10 * registry);
+
+        let (draft_ctx, outgoing, horizon) = (8192, 2000, 100_000);
+        let attached = imaged_drafter_planes(Some(dflash), Some(draft_ctx));
+        let plain = host_cache_growth(model, 4, None, horizon, Some(outgoing), true);
+        let drafted = host_cache_growth(model, 4, attached, horizon, Some(outgoing), true);
+        assert_eq!(
+            drafted - plain,
+            ((draft_ctx + outgoing) * dflash) as u64,
+            "the incoming image clamps to the drafter's context, the outgoing one is whole"
+        );
+    }
+
+    /// A drafter's own per-position image size is the figure the registry prices
+    /// its official pairing at, so a checkpoint with its own sidecar is budgeted
+    /// as before.
+    #[test]
+    fn a_drafters_image_rate_matches_the_registry_for_the_official_pairings() {
+        assert_eq!(
+            Some(DrafterImageKind::Dflash.plane_bytes_per_token(5, 8, 128)),
+            hub::Model::Qwen27B.draft_kv_bytes_per_token()
+        );
+        assert_eq!(
+            Some(DrafterImageKind::Dflash.plane_bytes_per_token(6, 8, 128)),
+            hub::Model::Qwen35BA3B.draft_kv_bytes_per_token()
+        );
+        assert_eq!(
+            Some(DrafterImageKind::Mtp.plane_bytes_per_token(1, 4, 256)),
+            hub::Model::Qwen3827B.draft_kv_bytes_per_token()
+        );
+    }
+
+    /// A checkpoint that is never downloaded inside a request resolves from one
+    /// look at the cache: a hit is that path, and a miss is a request fault
+    /// naming the fetch, with the downloader never called and nothing logged.
+    #[test]
+    fn a_checkpoint_that_is_not_auto_fetched_never_reaches_the_downloader() {
+        let (logger, events) = crate::serve::log::collecting();
+        let qwen4 = hub::Model::Qwen4_35BA3B;
+        assert!(!qwen4.auto_fetch());
+        let shard = std::path::PathBuf::from("/hub/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf");
+
+        let hit = hub_checkpoint(qwen4, Some(shard.clone()), &logger, || {
+            panic!("a cached checkpoint is not fetched")
+        })
+        .unwrap();
+        assert_eq!(hit, shard);
+
+        let miss = hub_checkpoint(qwen4, None, &logger, || {
+            panic!("a checkpoint that is not auto-fetched is never downloaded")
+        })
+        .unwrap_err();
+        assert!(events.drain().is_empty(), "no download was announced");
+        let failure = load_failure(miss);
+        assert!(failure.request_fault);
+        let text = format!("{:#}", failure.error);
+        assert!(text.contains("xwen fetch --model qwen4-35b"), "{text}");
+        assert!(!text.contains("loading the model failed"), "{text}");
+    }
+
+    /// A checkpoint a request may download still does, announced on a miss and
+    /// silent on a hit, and a download that fails is the server's fault.
+    #[test]
+    fn an_auto_fetched_checkpoint_downloads_on_a_miss() {
+        let (logger, events) = crate::serve::log::collecting();
+        let model = hub::Model::Qwen27B;
+        assert!(model.auto_fetch());
+        let file = std::path::PathBuf::from("/hub/Qwen3.6-27B-Q4_K_M.gguf");
+
+        let fetched = hub_checkpoint(model, None, &logger, || Ok(file.clone())).unwrap();
+        assert_eq!(fetched, file);
+        assert!(matches!(
+            events.drain().as_slice(),
+            [ServeLog::CheckpointDownloading { .. }]
+        ));
+
+        hub_checkpoint(model, Some(file.clone()), &logger, || Ok(file.clone())).unwrap();
+        assert!(events.drain().is_empty());
+
+        let failed =
+            hub_checkpoint(model, None, &logger, || anyhow::bail!("the hub is down")).unwrap_err();
+        let failure = load_failure(failed);
+        assert!(!failure.request_fault);
+        let text = format!("{:#}", failure.error);
+        assert!(text.contains("loading the model failed"), "{text}");
+        assert!(text.contains("the hub is down"), "{text}");
+    }
+
+    /// A sidecar download that fails costs speculation and not the request: the
+    /// load goes on without a drafter, with a line naming the checkpoint and the
+    /// reason; one that succeeds hands back its path and says nothing.
+    #[test]
+    fn a_failed_sidecar_download_runs_plain_with_a_line() {
+        let (logger, events) = crate::serve::log::collecting();
+        let model = hub::Model::Qwen3827B;
+        let draft = fetch_or_decode_plain(model, &logger, || {
+            Err(anyhow!("the hub is unreachable")).context("fetching the drafter sidecar")
+        });
+        assert_eq!(draft, None);
+        let logged = events.drain();
+        let [
+            line @ ServeLog::DrafterAttachFailed {
+                model: named,
+                error,
+            },
+        ] = logged.as_slice()
+        else {
+            panic!("expected one attach-failure line, got {logged:?}");
+        };
+        assert_eq!(*named, model);
+        assert!(error.contains("the hub is unreachable"), "{error}");
+        let text = line.render().expect("the line is printed");
+        assert!(
+            text.contains("Qwen3.8-27B") && text.contains("without speculative decoding"),
+            "{text}"
+        );
+
+        let sidecar = std::path::PathBuf::from("/hub/mtp-Qwen3.8-27B-Q8_0.gguf");
+        let draft = fetch_or_decode_plain(model, &logger, || Ok(Some(sidecar.clone())));
+        assert_eq!(draft, Some(sidecar));
+        assert!(events.drain().is_empty());
     }
 
     /// At the cap a fork goes into the least recently used cold slot that is neither its

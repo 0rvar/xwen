@@ -273,6 +273,16 @@ pub fn run(settings: ServeSettings) -> Result<()> {
     ) {
         logger.log(ServeLog::HostLine(line));
     }
+    if settings.draft != config::DraftMode::Off
+        && default_target.model.supports_drafting()
+        && let Some(line) = capped_draft_ctx_line(
+            settings.draft_ctx,
+            default_target.model.draft_ctx_default().min(max_ctx),
+            default_target.model.full_name(),
+        )
+    {
+        logger.log(ServeLog::HostLine(line));
+    }
 
     // The queue timeout is DERIVED from the context length unless it was named,
     // so it is not a number anyone can read off the config file. Said once here,
@@ -732,6 +742,25 @@ fn remapped_effort_line(
         format!(
             "xwen serve: reasoning effort {effort} is not a level of {label}'s chat template; \
              requests that name none render {rendered}"
+        )
+    })
+}
+
+/// The line that says a pinned drafter context stops the served checkpoint's
+/// drafter short of where its own default would. `own` is that default, already
+/// capped at the context the server runs at. One pinned value applies to every
+/// checkpoint, and the kinds want values an order of magnitude apart: a number
+/// that suits a block drafter ends a chain head's speculation a few thousand
+/// tokens into a conversation it could have followed to the end, and nothing
+/// else says so. `None` when nothing is pinned or the pin is not below the
+/// default.
+fn capped_draft_ctx_line(pinned: Option<usize>, own: usize, label: &str) -> Option<String> {
+    let pinned = pinned?;
+    (pinned < own).then(|| {
+        format!(
+            "xwen serve: draft ctx {pinned} is below {label}'s own default of {own}; its \
+             drafter stops speculating past position {pinned} (remove `ctx` from [draft], or \
+             drop --draft-ctx, to use each checkpoint's default)"
         )
     })
 }
@@ -1919,6 +1948,26 @@ mod tests {
         ] {
             assert_eq!(remapped_effort_line(effort, dialect, "m"), None);
         }
+    }
+
+    #[test]
+    fn a_draft_ctx_pinned_below_the_checkpoints_default_is_said_once() {
+        let qwen4 = crate::hub::Model::Qwen4_35BA3B;
+        let own = qwen4.draft_ctx_default();
+        let line = capped_draft_ctx_line(Some(8192), own, qwen4.full_name())
+            .expect("8192 is below the Qwen4 head's default");
+        assert!(line.contains("Qwen4-35B-A3B"), "{line}");
+        assert!(line.contains("8192") && line.contains("262144"), "{line}");
+
+        // Nothing pinned, a pin at the default, and a pin above it say nothing;
+        // 8192 is the block drafters' own default.
+        assert_eq!(capped_draft_ctx_line(None, own, "m"), None);
+        assert_eq!(capped_draft_ctx_line(Some(own), own, "m"), None);
+        assert_eq!(capped_draft_ctx_line(Some(own + 1), own, "m"), None);
+        let dflash = crate::hub::Model::Qwen27B.draft_ctx_default();
+        assert_eq!(capped_draft_ctx_line(Some(8192), dflash, "m"), None);
+        // A server running at a context below the pin has nothing capped by it.
+        assert_eq!(capped_draft_ctx_line(Some(8192), own.min(4096), "m"), None);
     }
 
     #[test]

@@ -665,6 +665,16 @@ impl DflashDrafter {
         self.max_ctx
     }
 
+    /// Host bytes one committed position adds to [`Self::export_cache`]'s image,
+    /// from this drafter's own layer count and KV shape.
+    pub fn image_bytes_per_token(&self) -> usize {
+        DrafterImageKind::Dflash.plane_bytes_per_token(
+            self.caches.len(),
+            self.cfg.n_head_kv,
+            self.cfg.head_dim,
+        )
+    }
+
     /// Copy the committed rows `[0, committed)` of every layer out to host RAM,
     /// so a conversation can be parked and the drafter's cache handed to another
     /// one. The image owns its bytes: the drafter goes on writing the scratch rows
@@ -1077,6 +1087,18 @@ impl DrafterImageKind {
         }
     }
 
+    /// Bytes one more position adds to an image of this kind: a K and a V
+    /// plane per layer, each `n_kv_head * head_dim` elements of the kind's
+    /// dtype. The fixed-size carry is not a per-position cost and is left out.
+    pub(crate) fn plane_bytes_per_token(
+        self,
+        layers: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+    ) -> usize {
+        layers * 2 * n_kv_head * head_dim * self.elem_size()
+    }
+
     /// The on-disk discriminant. Written first so a reader learns how to size
     /// everything after it.
     fn tag(self) -> usize {
@@ -1344,9 +1366,28 @@ impl DrafterImage {
     /// untrusted input, bounded by the record's framed length while reading and
     /// then reconciled by `new`, which is where a shape that does not describe the
     /// bytes is rejected.
+    #[cfg(test)]
     pub(crate) fn read_from(src: impl Read, len: u64) -> Result<Self> {
+        Self::read_from_if(src, len, |_| true)?
+            .context("drafter_image: a record every kind of is kept read as skipped")
+    }
+
+    /// [`Self::read_from`] for a reader that may have no use for the record:
+    /// `keep` is asked with the stored kind, which is the first field, and a
+    /// record it turns down is consumed to its framed end without a plane of it
+    /// being allocated. `None` is that skip. The bytes still pass through `src`,
+    /// so a digest over the container covers a skipped record like a kept one.
+    pub(crate) fn read_from_if(
+        src: impl Read,
+        len: u64,
+        keep: impl FnOnce(DrafterImageKind) -> bool,
+    ) -> Result<Option<Self>> {
         let mut r = RecordReader::new(src, len);
         let kind = DrafterImageKind::from_tag(r.count()?)?;
+        if !keep(kind) {
+            r.skip_rest()?;
+            return Ok(None);
+        }
         let pos = plausible("position count", r.count()?, MAX_STORED_POS)?;
         let n_kv_head = plausible("KV head count", r.count()?, MAX_STORED_KV_HEADS)?;
         let head_dim = plausible("head dim", r.count()?, MAX_STORED_HEAD_DIM)?;
@@ -1364,7 +1405,7 @@ impl DrafterImage {
         // does not describe a hidden row is refused before it is allocated.
         let carry = r.plane_of(hidden * size_of::<f32>())?;
         r.finish()?;
-        Self::new(kind, pos, n_kv_head, head_dim, hidden, planes, carry)
+        Self::new(kind, pos, n_kv_head, head_dim, hidden, planes, carry).map(Some)
     }
 }
 

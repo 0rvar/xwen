@@ -79,7 +79,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::dflash::DrafterImage;
+use crate::dflash::{DrafterImage, DrafterImageKind};
 use crate::gguf::CheckpointId;
 use crate::kv_cache::{
     HostFullKv, HostSnapshot, MAX_STORED_POS, MAX_STORED_SNAPSHOTS, MAX_STORED_TOKENS, write_count,
@@ -725,6 +725,31 @@ pub fn read_segment_header(
     Ok(header_of(parsed, file_len))
 }
 
+/// Which stored drafter records a read brings into memory.
+///
+/// A drafter record is context-scaled like the rows beside it, and it is the one
+/// record a reader may have no use for: it belongs to a sidecar chosen by a
+/// separate flag, so the process reading it can hold a drafter of the other kind
+/// or none at all. A record that is not kept is still read to its end and still
+/// covered by the container digest; it is only never allocated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrafterRecords {
+    /// Every record, as stored. A rewrite of a segment carries what it found.
+    All,
+    /// Records of this kind alone, and none at all for `None`: what a hydration
+    /// asks for, with the kind the loaded drafter images.
+    Only(Option<DrafterImageKind>),
+}
+
+impl DrafterRecords {
+    fn keeps(self, stored: DrafterImageKind) -> bool {
+        match self {
+            DrafterRecords::All => true,
+            DrafterRecords::Only(kind) => kind == Some(stored),
+        }
+    }
+}
+
 /// Read and validate a whole segment, rebuilding every record through its own
 /// validating constructor. A shape that does not describe its bytes fails inside
 /// the record, which is the point: no code path in this module can produce a
@@ -734,7 +759,12 @@ pub fn read_segment(
     expected: &CheckpointId,
     tokenization_rules: u32,
 ) -> Result<Segment> {
-    read_segment_from(File::open(path)?, expected, tokenization_rules)
+    read_segment_from(
+        File::open(path)?,
+        expected,
+        tokenization_rules,
+        DrafterRecords::All,
+    )
 }
 
 /// The same read over a file that is already open.
@@ -744,10 +774,14 @@ pub fn read_segment(
 /// budgeted for and the bytes that arrive are the same file. Going back to the path for
 /// a second look would be a different question: a rename can land between the two, and
 /// the answer would describe a file this read never touches.
+///
+/// `drafter` says which drafter records the segment comes back with; one it does
+/// not keep leaves `Segment::drafter` empty, exactly as a segment stored without.
 pub fn read_segment_from(
     file: File,
     expected: &CheckpointId,
     tokenization_rules: u32,
+    drafter: DrafterRecords,
 ) -> Result<Segment> {
     let file_len = file.metadata()?.len();
     // Digesting from the first byte: the header and the token ids are covered as well
@@ -764,6 +798,7 @@ pub fn read_segment_from(
 
     let mut full_kv = None;
     let mut snapshots = Vec::new();
+    let keep = drafter;
     let mut drafter = None;
     for entry in &directory {
         // Reading exactly `entry.len` bytes per record keeps a body that overruns
@@ -792,14 +827,17 @@ pub fn read_segment_from(
                 snapshots.push((snapshot.pos, snapshot));
             }
             TAG_DRAFTER => {
-                let image = DrafterImage::read_from(body, entry.len).map_err(record_error)?;
-                if image.pos != entry.pos {
+                let image = DrafterImage::read_from_if(body, entry.len, |kind| keep.keeps(kind))
+                    .map_err(record_error)?;
+                if let Some(image) = &image
+                    && image.pos != entry.pos
+                {
                     return Err(corrupt(format!(
                         "drafter record covers {} positions, the directory says {}",
                         image.pos, entry.pos
                     )));
                 }
-                drafter = Some(image);
+                drafter = image;
             }
             tag => return Err(corrupt(format!("unknown record tag {tag}"))),
         }
@@ -1244,6 +1282,64 @@ mod tests {
         let mut out = Vec::new();
         rows.write_to(&mut out).unwrap();
         out
+    }
+
+    /// A drafter record the reader has no use for is not brought into memory: the
+    /// segment comes back without it and otherwise whole, a record of the kind
+    /// asked for comes back, and a skipped record is still under the digest.
+    #[test]
+    fn a_drafter_record_of_another_kind_is_skipped_and_still_digested() {
+        let dir = Dir::new("drafter_records");
+        let path = dir.file("root.lkv");
+        let ids = tokens(SPAN);
+        let rows = full_kv(SPAN);
+        let tip = snapshot(SPAN);
+        let draft = drafter(SPAN);
+        assert_eq!(draft.kind(), DrafterImageKind::Dflash);
+        write_segment(
+            &path,
+            &checkpoint(),
+            RULES,
+            0,
+            None,
+            &ids,
+            &rows,
+            &[(SPAN, &tip)],
+            Some(&draft),
+        )
+        .unwrap();
+        let read = |keep: DrafterRecords| {
+            read_segment_from(File::open(&path).unwrap(), &checkpoint(), RULES, keep)
+        };
+
+        for skipping in [
+            DrafterRecords::Only(None),
+            DrafterRecords::Only(Some(DrafterImageKind::Mtp)),
+        ] {
+            let segment = read(skipping).unwrap();
+            assert!(segment.drafter.is_none(), "{skipping:?}");
+            assert_eq!(segment.tokens, ids, "{skipping:?}");
+            assert_eq!(bytes_of(&segment.full_kv), bytes_of(&rows), "{skipping:?}");
+            assert_eq!(segment.snapshots.len(), 1, "{skipping:?}");
+        }
+        for keeping in [
+            DrafterRecords::All,
+            DrafterRecords::Only(Some(DrafterImageKind::Dflash)),
+        ] {
+            let kept = read(keeping).unwrap().drafter.expect("the record is kept");
+            assert_eq!(kept.pos, SPAN, "{keeping:?}");
+            assert_eq!(kept.byte_len(), draft.byte_len(), "{keeping:?}");
+        }
+
+        // The drafter record is the last one in the file, so the file's final byte
+        // belongs to a record the skipping read never parses.
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 0x01;
+        std::fs::write(&path, &bytes).unwrap();
+        let error = read(DrafterRecords::Only(None))
+            .err()
+            .expect("a flipped byte in a skipped record fails the read");
+        assert!(error.to_string().contains("digest"), "{error}");
     }
 
     /// A root segment survives the round trip: every record comes back

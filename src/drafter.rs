@@ -422,6 +422,18 @@ impl AttachedDrafter {
         }
     }
 
+    /// Host bytes one committed position adds to [`Self::export_cache`]'s
+    /// image, or `None` for a kind that writes none. Read off the attached
+    /// drafter's own geometry, which is the file's: a sidecar attached by path
+    /// need not be the kind or the size the target's registry entry names.
+    pub fn image_bytes_per_token(&self) -> Option<usize> {
+        match self {
+            AttachedDrafter::Dflash(d) => Some(d.image_bytes_per_token()),
+            AttachedDrafter::Mtp(m) => Some(m.image_bytes_per_token()),
+            AttachedDrafter::Qwen4Mtp(_) => None,
+        }
+    }
+
     /// Import a stored cache prefix.
     ///
     /// The two kinds differ in what a PARTIAL import means. A block drafter's

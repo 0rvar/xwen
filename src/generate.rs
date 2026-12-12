@@ -2180,6 +2180,15 @@ impl Generator {
         self.drafter.as_ref().map(DrafterOps::max_ctx)
     }
 
+    /// Host bytes one position adds to the attached drafter's cache image, or
+    /// `None` when no drafter is attached or the attached kind writes no image
+    /// ([`AttachedDrafter::image_bytes_per_token`]).
+    pub fn drafter_image_bytes_per_token(&self) -> Option<usize> {
+        self.drafter
+            .as_ref()
+            .and_then(AttachedDrafter::image_bytes_per_token)
+    }
+
     /// Tokens the drafter's KV cache holds, 0 with no drafter attached. Equal to
     /// `cache_len()` whenever speculation is live.
     pub fn drafter_committed_len(&self) -> usize {

@@ -266,6 +266,12 @@ impl MtpDrafter {
         self.max_ctx
     }
 
+    /// Host bytes one committed position adds to [`Self::export_cache`]'s image:
+    /// the head's single layer in the trunk's KV shape.
+    pub fn image_bytes_per_token(&self) -> usize {
+        DrafterImageKind::Mtp.plane_bytes_per_token(1, self.cfg.n_kv_head, self.cfg.head_dim)
+    }
+
     /// The longest chain this head could run in one round.
     ///
     /// Unlike a block drafter this is not a property of the weights: there is no
