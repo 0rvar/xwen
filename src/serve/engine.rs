@@ -248,9 +248,14 @@ pub fn validate_model(
     // operator chose. And the SERVED checkpoint's official sidecar, which the CLI has
     // already fetched by now — worth checking because "official" does not mean "fits":
     // a custom GGUF served as its architecture's checkpoint gets that checkpoint's
-    // sidecar, and if the file's geometry differs at all, every request fails at
-    // attach. Any OTHER checkpoint's sidecar cannot be judged here — it may not even
-    // be downloaded yet — and is checked when that checkpoint attaches it.
+    // sidecar, and if the file's geometry differs at all, no request ever drafts. Any
+    // OTHER checkpoint's sidecar cannot be judged here — it may not even be
+    // downloaded yet — and is checked when that checkpoint attaches it.
+    //
+    // What a failed check costs follows who asked. A drafter the config named, by
+    // path or as the official one, fails the start. The default asked for nothing:
+    // it says what is wrong once, here, and the server starts and decodes plain,
+    // which is what the lazy attach of the same file does on every load.
     // Asked for by name, against a target whose graph has no verify seam: the
     // answer is the same one `xwen generate --draft` gives, and it is worth more
     // than the sidecar's own "does this fit" complaint, which would describe a
@@ -261,12 +266,34 @@ pub fn validate_model(
         bail!("{}", served.model.no_drafting_message());
     }
     if let Some(path) = startup_drafter(settings, served) {
-        read_draft_config(&path, cfg)
-            .with_context(|| format!("validating the drafter {}", path.display()))?;
+        let checked = read_draft_config(&path, cfg)
+            .with_context(|| format!("validating the drafter {}", path.display()));
+        if let Some(line) = startup_drafter_fault(&settings.draft, served, checked)? {
+            logger.log(ServeLog::HostLine(format!("xwen serve: {line}")));
+        }
     }
     let vocabularies = Arc::new(super::vocab::Vocabularies::new(&settings.model, served));
     vocabularies.warm(served)?;
     Ok((vocabularies, max_ctx))
+}
+
+/// What a startup check of the drafter that ended in `checked` means: the
+/// start's error when the config asked for a drafter, a line to log when the
+/// default did the asking, nothing when the drafter fits.
+fn startup_drafter_fault(
+    draft: &DraftMode,
+    served: Target,
+    checked: Result<DrafterKind>,
+) -> Result<Option<String>> {
+    match checked {
+        Ok(_) => Ok(None),
+        Err(error) if matches!(draft, DraftMode::Default) => Ok(Some(format!(
+            "the drafter for {} does not fit it, so it is served without speculative \
+             decoding: {error:#}",
+            served.model.full_name()
+        ))),
+        Err(error) => Err(error),
+    }
 }
 
 /// Which drafter startup can judge, or `None` when none can be.
@@ -8211,6 +8238,32 @@ mod tests {
         assert!(text.contains("validating the drafter"), "{text}");
         assert!(text.contains("not-a-drafter.gguf"), "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A drafter that fails its startup check stops the server only when the
+    /// config asked for it. The default asked for nothing, so its fault is one
+    /// logged line and a server that decodes plain.
+    #[test]
+    fn a_drafter_that_does_not_fit_fails_the_start_only_when_asked_for() {
+        let served = Target::official(hub::Model::Qwen27B);
+        let unfit = || Err(anyhow::anyhow!("hidden 2048 is not the target's 5120"));
+        let line = startup_drafter_fault(&DraftMode::Default, served, unfit())
+            .unwrap()
+            .expect("the default logs the fault");
+        assert!(
+            line.contains("Qwen3.6-27B") && line.contains("hidden 2048"),
+            "{line}"
+        );
+        for asked in [
+            DraftMode::Official,
+            DraftMode::Custom(std::path::PathBuf::from("/drafters/mine.gguf")),
+        ] {
+            assert!(startup_drafter_fault(&asked, served, unfit()).is_err());
+        }
+        for mode in [DraftMode::Default, DraftMode::Official] {
+            let fits = startup_drafter_fault(&mode, served, Ok(DrafterKind::Dflash)).unwrap();
+            assert_eq!(fits, None);
+        }
     }
 
     /// WHICH drafter startup can judge. The official sidecar of the checkpoint

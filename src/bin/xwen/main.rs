@@ -1813,26 +1813,55 @@ fn build_generator(
 
     if let (Some(draft), Some(path)) = (draft, draft_path) {
         let draft_start = std::time::Instant::now();
-        let dgguf = gguf::open(&path, &device)?;
-        // The drafter's cache is sized by --draft-ctx (capped at the target's
-        // context), which is also the drafting depth limit — the same rule the
-        // serve engine applies. Sizing it at the target's max_ctx would buy
-        // 4-48 KiB/token of cache for depths where drafting never pays (and
-        // OOMs outright at 262k alongside the 68 GB target).
-        let draft_ctx = draft
-            .draft_ctx
-            .unwrap_or(size.draft_ctx_default())
-            .min(generator.max_ctx());
-        let drafter = load_drafter(&dgguf, &generator, runner, &device, draft_ctx)
-            .with_context(|| format!("loading the drafter {}", path.display()))?;
-        generator.attach_drafter(drafter, draft.params(size))?;
-        eprintln!(
-            "xwen: drafter loaded in {:.1}s",
-            draft_start.elapsed().as_secs_f64()
-        );
+        // The whole attach is one fallible step: the drafter is built in full
+        // before the generator takes it, and `attach_drafter` checks it against
+        // the target before it changes anything, so a failure anywhere in here
+        // leaves a generator that decodes plain.
+        let attached = (|| -> Result<()> {
+            let dgguf = gguf::open(&path, &device)?;
+            // The drafter's cache is sized by --draft-ctx (capped at the target's
+            // context), which is also the drafting depth limit — the same rule the
+            // serve engine applies. Sizing it at the target's max_ctx would buy
+            // 4-48 KiB/token of cache for depths where drafting never pays (and
+            // OOMs outright at 262k alongside the 68 GB target).
+            let draft_ctx = draft
+                .draft_ctx
+                .unwrap_or(size.draft_ctx_default())
+                .min(generator.max_ctx());
+            let drafter = load_drafter(&dgguf, &generator, runner, &device, draft_ctx)
+                .with_context(|| format!("loading the drafter {}", path.display()))?;
+            generator.attach_drafter(drafter, draft.params(size))
+        })();
+        if unasked_drafter_or_plain(size, draft.draft.is_some(), attached)? {
+            eprintln!(
+                "xwen: drafter loaded in {:.1}s",
+                draft_start.elapsed().as_secs_f64()
+            );
+        }
     }
 
     Ok(generator)
+}
+
+/// What a drafter attach that ended in `attached` means for the run, and
+/// whether the run drafts. The rule is [`drafter_or_plain`]'s, one step later:
+/// a sidecar that is in the cache and cannot be opened, loaded or attached is
+/// the run's error only when the run asked for a drafter (`--draft`, by name or
+/// by path). A run that asked for nothing loses its drafts and says why, which
+/// is what a server does when a lazy load of the same sidecar fails.
+fn unasked_drafter_or_plain(size: Model, explicit: bool, attached: Result<()>) -> Result<bool> {
+    match attached {
+        Ok(()) => Ok(true),
+        Err(error) if !explicit => {
+            eprintln!(
+                "xwen: the drafter for {} could not be attached, so it decodes without \
+                 speculation: {error:#}",
+                size.full_name()
+            );
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Build the drafter an opened sidecar holds, whichever kind that is.
@@ -3823,6 +3852,23 @@ mod tests {
     /// A sidecar fetch that fails costs an unasked run its drafts and a run
     /// that named the drafter the run; a fetch that worked, or found that the
     /// checkpoint ships none, is passed through either way.
+    /// A cached sidecar that cannot be attached is the fetch rule one step
+    /// later: fatal for a run that asked for a drafter, a line and a plain run
+    /// for one that asked for nothing.
+    #[test]
+    fn a_failed_drafter_attach_fails_only_a_run_that_asked() {
+        let failed = || {
+            Err(anyhow::anyhow!(
+                "the sidecar's geometry is not the target's"
+            ))
+        };
+        assert!(unasked_drafter_or_plain(Model::Qwen27B, true, failed()).is_err());
+        assert!(!unasked_drafter_or_plain(Model::Qwen27B, false, failed()).unwrap());
+        for explicit in [true, false] {
+            assert!(unasked_drafter_or_plain(Model::Qwen27B, explicit, Ok(())).unwrap());
+        }
+    }
+
     #[test]
     fn a_failed_sidecar_fetch_fails_only_a_request_by_name() {
         let model = Model::Qwen3827B;
