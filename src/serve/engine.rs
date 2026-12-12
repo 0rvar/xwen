@@ -561,8 +561,10 @@ fn imaged_drafter_planes(
 /// snapshots it may keep at its horizon of `rows`; its image is made only by the LATER
 /// dispatch that pages it out, where it is counted as the outgoing term — except with a
 /// disk tier, where a hydration reads a whole stored image into host RAM, so the image
-/// at `rows` (with the drafter planes the attached drafter can take back, which are
-/// the only ones a hydration reads) is counted then. Paging the live conversation out
+/// at `rows` is counted then, with drafter planes over the attached drafter's WHOLE
+/// context: the read keeps any record that drafter could take back
+/// (`DrafterBound`), and a stored conversation can reach past this request's horizon,
+/// so the planes it brings in are bounded by the drafter and not by `rows`. Paging the live conversation out
 /// allocates its image at its current length of `outgoing` tokens plus the one tail
 /// snapshot a page-out records. Sized per request rather than from the budget or the
 /// slot cap: the trim brings the warm set back under the budget after the page-out, so
@@ -575,18 +577,23 @@ fn host_cache_growth(
     outgoing: Option<usize>,
     disk_tier: bool,
 ) -> u64 {
-    let image = |tokens: usize| -> u64 {
+    let image = |tokens: usize, draft_tokens: usize| -> u64 {
         let target = (tokens as u64).saturating_mul(model.kv_bytes_per_token() as u64);
         let draft = drafter.map_or(0, |planes| {
-            (tokens.min(planes.max_ctx) as u64).saturating_mul(planes.bytes_per_token as u64)
+            (draft_tokens.min(planes.max_ctx) as u64).saturating_mul(planes.bytes_per_token as u64)
         });
         target.saturating_add(draft)
     };
     let snapshot = model.snapshot_bytes() as u64;
+    let hydrated = if disk_tier {
+        image(rows, usize::MAX)
+    } else {
+        0
+    };
     let incoming = snapshot
         .saturating_mul(snapshots_kept.saturating_add(2) as u64)
-        .saturating_add(if disk_tier { image(rows) } else { 0 });
-    let paged_out = outgoing.map_or(0, |tokens| image(tokens).saturating_add(snapshot));
+        .saturating_add(hydrated);
+    let paged_out = outgoing.map_or(0, |tokens| image(tokens, tokens).saturating_add(snapshot));
     incoming.saturating_add(paged_out)
 }
 
@@ -3156,8 +3163,9 @@ fn hydrate_slot(
     //
     // A drafter record is read only when the attached drafter could have
     // written it and holds that many positions: its kind, its bytes a position,
-    // no more positions than its cache. Admission budgeted host RAM for exactly
-    // that, and the bound is checked against the record's header before a
+    // no more positions than its cache. Admission budgeted host RAM for one
+    // record of that size (`host_cache_growth`), one is all the read holds at
+    // a time, and the bound is checked against the record's header before a
     // plane is allocated.
     let generator = &engine.generator;
     let drafter_records = DrafterRecords::Only(
@@ -7549,6 +7557,12 @@ mod tests {
             let plain = host_cache_growth(model, 4, None, horizon, Some(2000), true);
             let drafted = host_cache_growth(model, 4, attached, horizon, Some(2000), true);
             assert_eq!(drafted - plain, (draft_ctx as u64 + 2000) * planes);
+            // A hydration can bring in planes past a short request's horizon,
+            // the stored conversation being longer than this one will run, so
+            // the incoming planes are the drafter's whole context there too.
+            let short = host_cache_growth(model, 4, attached, 1000, Some(2000), true);
+            let short_plain = host_cache_growth(model, 4, None, 1000, Some(2000), true);
+            assert_eq!(short - short_plain, (draft_ctx as u64 + 2000) * planes);
             // Without a tier only the outgoing term carries planes.
             let warm = host_cache_growth(model, 4, attached, horizon, Some(2000), false);
             let warm_plain = host_cache_growth(model, 4, None, horizon, Some(2000), false);

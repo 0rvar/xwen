@@ -839,6 +839,9 @@ impl DiskCache {
     /// allocation that fails aborts the process, which no amount of error handling
     /// downstream can turn back into a cache miss.
     fn read_chain(&self, candidate: &DiskCandidate, drafter: DrafterRecords) -> Option<Vec<Read>> {
+        // The walk runs from the tip to the root, and narrows as it goes: once a
+        // segment has yielded drafter planes, no segment under it is asked for any.
+        let mut drafter = drafter;
         let mut chain: Vec<Read> = Vec::new();
         let mut seen: Vec<u64> = Vec::new();
         let mut charged = 0u64;
@@ -910,6 +913,7 @@ impl DiskCache {
                     return None;
                 }
             };
+            drafter = drafter.below(segment.drafter.is_some());
             next = segment.parent.map(|parent| {
                 self.shared
                     .dir
@@ -4519,6 +4523,59 @@ mod tests {
         let base = tier.path(&mine[..700]);
         assert_eq!(tier.read(&base).drafter.map(|planes| planes.pos), Some(600));
         assert!(tier.read(&stored).drafter.is_none());
+    }
+
+    /// A hydration holds one set of drafter planes, the deepest its drafter can
+    /// take back: the walk from the tip stops asking once a segment has given
+    /// it one, and a tip record the drafter cannot hold does not stop it from
+    /// finding the base's.
+    #[test]
+    fn a_hydration_reads_the_deepest_planes_its_drafter_holds() {
+        let tier = Tier::new("drafter-deepest", 1 << 40);
+        let (disk, _wakes) = tier.engine_side(0);
+        let base = tokens(1, 400);
+        let mut request = tier.request(0, &base, &[400]);
+        request.drafter = Some(Arc::new(drafter(400)));
+        write_one(&tier.shared, &request);
+        let mine = tokens(1, 800);
+        let mut request = tier.request(0, &mine, &[800]);
+        request.drafter = Some(Arc::new(drafter(800)));
+        write_one(&tier.shared, &request);
+        // Two segments, each with planes of its own.
+        assert_eq!(
+            tier.read(&tier.path(&base))
+                .drafter
+                .map(|planes| planes.pos),
+            Some(400)
+        );
+        assert_eq!(
+            tier.read(&tier.path(&mine))
+                .drafter
+                .map(|planes| planes.pos),
+            Some(800)
+        );
+
+        let mut prompt = mine.clone();
+        prompt.push(9001);
+        let candidate = disk.candidate(&prompt, 0).expect("a candidate");
+        let bound = |max_pos: usize| {
+            DrafterRecords::Only(Some(disk_cache::DrafterBound {
+                kind: drafter(1).kind(),
+                max_pos,
+                bytes_per_pos: drafter(1).byte_len(),
+            }))
+        };
+        let read = |records: DrafterRecords| {
+            disk.load(&candidate, &prompt, records)
+                .expect("it reads back")
+                .drafter
+                .map(|planes| planes.pos)
+        };
+        assert_eq!(read(bound(800)), Some(800));
+        assert_eq!(read(bound(500)), Some(400));
+        assert_eq!(read(bound(300)), None);
+        assert_eq!(read(DrafterRecords::Only(None)), None);
+        assert_eq!(read(DrafterRecords::All), Some(800));
     }
 
     /// A conversation's history can outrun the rows behind it — a cancelled job

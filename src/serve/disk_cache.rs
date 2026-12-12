@@ -743,9 +743,10 @@ pub enum DrafterRecords {
 
 /// The drafter records a hydration reads: the attached drafter's kind and
 /// geometry, over no more positions than its cache holds. That is what
-/// admission priced, `max_pos * bytes_per_pos` at most, so a record written
+/// admission priced, `max_pos * bytes_per_pos`, so a record written
 /// under a larger `draft.ctx` or by a sidecar with more layers is never
-/// allocated at its stored size.
+/// allocated at its stored size. One such record is held at a time: the walk
+/// stops asking once it has one ([`DrafterRecords::below`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrafterBound {
     pub kind: DrafterImageKind,
@@ -754,6 +755,21 @@ pub struct DrafterBound {
 }
 
 impl DrafterRecords {
+    /// What to ask of the segments under one that was just read, walking a
+    /// chain from its tip: nothing more once a hydration holds a set of planes.
+    ///
+    /// Only one set can be installed and the deepest wins
+    /// ([`super::disk_tier`]'s compose), a segment's planes reaching into its
+    /// own span, so every set under the first one found would be allocated,
+    /// held until the chain is composed, and dropped. A read of every record
+    /// is a rewrite's and keeps asking for all of them.
+    pub(super) fn below(self, found: bool) -> Self {
+        match self {
+            DrafterRecords::Only(Some(_)) if found => DrafterRecords::Only(None),
+            other => other,
+        }
+    }
+
     fn keeps(self, stored: &DrafterRecordHeader) -> bool {
         match self {
             DrafterRecords::All => true,
@@ -1338,6 +1354,16 @@ mod tests {
             bytes_per_pos: DrafterImageKind::Dflash.plane_bytes_per_token(2, N_KV, HEAD_DIM),
         };
         assert_eq!(draft.byte_len(), SPAN * fits.bytes_per_pos);
+        // A walk down a chain stops asking once a hydration holds a record;
+        // a read of everything, and one that has found nothing, ask on.
+        let asking = DrafterRecords::Only(Some(fits));
+        assert_eq!(asking.below(true), DrafterRecords::Only(None));
+        assert_eq!(asking.below(false), asking);
+        assert_eq!(DrafterRecords::All.below(true), DrafterRecords::All);
+        assert_eq!(
+            DrafterRecords::Only(None).below(true),
+            DrafterRecords::Only(None)
+        );
         for skipping in [
             DrafterRecords::Only(None),
             DrafterRecords::Only(Some(DrafterBound {
