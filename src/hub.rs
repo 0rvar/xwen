@@ -2388,7 +2388,8 @@ enum LinkOutcome {
     /// A pointer resolving to the same blob was already there, written by
     /// another process or an earlier pass.
     AlreadyThere,
-    /// Something else is at the destination; it is left alone.
+    /// Something else is at the destination, a file or a pointer that
+    /// resolves somewhere; it is left alone.
     Occupied,
 }
 
@@ -2400,6 +2401,14 @@ enum LinkOutcome {
 /// `snapshots/`, snapshot or subdirectory never carries the write outside the
 /// repo. The link text is [`pointer_target`]'s, the form hf-hub writes, and
 /// a link that does not then resolve to `blob` is removed and reported.
+///
+/// A dangling symlink at the destination is replaced. No lookup can read
+/// through it, so nothing is lost, and no hub client leaves one behind on its
+/// way to a good state: hf-hub and `huggingface_hub` both move the finished
+/// blob into place before they write its pointer. Leaving it would block the
+/// file for good, a retry meeting the same dead link every time. The new
+/// pointer is written beside it and renamed over it, so a reader sees the old
+/// link or the new one and never a gap.
 fn link_pointer(repo_canon: &Path, commit: &str, rel: &Path, blob: &Path) -> Result<LinkOutcome> {
     ensure!(is_cache_name(commit), "{commit:?} is not a commit name");
     ensure!(
@@ -2447,14 +2456,41 @@ fn link_pointer(repo_canon: &Path, commit: &str, rel: &Path, blob: &Path) -> Res
             )
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(if resolves_to_blob(&destination) {
-                LinkOutcome::AlreadyThere
-            } else {
-                LinkOutcome::Occupied
-            })
+            if resolves_to_blob(&destination) {
+                return Ok(LinkOutcome::AlreadyThere);
+            }
+            if !is_dangling_link(&destination) {
+                return Ok(LinkOutcome::Occupied);
+            }
+            let name = destination
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("empty file name")?;
+            let staged = dir.join(format!(".{name}.{}.relink", std::process::id()));
+            std::fs::remove_file(&staged).ok();
+            std::os::unix::fs::symlink(pointer_target(rel, etag), &staged)
+                .with_context(|| format!("linking {}", staged.display()))?;
+            if let Err(err) = std::fs::rename(&staged, &destination) {
+                std::fs::remove_file(&staged).ok();
+                return Err(err)
+                    .with_context(|| format!("replacing the dead link {}", destination.display()));
+            }
+            ensure!(
+                resolves_to_blob(&destination),
+                "{} did not resolve to {} once relinked",
+                destination.display(),
+                blob.display()
+            );
+            Ok(LinkOutcome::Linked)
         }
         Err(err) => Err(err).with_context(|| format!("linking {}", destination.display())),
     }
+}
+
+/// Whether `path` is a symlink whose target does not exist.
+fn is_dangling_link(path: &Path) -> bool {
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    is_link && std::fs::metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// The cached drafter sidecar for `model`, or `None` — which is also the answer
@@ -2758,9 +2794,9 @@ struct CarryReport {
 /// names, verified on disk, so nothing is linked on the strength of a name or
 /// an old pointer alone, and a file that changed is left missing for the next
 /// lookup to download. Best-effort: a failed question or link is recorded in
-/// the report and the pass continues. So is a destination that holds
-/// something else, a dangling pointer included: the lookups would not find
-/// the file there.
+/// the report and the pass continues. So is a destination that came to
+/// hold something else while the pass ran; a dangling pointer there is
+/// replaced ([`link_pointer`]).
 ///
 /// `live` is the snapshot `refs/main` names, when it names one other than
 /// `commit`. Its files are the ones the lookups can find now, so the report
@@ -2820,7 +2856,10 @@ fn carry_into(
             Ok(LinkOutcome::Occupied) => fail(
                 &mut report,
                 name,
-                "its place in the snapshot holds a pointer to something else".into(),
+                format!(
+                    "{} holds something other than its pointer; remove it",
+                    target.join(&rel).display()
+                ),
             ),
             Err(err) => fail(&mut report, name, format!("{err:#}")),
         }
@@ -4660,8 +4699,8 @@ mod tests {
         // A file only the older snapshot holds, which the hub cannot answer
         // for, and one whose place in the new snapshot is a dead pointer.
         pointer(&older, "stale.gguf", "9a", "../../");
-        pointer(&old, "blocked.gguf", "ab", "../../");
-        std::os::unix::fs::symlink("../../blobs/absent", new.join("blocked.gguf")).unwrap();
+        pointer(&old, "relinked.gguf", "ab", "../../");
+        std::os::unix::fs::symlink("../../blobs/absent", new.join("relinked.gguf")).unwrap();
 
         let asked = std::cell::RefCell::new(Vec::new());
         let report = carry_into(&repo, "new2", Some("old1"), |name| {
@@ -4671,34 +4710,37 @@ mod tests {
                 "trunk-2.gguf" => Ok(Some("bb".into())),
                 "changed.gguf" => Ok(Some("c9".into())),
                 "sub/nested.json" => Ok(Some("ff".into())),
-                "blocked.gguf" => Ok(Some("ab".into())),
+                "relinked.gguf" => Ok(Some("ab".into())),
                 _ => Err("offline".into()),
             }
         });
+        // A dead pointer in a file's place is replaced, not a failure: a
+        // retry would meet the same dead pointer.
         assert_eq!(
             report.carried,
-            ["sub/nested.json", "trunk-1.gguf", "trunk-2.gguf"]
-        );
-        // What went wrong with a file of the live snapshot is a failure, a
-        // dead pointer in its place included; with a file only an older
-        // snapshot holds it is a note.
-        assert_eq!(
-            report.failed,
             [
-                (
-                    "blocked.gguf".into(),
-                    "its place in the snapshot holds a pointer to something else".into()
-                ),
-                ("gone.gguf".into(), "offline".into())
+                "relinked.gguf",
+                "sub/nested.json",
+                "trunk-1.gguf",
+                "trunk-2.gguf"
             ]
         );
+        // What went wrong with a file of the live snapshot is a failure; with
+        // a file only an older snapshot holds it is a note.
+        assert_eq!(report.failed, [("gone.gguf".into(), "offline".into())]);
         assert_eq!(report.unchecked, [("stale.gguf".into(), "offline".into())]);
         // A live file that is another blob upstream is named, not failed.
         assert_eq!(report.changed, ["changed.gguf"]);
-        std::fs::remove_file(new.join("blocked.gguf")).unwrap();
-        std::fs::remove_file(old.join("blocked.gguf")).unwrap();
         std::fs::remove_file(older.join("stale.gguf")).unwrap();
+        // Nothing of the relink is left beside the pointer.
+        let names: Vec<_> = std::fs::read_dir(&new)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains("relink"))
+            .collect();
+        assert_eq!(names, ["relinked.gguf"]);
         for (file, blob) in [
+            ("relinked.gguf", "ab"),
             ("trunk-1.gguf", "aa"),
             ("trunk-2.gguf", "bb"),
             ("sub/nested.json", "ff"),
@@ -4788,6 +4830,27 @@ mod tests {
         assert_eq!(
             std::fs::read(repo.join("snapshots/c1/x.gguf")).unwrap(),
             b"a"
+        );
+        // A plain file in the pointer's place is left alone too.
+        std::fs::write(repo.join("snapshots/c1/plain.gguf"), b"p").unwrap();
+        assert_eq!(
+            link_pointer(&canon, "c1", Path::new("plain.gguf"), &other).unwrap(),
+            LinkOutcome::Occupied
+        );
+        assert_eq!(
+            std::fs::read(repo.join("snapshots/c1/plain.gguf")).unwrap(),
+            b"p"
+        );
+        // A link to a blob that is gone is the one thing replaced.
+        std::os::unix::fs::symlink("../../blobs/gone", repo.join("snapshots/c1/dead.gguf"))
+            .unwrap();
+        assert_eq!(
+            link_pointer(&canon, "c1", Path::new("dead.gguf"), &other).unwrap(),
+            LinkOutcome::Linked
+        );
+        assert_eq!(
+            std::fs::read_link(repo.join("snapshots/c1/dead.gguf")).unwrap(),
+            Path::new("../../blobs/bb")
         );
         let _ = std::fs::remove_dir_all(&root);
     }
