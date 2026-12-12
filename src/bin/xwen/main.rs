@@ -298,7 +298,8 @@ struct DraftArgs {
     /// checkpoints, whose sidecar proposes a whole block in one forward (and
     /// where this is clamped to block_size-1 anyway), and 4 on 3.8-27b, whose
     /// MTP head pays a forward per step (fitted 2026-08-15; depths 5, 6 and 8
-    /// all measured worse), and 3 on qwen4-35b, llama.cpp's chain default.
+    /// all measured worse), and 3 on qwen4-35b (fitted 2026-12-11 over depths
+    /// 1 to 4; it is llama.cpp's chain default too).
     #[arg(long)]
     draft_max: Option<usize>,
     /// Discard a round's whole draft if fewer than this many are collected.

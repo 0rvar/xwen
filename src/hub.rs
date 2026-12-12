@@ -1894,10 +1894,13 @@ impl Model {
     /// paused) and drafting stops paying at all — the ceiling is real and the
     /// controller finds it.
     ///
-    /// Qwen4-35B-A3B's head starts at 3, llama.cpp's default for a chain, and is
-    /// not fitted: its verify forward costs more per row than the dense 27B's,
-    /// so the 3.8 arm's 4 does not transfer. That is why the depth is a field
-    /// of the checkpoint's drafter and not a property of the kind.
+    /// Qwen4-35B-A3B's head is 3, fitted 2026-12-11 over depths 1 to 4 at
+    /// floors 0.3, 0.5 and 0.7 with pausing off, and llama.cpp's default for a
+    /// chain as well: code wants 3 (+30.1 to +32.6% of plain against +25.2 to
+    /// +30.4% at depth 2 and +25.4 to +27.3% at 4) and depth 4 loses on chat at
+    /// every floor. Its verify forward costs more per row than the dense
+    /// 27B's, so the 3.8 arm's 4 does not transfer. That is why the depth is a
+    /// field of the checkpoint's drafter and not a property of the kind.
     ///
     /// A default only. `--draft-max` and the serve config's `draft.max` override
     /// it, which is what lets a sweep explore depth without a rebuild — the
