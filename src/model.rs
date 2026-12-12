@@ -143,6 +143,10 @@ pub(crate) struct Layer {
 /// harness and the DFlash drafter.
 pub struct XwenModel {
     pub(crate) cfg: XwenConfig,
+    /// The wide prefill chunk this load takes, from the identity it was
+    /// loaded under ([`crate::config::Identity::wide_prefill_chunk`]). `None`
+    /// on a load nobody identified.
+    pub(crate) wide_prefill: Option<crate::hub::WidePrefillChunk>,
     pub(crate) device: Device,
     /// Dequantized token embeddings `[vocab, hidden]`, f16 on Metal (halves the
     /// 1.2GB f32 footprint) or f32 elsewhere. Rows are gathered per forward.
@@ -315,9 +319,32 @@ impl XwenModel {
         runner: ExpertRunner,
         max_ctx: usize,
     ) -> Result<Self> {
+        Self::load_wide(source, None, runner, max_ctx)
+    }
+
+    /// [`XwenModel::load`] under the identity the caller resolved for the
+    /// file, which is what grants a checkpoint's wide prefill chunk
+    /// ([`crate::config::Identity::wide_prefill_chunk`]) and the admission
+    /// that goes with it. `load` is this with no identity: the architecture's
+    /// widths.
+    pub fn load_identified(
+        source: crate::checkpoint::CheckpointSource,
+        identity: crate::config::Identity,
+        runner: ExpertRunner,
+        max_ctx: usize,
+    ) -> Result<Self> {
+        Self::load_wide(source, identity.wide_prefill_chunk(), runner, max_ctx)
+    }
+
+    fn load_wide(
+        source: crate::checkpoint::CheckpointSource,
+        wide: Option<crate::hub::WidePrefillChunk>,
+        runner: ExpertRunner,
+        max_ctx: usize,
+    ) -> Result<Self> {
         match source {
             crate::checkpoint::CheckpointSource::Gguf(gguf) => {
-                Self::load_gguf(gguf, runner, max_ctx, None)
+                Self::load_gguf(gguf, runner, max_ctx, None, wide)
             }
             crate::checkpoint::CheckpointSource::SafeTensors(set, device) => {
                 set.config()
@@ -413,7 +440,14 @@ impl XwenModel {
                 })?;
             crate::memory::admit(
                 "qwen3 load",
-                language_peak_bytes(weight_bytes, 0, &cfg, max_ctx.min(KV_INITIAL_CTX), max_ctx),
+                language_peak_bytes(
+                    weight_bytes,
+                    0,
+                    &cfg,
+                    None,
+                    max_ctx.min(KV_INITIAL_CTX),
+                    max_ctx,
+                ),
             )?;
         }
         let crate::qwen3::Qwen3Weights {
@@ -505,6 +539,7 @@ impl XwenModel {
         let cfg_eps = cfg.rms_eps;
         Ok(Self {
             cfg,
+            wide_prefill: None,
             device,
             lm_head: LmHead::Bf16(embed.clone()),
             embed,
@@ -551,7 +586,7 @@ impl XwenModel {
         let crate::checkpoint::CheckpointSource::Gguf(gguf) = source else {
             bail!("a wrong Flint graph is built from the Flint GGUF");
         };
-        let model = Self::load_gguf(gguf, runner, max_ctx, Some(wrong))?;
+        let model = Self::load_gguf(gguf, runner, max_ctx, Some(wrong), None)?;
         ensure!(
             model.cfg.arch == Arch::Flint,
             "a wrong Flint graph needs a Flint checkpoint"
@@ -564,6 +599,7 @@ impl XwenModel {
         runner: ExpertRunner,
         max_ctx: usize,
         wrong: Option<crate::flint::attention::WrongGraph>,
+        wide: Option<crate::hub::WidePrefillChunk>,
     ) -> Result<Self> {
         let mut cfg = XwenConfig::from_gguf(&gguf.content)?;
         Self::check_arch(&cfg)?;
@@ -583,7 +619,14 @@ impl XwenModel {
             let (weights, ple) = gguf_weight_bytes(&gguf);
             crate::memory::admit(
                 "language load",
-                language_peak_bytes(weights, ple, &cfg, max_ctx.min(KV_INITIAL_CTX), max_ctx),
+                language_peak_bytes(
+                    weights,
+                    ple,
+                    &cfg,
+                    wide,
+                    max_ctx.min(KV_INITIAL_CTX),
+                    max_ctx,
+                ),
             )?;
         }
         let w = Weights::from_gguf(gguf.clone());
@@ -779,6 +822,7 @@ impl XwenModel {
 
         Ok(Self {
             cfg,
+            wide_prefill: wide,
             device,
             embed,
             layers,
@@ -825,12 +869,15 @@ impl XwenModel {
     }
 
     /// Prompt tokens for the prefill forward that starts at absolute position
-    /// `pos`: the architecture's context tiering (`Arch::prefill_chunk_at`)
-    /// unless a width is pinned, in which case that width is used at every
-    /// position. A caller that re-chunks a span asks again at each chunk's own
-    /// start, so a span that crosses a tier boundary narrows inside itself.
+    /// `pos`: this load's wide chunk while it applies
+    /// ([`crate::hub::Model::wide_prefill_chunk`]), else the architecture's
+    /// context tiering (`Arch::prefill_chunk_at`); or the pinned width, which
+    /// is used at every position. A caller that re-chunks a span asks again at
+    /// each chunk's own start, so a span that crosses the wide bound or a tier
+    /// boundary narrows inside itself.
     pub fn prefill_chunk_at(&self, pos: usize) -> usize {
-        crate::ops::prefill_chunk_override().unwrap_or_else(|| self.cfg.prefill_chunk_at(pos))
+        crate::ops::prefill_chunk_override()
+            .unwrap_or_else(|| self.cfg.arch.wide_chunk_at(self.wide_prefill, pos))
     }
 
     /// A whole prompt split into the chunks a one-shot prefill from position 0
@@ -840,9 +887,11 @@ impl XwenModel {
     /// context, which is what separates this from
     /// [`XwenModel::prefill_span_chunks`]. A pinned width is used throughout.
     pub fn oneshot_chunks<'a>(&self, tokens: &'a [u32]) -> Vec<&'a [u32]> {
-        let widths = self
-            .cfg
-            .oneshot_chunk_widths(crate::ops::prefill_chunk_override(), tokens.len());
+        let widths = self.cfg.arch.oneshot_chunk_widths(
+            self.wide_prefill,
+            crate::ops::prefill_chunk_override(),
+            tokens.len(),
+        );
         let mut rest = tokens;
         let mut chunks = Vec::with_capacity(widths.len());
         for width in widths {
@@ -858,8 +907,12 @@ impl XwenModel {
     /// width), so a caller that splits a span itself hands over chunks this
     /// would not re-split.
     pub fn prefill_span_chunks(&self, start: usize, len: usize) -> Vec<usize> {
-        self.cfg
-            .span_chunk_widths(crate::ops::prefill_chunk_override(), start, len)
+        self.cfg.arch.span_chunk_widths(
+            self.wide_prefill,
+            crate::ops::prefill_chunk_override(),
+            start,
+            len,
+        )
     }
 
     /// Whether a caller feeding a span chunk by chunk should drain the device
@@ -2066,6 +2119,7 @@ fn language_peak_bytes(
     weights: u64,
     ple: u64,
     cfg: &XwenConfig,
+    wide: Option<crate::hub::WidePrefillChunk>,
     slots: usize,
     max_ctx: usize,
 ) -> u64 {
@@ -2083,7 +2137,7 @@ fn language_peak_bytes(
         .saturating_add(ple.min(4 * GIB))
         .saturating_add(kv_bytes(cfg, slots))
         .saturating_add(state)
-        .saturating_add(language_scratch_bytes(cfg, slots, max_ctx))
+        .saturating_add(language_scratch_bytes(cfg, wide, slots, max_ctx))
 }
 
 /// The scratch term of [`language_peak_bytes`]: what a prefill holds beyond
@@ -2093,9 +2147,14 @@ fn language_peak_bytes(
 /// it is [`WIDE_CHUNK_SCRATCH_FLOOR`], fitted to that checkpoint's measured
 /// peaks: the per-element transient constant is calibrated on Flash-Next's
 /// sparse route and reads 6 GiB for a 4096-row forward that measures 14 GB.
-fn language_scratch_bytes(cfg: &XwenConfig, slots: usize, max_ctx: usize) -> u64 {
+fn language_scratch_bytes(
+    cfg: &XwenConfig,
+    wide: Option<crate::hub::WidePrefillChunk>,
+    slots: usize,
+    max_ctx: usize,
+) -> u64 {
     if cfg.arch.tapers_prefill_chunk() {
-        tapering_scratch_bytes(cfg.arch, cfg.wide_prefill_chunk(), max_ctx)
+        tapering_scratch_bytes(cfg.arch, wide, max_ctx)
     } else {
         flint_scratch_bytes(cfg.arch, slots).max(8 * (1u64 << 30))
     }
@@ -2456,9 +2515,20 @@ mod tests {
             peak_prefill_transient_bytes(Arch::Qwen4Exp, Some(wide), wide.below),
             per * (wide.width * wide.below) as u64
         );
+        // Inside a window where the wide chunk is the widest forward it
+        // raises the peak; at the default window the floor tier's last
+        // forward is wider than either and the two walks price the same.
+        assert_eq!(
+            peak_prefill_transient_bytes(Arch::Qwen4Exp, Some(wide), 20_000),
+            per * (wide.width * wide.below) as u64
+        );
         assert!(
-            peak_prefill_transient_bytes(Arch::Qwen4Exp, Some(wide), 262_144)
-                >= peak_prefill_transient_bytes(Arch::Qwen4Exp, None, 262_144)
+            peak_prefill_transient_bytes(Arch::Qwen4Exp, Some(wide), 20_000)
+                > peak_prefill_transient_bytes(Arch::Qwen4Exp, None, 20_000)
+        );
+        assert_eq!(
+            peak_prefill_transient_bytes(Arch::Qwen4Exp, Some(wide), 262_144),
+            peak_prefill_transient_bytes(Arch::Qwen4Exp, None, 262_144)
         );
 
         // A 64k window ends inside the 1024 tier, and the 2048-wide chunk that

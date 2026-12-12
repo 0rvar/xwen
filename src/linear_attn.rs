@@ -61,6 +61,22 @@ thread_local! {
     static THREAD_FORWARDS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
+// Test seams of the fused forward, per thread: how many forwards issued the z
+// projection ahead of the scan and how many behind it, and a switch that makes
+// the projection fail.
+#[cfg(test)]
+thread_local! {
+    static THREAD_Z_ORDERS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    static FAIL_Z_PROJECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `(z ahead of the scan, z behind it)`: the fused forwards this thread has
+/// run in each order.
+#[cfg(test)]
+fn thread_z_orders() -> (u64, u64) {
+    THREAD_Z_ORDERS.get()
+}
+
 /// Count one forward down the fused path (`fused`) or the reference scan.
 fn note_forward(fused: bool) {
     let counter = if fused {
@@ -311,6 +327,10 @@ impl LinearAttnBlock {
         // AFTER, which measures faster; decode and verify spans keep it ahead
         // (`ops::gdn_z_first` has the rule and the figures).
         let project_z = |prof: &mut Option<gdn_profile::BlockProfile>| -> Result<Tensor> {
+            #[cfg(test)]
+            if FAIL_Z_PROJECTION.get() {
+                anyhow::bail!("the z projection failed (injected by a test)");
+            }
             let z = gdn_profile::rep(prof, || self.z_proj.forward(x_normed))?; // [seq, v_dim]
             gdn_profile::step(prof, dev, Step::GateProj, self.z_proj.weight_bytes(seq))?;
             Ok(z)
@@ -320,9 +340,22 @@ impl LinearAttnBlock {
         } else {
             None
         };
+        #[cfg(test)]
+        THREAD_Z_ORDERS.with(|c| {
+            let (first, after) = c.get();
+            c.set(if z_first {
+                (first + 1, after)
+            } else {
+                (first, after + 1)
+            });
+        });
 
         let eps = self.rms_eps as f32;
-        let o = if seq > 1 && cache.linear_trail_armed() {
+        // The scan's result and the state it leaves are held here and
+        // committed to the cache only once the z projection has been issued
+        // too, so a forward that fails on either side of the scan leaves the
+        // layer at its entry position.
+        let (o, states) = if seq > 1 && cache.linear_trail_armed() {
             let (o, trail) = gdn_profile::rep(&prof, || {
                 crate::ops::dup(crate::ops::DupStage::Gdn, seq, || {
                     crate::ops::dup(crate::ops::DupStage::GdnScan, seq, || {
@@ -353,12 +386,7 @@ impl LinearAttnBlock {
                     trail.narrow(0, seq - 1 - t, 1)?.squeeze(0)?,
                 ));
             }
-            cache.advance_linear(seq, states)?;
-            // The trail's copies are device work, so this glue close syncs like
-            // a kernel step: charged to the glue bucket, not to the norm whose
-            // sync would otherwise drain it.
-            gdn_profile::step(&mut prof, dev, Step::Glue, 0)?;
-            o
+            (o, states)
         } else {
             let (o, next_s) = gdn_profile::rep(&prof, || {
                 crate::ops::dup(crate::ops::DupStage::Gdn, seq, || {
@@ -368,15 +396,18 @@ impl LinearAttnBlock {
                 })
             })?;
             gdn_profile::step(&mut prof, dev, Step::Scan, bytes.scan(1))?;
-            cache.advance_linear(seq, vec![(next_conv_state, next_s)])?;
-            gdn_profile::step(&mut prof, dev, Step::Glue, 0)?;
-            o
+            (o, vec![(next_conv_state, next_s)])
         };
 
         let z = match z_before_scan {
             Some(z) => z,
             None => project_z(&mut prof)?,
         };
+        cache.advance_linear(seq, states)?;
+        // The trail's copies are device work, so this glue close syncs like a
+        // kernel step: charged to the glue bucket, not to the norm whose sync
+        // would otherwise drain it.
+        gdn_profile::step(&mut prof, dev, Step::Glue, 0)?;
         let zr = z.reshape((seq, self.v_heads, self.head_dim))?;
         let o = gdn_profile::rep(&prof, || {
             crate::ops::dup(crate::ops::DupStage::Gdn, seq, || {
@@ -1335,6 +1366,109 @@ mod tests {
                 first == after,
                 "seq {seq} armed {armed}: z before the scan and z after it differ"
             );
+        }
+    }
+
+    /// Which order a forward takes is the predicate's answer for its row
+    /// count, counted where the forward issues the projection: a verify-span
+    /// width keeps z ahead of the scan and a prefill width moves it behind,
+    /// unless the kill switch this process was launched under restores the
+    /// old order everywhere.
+    #[test]
+    fn a_forward_takes_the_z_order_its_row_count_asks_for() {
+        let Ok(metal) = crate::gguf::metal_device() else {
+            return;
+        };
+        let _guard = path_lock();
+        let (kh, vh, hidden) = (16usize, 32usize, 256usize);
+        let cfg = cfg_for(kh, vh, 128, hidden);
+        let block = build_on(&random_block(&cfg, hidden, 0x710), &cfg, &metal);
+        if crate::ops::delta_classic() {
+            return; // the reference scan has one order
+        }
+        let classic = crate::ops::gdn_z_first_classic();
+        for &seq in &[1usize, 2, 16, 17, 64] {
+            let x =
+                Tensor::from_vec(seeded_vec(seq * hidden, 0x711), (seq, hidden), &metal).unwrap();
+            let mut cache = cache_on(&cfg, &metal, 128);
+            let (first, after) = thread_z_orders();
+            block.forward(&x, &mut cache).unwrap();
+            let (first_now, after_now) = thread_z_orders();
+            let want_after = seq > crate::ops::GDN_Z_AFTER_SCAN_MIN_ROWS && !classic;
+            assert_eq!(
+                (first_now - first, after_now - after),
+                if want_after { (0, 1) } else { (1, 0) },
+                "{seq} rows (XWEN_GDN_Z_FIRST_CLASSIC set: {classic})"
+            );
+        }
+    }
+
+    /// A z projection that fails leaves the layer where the forward found it,
+    /// in either order and under an armed trail: the cache has not advanced
+    /// and its state is the entry state, so the same forward run again lands
+    /// where an undisturbed one lands.
+    #[test]
+    fn a_failed_z_projection_leaves_the_cache_at_its_entry_position() {
+        let Ok(metal) = crate::gguf::metal_device() else {
+            return;
+        };
+        let _guard = path_lock();
+        let (kh, vh, hidden) = (16usize, 32usize, 256usize);
+        let cfg = cfg_for(kh, vh, 128, hidden);
+        let block = build_on(&random_block(&cfg, hidden, 0x720), &cfg, &metal);
+        let bits = |t: &Tensor| flat(t).iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let rows = |n: usize, seed: u64| {
+            Tensor::from_vec(seeded_vec(n * hidden, seed), (n, hidden), &metal).unwrap()
+        };
+
+        for &(seq, z_first, armed) in &[
+            (40usize, false, false),
+            (40, true, false),
+            (6, false, true),
+            (6, true, true),
+        ] {
+            let label = format!("{seq} rows, z first {z_first}, armed {armed}");
+            let prime = |cache: &mut LayerCache| {
+                block
+                    .forward_fused_ordered(&rows(3, 0x721), cache, true)
+                    .unwrap();
+            };
+            let mut cache = cache_on(&cfg, &metal, 128);
+            prime(&mut cache);
+            let _ckpt = armed.then(|| cache.checkpoint(seq).unwrap());
+            let (conv, delta) = cache.linear_state().unwrap();
+            let entry = (cache.len(), bits(&conv), bits(&delta));
+
+            let x = rows(seq, 0x722);
+            FAIL_Z_PROJECTION.set(true);
+            let failed = block.forward_fused_ordered(&x, &mut cache, z_first);
+            FAIL_Z_PROJECTION.set(false);
+            assert!(
+                failed.is_err(),
+                "{label}: the injected failure did not surface"
+            );
+            let (conv, delta) = cache.linear_state().unwrap();
+            assert_eq!(
+                (cache.len(), bits(&conv), bits(&delta)),
+                entry,
+                "{label}: a failed forward moved the cache"
+            );
+
+            let got = block
+                .forward_fused_ordered(&x, &mut cache, z_first)
+                .unwrap();
+            let mut clean = cache_on(&cfg, &metal, 128);
+            prime(&mut clean);
+            let _clean_ckpt = armed.then(|| clean.checkpoint(seq).unwrap());
+            let want = block
+                .forward_fused_ordered(&x, &mut clean, z_first)
+                .unwrap();
+            assert_eq!(bits(&got), bits(&want), "{label}: the retry's output");
+            assert_eq!(cache.len(), clean.len(), "{label}");
+            let ((c1, d1), (c2, d2)) =
+                (cache.linear_state().unwrap(), clean.linear_state().unwrap());
+            assert_eq!(bits(&c1), bits(&c2), "{label}: the retry's conv window");
+            assert_eq!(bits(&d1), bits(&d2), "{label}: the retry's delta state");
         }
     }
 

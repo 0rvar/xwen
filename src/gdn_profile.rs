@@ -85,8 +85,10 @@ use candle_core::{Device, Tensor};
 
 use crate::host_log::host_line;
 
-/// One step of a DeltaNet block's forward. Ordered as the fused path runs them;
-/// the report prints them in this order and omits the ones no block ran (the
+/// One step of a DeltaNet block's forward. Ordered as the fused path runs them
+/// at one row and on a verify span; a wider forward issues `GateProj` after
+/// `Scan` (`ops::gdn_z_first`) and is reported in this order all the same.
+/// The report prints them in this order and omits the ones no block ran (the
 /// fused path never runs `QkNorm`, whose work lives inside the scan kernel's
 /// load stage; the reference path runs every one).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

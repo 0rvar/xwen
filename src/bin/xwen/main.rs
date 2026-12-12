@@ -882,7 +882,8 @@ struct ServeArgs {
     /// conversation: the architecture's fitted chunk up to 48k tokens of
     /// context, halved for each doubling past it, so a forward's GPU
     /// transients stay inside the working set the weights and the KV cache
-    /// leave. A value pins one width at every position; 0 means unset.
+    /// leave. Qwen4-35B-A3B takes 4096 while its cache holds at most 16,384
+    /// tokens. A value pins one width at every position; 0 means unset.
     #[arg(long, value_name = "TOKENS")]
     prefill_chunk: Option<usize>,
 }

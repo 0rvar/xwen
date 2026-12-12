@@ -547,7 +547,8 @@ pub struct ServeSettings {
     /// Prompt tokens per prefill forward, at every position. `None` — which is
     /// what an absent or zero setting resolves to — leaves the width to the
     /// architecture's own tiering, which narrows it as the cache lengthens
-    /// (`Arch::prefill_chunk_at`). `XWEN_PREFILL_CHUNK` outranks this.
+    /// (`Arch::prefill_chunk_at`), under the served checkpoint's wide chunk
+    /// where it has one. `XWEN_PREFILL_CHUNK` outranks this.
     pub prefill_chunk: Option<usize>,
     /// `None` keeps the model loaded forever.
     pub idle_unload: Option<Duration>,
@@ -1538,7 +1539,8 @@ context_length = {ctx}
 # Prompt tokens per prefill forward. Commented out, the width adapts to the
 # conversation: the architecture's fitted chunk (2048 on the MoE checkpoints,
 # 512 on the dense ones) up to {sparse_min_kv} tokens of context, then halved for each
-# doubling past it, down to 512. A forward's GPU transients — the attention
+# doubling past it, down to 512. Qwen4-35B-A3B takes 4096 while its cache holds
+# at most 16,384 tokens. A forward's GPU transients — the attention
 # mask, the score tile, the sparse route's gathered columns — are all
 # proportional to the chunk times the cache length, while what the weights and
 # the KV cache leave of the GPU working set is fixed, so a constant chunk is

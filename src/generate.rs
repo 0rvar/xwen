@@ -1525,13 +1525,12 @@ impl Generator {
         // One identity for everything that follows the checkpoint rather than
         // the architecture: the tokenizer, the chat dialect, the shape a
         // forced reasoning close takes.
-        let checkpoint = source
-            .identify(&cfg, entry, "the checkpoint it was opened as")?
-            .model();
+        let identity = source.identify(&cfg, entry, "the checkpoint it was opened as")?;
+        let checkpoint = identity.model();
         let tok = Self::load_tokenizer(&source, tokenizer, checkpoint)?;
         let dialect = checkpoint.chat_dialect();
         let sampler = Sampler::new(sampling, cfg.eog_tokens.clone(), tok.vocab_size());
-        let model = XwenModel::load(source, runner, max_ctx)?;
+        let model = XwenModel::load_identified(source, identity, runner, max_ctx)?;
         let mut generator = Self::new(model, tok, sampler);
         generator.tight_think_close = dialect.closes_thinking_tight();
         Ok(generator)

@@ -102,6 +102,19 @@ impl Identity {
             Identity::Official(model) | Identity::Assumed(model) => model,
         }
     }
+
+    /// The wide prefill chunk this load takes
+    /// ([`crate::hub::Model::wide_prefill_chunk`]): the checkpoint's, when the
+    /// file is that checkpoint by its name or by the caller's selection. An
+    /// ASSUMED file takes none. The width is fitted to the registry file's
+    /// memory, and a file that only shares the architecture and the
+    /// vocabulary can be any size at any quantization.
+    pub fn wide_prefill_chunk(self) -> Option<crate::hub::WidePrefillChunk> {
+        match self {
+            Identity::Official(model) => model.wide_prefill_chunk(),
+            Identity::Assumed(_) => None,
+        }
+    }
 }
 
 /// Activation applied to the DeltaNet z-gate (`attn_gate`'s output) before the
@@ -151,6 +164,58 @@ pub fn prefill_span_chunks(
 }
 
 impl Arch {
+    /// The prefill chunk for a forward that starts at absolute position `pos`
+    /// on a load that holds `wide`: the wide chunk while it applies, else the
+    /// architecture's context tiering ([`Arch::prefill_chunk_at`]).
+    pub fn wide_chunk_at(&self, wide: Option<crate::hub::WidePrefillChunk>, pos: usize) -> usize {
+        crate::hub::WidePrefillChunk::at(wide, pos, self.prefill_chunk_at(pos))
+    }
+
+    /// The same for the one-shot paths, which do not tier: the wide chunk
+    /// while it applies, else the architecture's fitted width at every
+    /// position ([`Arch::prefill_chunk_default`]).
+    pub fn wide_chunk_untiered_at(
+        &self,
+        wide: Option<crate::hub::WidePrefillChunk>,
+        pos: usize,
+    ) -> usize {
+        crate::hub::WidePrefillChunk::at(wide, pos, self.prefill_chunk_default())
+    }
+
+    /// The chunk widths a tiered prefill span of `len` tokens starting at
+    /// `start` is fed in ([`prefill_span_chunks`] over
+    /// [`Arch::wide_chunk_at`]). `pinned` is a width the operator set
+    /// (`XWEN_PREFILL_CHUNK`), used at every position when present.
+    pub fn span_chunk_widths(
+        &self,
+        wide: Option<crate::hub::WidePrefillChunk>,
+        pinned: Option<usize>,
+        start: usize,
+        len: usize,
+    ) -> Vec<usize> {
+        prefill_span_chunks(
+            |pos| pinned.unwrap_or_else(|| self.wide_chunk_at(wide, pos)),
+            start,
+            len,
+        )
+    }
+
+    /// The chunk widths a one-shot prefill of `len` tokens from position 0 is
+    /// fed in ([`prefill_span_chunks`] over [`Arch::wide_chunk_untiered_at`]),
+    /// or `pinned` throughout.
+    pub fn oneshot_chunk_widths(
+        &self,
+        wide: Option<crate::hub::WidePrefillChunk>,
+        pinned: Option<usize>,
+        len: usize,
+    ) -> Vec<usize> {
+        prefill_span_chunks(
+            |pos| pinned.unwrap_or_else(|| self.wide_chunk_untiered_at(wide, pos)),
+            0,
+            len,
+        )
+    }
+
     /// The GGUF `general.architecture` string this variant is parsed from, which
     /// is also the prefix every other metadata key carries.
     pub fn key(&self) -> &'static str {
@@ -508,62 +573,6 @@ impl XwenConfig {
             return Some(model);
         }
         self.arch.model()
-    }
-
-    /// The wide prefill chunk of the checkpoint this file is, read off the
-    /// file's own metadata: the checkpoint its `general.name` names, else the
-    /// one its architecture and declared vocabulary imply
-    /// ([`crate::hub::Model::wide_prefill_chunk`]). A file's path is not
-    /// consulted, so a copy that names nothing takes what its metadata implies.
-    pub fn wide_prefill_chunk(&self) -> Option<crate::hub::WidePrefillChunk> {
-        crate::hub::Model::identify(self.arch, self.general_name.as_deref(), None)
-            .or_else(|| self.assumed_model())
-            .and_then(crate::hub::Model::wide_prefill_chunk)
-    }
-
-    /// The prefill chunk for a forward that starts at absolute position `pos`
-    /// on this file: its checkpoint's wide chunk while that applies, else the
-    /// architecture's context tiering ([`Arch::prefill_chunk_at`]).
-    pub fn prefill_chunk_at(&self, pos: usize) -> usize {
-        crate::hub::WidePrefillChunk::at(
-            self.wide_prefill_chunk(),
-            pos,
-            self.arch.prefill_chunk_at(pos),
-        )
-    }
-
-    /// The same for the one-shot paths, which do not tier: the checkpoint's
-    /// wide chunk while that applies, else the architecture's fitted width at
-    /// every position ([`Arch::prefill_chunk_default`]).
-    pub fn prefill_chunk_untiered_at(&self, pos: usize) -> usize {
-        crate::hub::WidePrefillChunk::at(
-            self.wide_prefill_chunk(),
-            pos,
-            self.arch.prefill_chunk_default(),
-        )
-    }
-
-    /// The chunk widths a tiered prefill span of `len` tokens starting at
-    /// `start` is fed in on this file ([`prefill_span_chunks`] over
-    /// [`Self::prefill_chunk_at`]). `pinned` is a width the operator set
-    /// (`XWEN_PREFILL_CHUNK`), used at every position when present.
-    pub fn span_chunk_widths(&self, pinned: Option<usize>, start: usize, len: usize) -> Vec<usize> {
-        prefill_span_chunks(
-            |pos| pinned.unwrap_or_else(|| self.prefill_chunk_at(pos)),
-            start,
-            len,
-        )
-    }
-
-    /// The chunk widths a one-shot prefill of `len` tokens from position 0 is
-    /// fed in on this file ([`prefill_span_chunks`] over
-    /// [`Self::prefill_chunk_untiered_at`]), or `pinned` throughout.
-    pub fn oneshot_chunk_widths(&self, pinned: Option<usize>, len: usize) -> Vec<usize> {
-        prefill_span_chunks(
-            |pos| pinned.unwrap_or_else(|| self.prefill_chunk_untiered_at(pos)),
-            0,
-            len,
-        )
     }
 
     /// The longest context this file runs at: what it was converted with,
@@ -1900,69 +1909,71 @@ mod tests {
         XwenConfig::from_gguf(&content(metadata)).unwrap()
     }
 
-    /// The wide prefill chunk follows the checkpoint the FILE is, read off its
-    /// own metadata: Qwen4-35B-A3B by name or by declared vocabulary, and
-    /// never Flash-Next, which shares the architecture. A span on the wide
-    /// file runs 4096 to the bound and the architecture's widths after it, on
-    /// the tiered walk and on the one-shot walk alike.
+    /// The wide prefill chunk follows the ONE identity a load resolves, and
+    /// only an official one: a file named Qwen4-35B-A3B, or an unnamed file
+    /// the caller selected as it. A file that is merely ASSUMED to be it, by
+    /// its declared vocabulary, keeps the architecture's width, its size and
+    /// quantization being anyone's; so does Flash-Next under any name, and so
+    /// does every other architecture.
     #[test]
-    fn the_wide_prefill_chunk_follows_the_file_and_not_the_architecture() {
+    fn the_wide_prefill_chunk_follows_the_identified_checkpoint() {
         use crate::hub::Model;
+        let path = std::path::Path::new("/models/custom.gguf");
         let wide = Model::Qwen4_35BA3B.wide_prefill_chunk();
         assert!(wide.is_some());
-        assert_eq!(
-            qwen4exp_named("Qwen4-35B-A3B", Some("qwen4")).wide_prefill_chunk(),
-            wide
-        );
-        assert_eq!(
-            qwen4exp_named("Somebody's finetune", Some("qwen4")).wide_prefill_chunk(),
-            wide
-        );
+
+        let named = qwen4exp_named("Qwen4-35B-A3B", Some("qwen4"));
+        let identity = named.identify(path, None, "--model").unwrap();
+        assert_eq!(identity, Identity::Official(Model::Qwen4_35BA3B));
+        assert_eq!(identity.wide_prefill_chunk(), wide);
+
+        // Unnamed, selected by the caller: official, so wide.
+        let unnamed = qwen4exp_named("Somebody's finetune", Some("qwen4"));
+        let selected = unnamed
+            .identify(path, Some(Model::Qwen4_35BA3B), "the selection")
+            .unwrap();
+        assert_eq!(selected, Identity::Official(Model::Qwen4_35BA3B));
+        assert_eq!(selected.wide_prefill_chunk(), wide);
+
+        // Unnamed and unselected: assumed by its vocabulary, and narrow.
+        let assumed = unnamed.identify(path, None, "--model").unwrap();
+        assert_eq!(assumed, Identity::Assumed(Model::Qwen4_35BA3B));
+        assert_eq!(assumed.wide_prefill_chunk(), None);
+
         for (name, pre) in [
             ("Qwen3.8-Flash-Next", Some("qwen35")),
             ("Somebody's finetune", Some("qwen35")),
             ("Somebody's finetune", None),
         ] {
-            let cfg = qwen4exp_named(name, pre);
-            assert_eq!(cfg.wide_prefill_chunk(), None, "{name} {pre:?}");
-            for pos in [0usize, 4096, 49_152, 49_153, 131_072] {
-                assert_eq!(
-                    cfg.prefill_chunk_at(pos),
-                    Arch::Qwen4Exp.prefill_chunk_at(pos)
-                );
-                assert_eq!(cfg.prefill_chunk_untiered_at(pos), 2048);
+            let identity = qwen4exp_named(name, pre)
+                .identify(path, None, "--model")
+                .unwrap();
+            assert_eq!(identity.model(), Model::Qwen38FlashNext, "{name} {pre:?}");
+            assert_eq!(identity.wide_prefill_chunk(), None, "{name} {pre:?}");
+        }
+        for model in crate::hub::MODELS {
+            let official = Identity::Official(model).wide_prefill_chunk();
+            assert_eq!(official, model.wide_prefill_chunk(), "{model}");
+            assert_eq!(
+                Identity::Assumed(model).wide_prefill_chunk(),
+                None,
+                "{model}"
+            );
+            if model != Model::Qwen4_35BA3B {
+                assert_eq!(official, None, "{model}");
             }
         }
-        for arch in [Arch::Dense, Arch::Moe, Arch::Flint] {
-            let cfg = named(arch, None);
-            assert_eq!(cfg.wide_prefill_chunk(), None, "{arch:?}");
-            assert_eq!(cfg.prefill_chunk_at(0), arch.prefill_chunk_default());
-            assert_eq!(
-                cfg.prefill_chunk_untiered_at(0),
-                arch.prefill_chunk_default()
-            );
-        }
 
-        let cfg = qwen4exp_named("Qwen4-35B-A3B", Some("qwen4"));
-        let below = wide.unwrap().below;
-        // A span that crosses the bound: wide chunks while one still fits
-        // under it, then 2048.
-        let widths =
-            prefill_span_chunks(|pos| cfg.prefill_chunk_at(pos), below - 8192, 8192 + 4096);
-        assert_eq!(widths, vec![4096, 4096, 2048, 2048]);
-        // A span that starts where a wide chunk no longer fits is the
-        // architecture's from its first chunk.
-        let widths = prefill_span_chunks(|pos| cfg.prefill_chunk_at(pos), below - 4095, 4096);
-        assert_eq!(widths, vec![2048, 2048]);
-        // Past the bound the tiered walk tapers as the architecture does and
-        // the one-shot walk holds 2048.
-        assert_eq!(cfg.prefill_chunk_at(65_536), 1024);
-        assert_eq!(cfg.prefill_chunk_untiered_at(65_536), 2048);
-        // A short prompt is one chunk.
-        assert_eq!(
-            prefill_span_chunks(|pos| cfg.prefill_chunk_at(pos), 0, 3851),
-            vec![3851]
-        );
+        // Without a wide chunk every architecture walks as it always did.
+        for arch in [Arch::Dense, Arch::Moe, Arch::Flint, Arch::Qwen4Exp] {
+            for pos in [0usize, 4096, 49_152, 49_153, 131_072] {
+                assert_eq!(arch.wide_chunk_at(None, pos), arch.prefill_chunk_at(pos));
+                assert_eq!(
+                    arch.wide_chunk_untiered_at(None, pos),
+                    arch.prefill_chunk_default()
+                );
+            }
+        }
     }
 
     /// The chunk walks on Qwen4-35B-A3B at the bound's edges. A forward is
@@ -1972,8 +1983,10 @@ mod tests {
     /// Flash-Next, on the same architecture, walks as it always did.
     #[test]
     fn the_chunk_walks_hold_at_the_wide_bound() {
-        let cfg = qwen4exp_named("Qwen4-35B-A3B", Some("qwen4"));
-        let flash = qwen4exp_named("Qwen3.8-Flash-Next", Some("qwen35"));
+        let arch = Arch::Qwen4Exp;
+        let wide = crate::hub::Model::Qwen4_35BA3B.wide_prefill_chunk();
+        let flash = crate::hub::Model::Qwen38FlashNext.wide_prefill_chunk();
+        assert_eq!(flash, None);
 
         // (prompt length, one-shot widths on Qwen4-35B-A3B)
         let oneshot: [(usize, &[usize]); 8] = [
@@ -1987,17 +2000,25 @@ mod tests {
             (0, &[]),
         ];
         for (len, want) in oneshot {
-            assert_eq!(cfg.oneshot_chunk_widths(None, len), want, "one-shot {len}");
+            assert_eq!(
+                arch.oneshot_chunk_widths(wide, None, len),
+                want,
+                "one-shot {len}"
+            );
             // Below the first tier boundary the tiered walk is the same walk.
-            assert_eq!(cfg.span_chunk_widths(None, 0, len), want, "span {len}");
+            assert_eq!(
+                arch.span_chunk_widths(wide, None, 0, len),
+                want,
+                "span {len}"
+            );
             let narrow: Vec<usize> = prefill_span_chunks(|_| 2048, 0, len);
             assert_eq!(
-                flash.oneshot_chunk_widths(None, len),
+                arch.oneshot_chunk_widths(flash, None, len),
                 narrow,
                 "Flash-Next {len}"
             );
             assert_eq!(
-                flash.span_chunk_widths(None, 0, len),
+                arch.span_chunk_widths(flash, None, 0, len),
                 narrow,
                 "Flash-Next {len}"
             );
@@ -2016,9 +2037,9 @@ mod tests {
             (16_385, 2048),
             (49_151, 2048),
         ] {
-            assert_eq!(cfg.prefill_chunk_at(pos), width, "tiered at {pos}");
+            assert_eq!(arch.wide_chunk_at(wide, pos), width, "tiered at {pos}");
             assert_eq!(
-                cfg.prefill_chunk_untiered_at(pos),
+                arch.wide_chunk_untiered_at(wide, pos),
                 width,
                 "one-shot at {pos}"
             );
@@ -2028,17 +2049,17 @@ mod tests {
         // still lands inside the bound, then the architecture's width, with
         // the cache never past 16,384 at the end of a wide forward.
         assert_eq!(
-            cfg.span_chunk_widths(None, 5000, 14_000),
+            arch.span_chunk_widths(wide, None, 5000, 14_000),
             vec![4096, 4096, 2048, 2048, 1712]
         );
         assert_eq!(
-            cfg.span_chunk_widths(None, 12_289, 5000),
+            arch.span_chunk_widths(wide, None, 12_289, 5000),
             vec![2048, 2048, 904]
         );
         for start in [0usize, 1, 777, 5000, 9001, 12_288, 12_289, 16_383, 40_000] {
             let mut pos = start;
             let mut last = usize::MAX;
-            for width in cfg.span_chunk_widths(None, start, 60_000) {
+            for width in arch.span_chunk_widths(wide, None, start, 60_000) {
                 assert!(width <= last, "a span from {start} widened at {pos}");
                 assert!(
                     width < 4096 || pos + width <= 16_384,
@@ -2051,7 +2072,7 @@ mod tests {
         }
         // Deep in the context the two walks part: the span tapers.
         assert_eq!(
-            cfg.span_chunk_widths(None, 65_536, 3000),
+            arch.span_chunk_widths(wide, None, 65_536, 3000),
             vec![1024, 1024, 952]
         );
 
@@ -2059,10 +2080,10 @@ mod tests {
         // bound and past it.
         for pinned in [512usize, 2048, 4096, 8192] {
             let want = prefill_span_chunks(|_| pinned, 0, 70_000);
-            assert_eq!(cfg.oneshot_chunk_widths(Some(pinned), 70_000), want);
-            assert_eq!(cfg.span_chunk_widths(Some(pinned), 0, 70_000), want);
+            assert_eq!(arch.oneshot_chunk_widths(wide, Some(pinned), 70_000), want);
+            assert_eq!(arch.span_chunk_widths(wide, Some(pinned), 0, 70_000), want);
             assert_eq!(
-                cfg.span_chunk_widths(Some(pinned), 12_345, 9000),
+                arch.span_chunk_widths(wide, Some(pinned), 12_345, 9000),
                 prefill_span_chunks(|_| pinned, 12_345, 9000)
             );
         }

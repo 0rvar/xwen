@@ -1093,7 +1093,11 @@ impl Model {
     /// Qwen4-35B-A3B holds 34.9 GB. Measured 2026-12-11 on Qwen4-35B-A3B
     /// (decisions.md "The prefill chunk is per architecture"), valid paired
     /// quads only: 4096 against 2048 is +7.6% prefill at 3851 tokens and +7.4%
-    /// at 15,864, with bit-identical logits at every position. The gain is
+    /// at 15,864. Every-position logits are bit-identical to the 2048 walk on
+    /// the prompts dumped, 3851 and 16,415 tokens, whose 2048 walk ends in a
+    /// multi-row chunk. A prompt the 2048 walk ends in ONE row (2049 tokens)
+    /// differs in that row alone, by 0.008 of a logit at most, because the row
+    /// moves from the one-row kernels to the batched ones. The gain is
     /// measured and its mechanism is not established; the routed-expert tiles
     /// are fuller at the wide chunk (0.79 of their rows used against 0.65),
     /// which is a candidate and not a demonstrated cause. The bound is measured

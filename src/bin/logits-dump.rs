@@ -818,10 +818,8 @@ fn main() -> Result<()> {
     };
     let source = CheckpointSource::open(&path, &device, named)?;
     let cfg = source.config()?;
-    let family = source
-        .identify(&cfg, named, "--model")?
-        .model()
-        .vocab_family();
+    let identity = source.identify(&cfg, named, "--model")?;
+    let family = identity.model().vocab_family();
     // The checkpoint's own tokenizer, when it ships one (a safetensors set);
     // captured before the load consumes the source.
     let checkpoint_tokenizer = source.tokenizer_path().map(std::path::Path::to_path_buf);
@@ -833,7 +831,7 @@ fn main() -> Result<()> {
         vocab >= 2,
         "vocab {vocab} < 2: cannot form a top-2 for the parity dumps"
     );
-    let model = XwenModel::load(source, runner, cli.max_ctx)?;
+    let model = XwenModel::load_identified(source, identity, runner, cli.max_ctx)?;
 
     if cli.all_positions {
         anyhow::ensure!(
@@ -945,7 +943,7 @@ fn run_ppl(
     // (and `>= MM_ID_MIN_SEQ`, so the mm_id path is active); `XWEN_PREFILL_CHUNK`
     // moves both together.
     let chunks = model.oneshot_chunks(&tokens[..]);
-    let ppl_chunk = chunks.iter().map(|c| c.len()).max().unwrap_or(0);
+    let ppl_chunk = model.prefill_chunk_at(0);
     for chunk in chunks {
         let input = Tensor::new(chunk, device)?;
         let chunk_logits = model.forward_all_logits(&input, pos)?; // [chunk, vocab]
@@ -1303,9 +1301,12 @@ fn run_all_positions(
             .with_context(|| format!("creating {}", f32_path.display()))?,
     );
 
-    // The generate path's own chunks; the sidecar records the widest.
+    // The generate path's own chunks. The sidecar records the configured
+    // width, the one a prefill from position 0 starts with, whatever the
+    // prompt's length: a pinned width, the checkpoint's wide chunk, or the
+    // architecture's.
     let chunks = model.oneshot_chunks(&tokens[..]);
-    let chunk = chunks.iter().map(|c| c.len()).max().unwrap_or(0);
+    let chunk = model.prefill_chunk_at(0);
     let mut argmax: Vec<u32> = Vec::with_capacity(n_tokens);
     let mut last_row: Vec<f32> = Vec::new();
     let mut nonfinite: u64 = 0;
