@@ -4044,10 +4044,14 @@ impl Generator {
         } = self;
         let device = model.device().clone();
         let mut pos = 0usize;
-        for chunk in tokens.chunks(model.prefill_chunk()) {
+        // The checkpoint's own chunk widths, which narrow deep into a long
+        // context, and its drain between chunks there: the head's sync rides
+        // on each chunk's forward and must not widen it.
+        for width in model.prefill_span_chunks(0, tokens.len()) {
             if should_stop() {
                 break;
             }
+            let chunk = &tokens[pos..pos + width];
             let input = Tensor::new(chunk, &device)?;
             *last_logits = Some(model.forward(&input, pos)?);
             let head = drafter
@@ -4058,10 +4062,10 @@ impl Generator {
             mtp_sync_capped(model, head, chunk, &hidden, pos)?;
             // XWEN_CHUNK_SYNC: bound each chunk's work at the chunk boundary
             // instead of letting chunks pipeline (ops::chunk_sync).
-            if crate::ops::chunk_sync() {
+            if crate::ops::chunk_sync() || model.prefill_drains_between_chunks(pos) {
                 device.synchronize()?;
             }
-            pos += chunk.len();
+            pos += width;
         }
         Ok(pos)
     }
