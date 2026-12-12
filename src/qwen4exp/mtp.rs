@@ -84,6 +84,39 @@ pub struct MtpStep {
     pub carrier: Tensor,
 }
 
+/// Positions the head's K and V planes are allocated for at load; they double
+/// from here as the conversation grows.
+const INITIAL_KV_SLOTS: usize = 1024;
+
+/// Bytes the head allocates whole at load for a context of `max_ctx`
+/// positions: its indexer's raw and block key planes and its rope table, two
+/// f32 per rotated pair.
+fn context_bytes(cfg: &XwenConfig, max_ctx: usize) -> u64 {
+    let indexer = cfg.qwen4exp.as_ref().map_or(0, |q4| {
+        super::indexer::indexer_plane_bytes(q4.indexer_head_dim, q4.indexer_compress_ratio, max_ctx)
+    });
+    let n_rot = match cfg.rope() {
+        crate::config::RopeKind::Plain { n_rot, .. }
+        | crate::config::RopeKind::Yarn { n_rot, .. } => *n_rot,
+    };
+    (indexer + max_ctx * n_rot * 4) as u64
+}
+
+/// Bytes of the head's K and V planes at `slots` positions: one layer, f16.
+fn kv_bytes(cfg: &XwenConfig, slots: usize) -> u64 {
+    2 * cfg.n_kv_head as u64 * slots as u64 * cfg.head_dim as u64 * 2
+}
+
+/// Row `row` of `carriers` in storage of its own.
+///
+/// A `narrow` of one row is already contiguous, so `contiguous()` hands back a
+/// view, and a view kept as the head's carry would hold the whole buffer it was
+/// cut from for as long as the head keeps it: every carrier row of a prefill
+/// chunk, for one row of use.
+fn carry_row(carriers: &Tensor, row: usize) -> Result<Tensor> {
+    crate::kv_cache::materialize(&carriers.narrow(0, row, 1)?)
+}
+
 /// The loaded head, with its own KV and indexer cache for its single layer.
 pub struct Qwen4MtpHead {
     /// The sidecar's own config: 41 layers, of which the head is the last.
@@ -146,6 +179,14 @@ impl Qwen4MtpHead {
         } else {
             AttnWeights::F16
         };
+        // The planes sized by the context are allocated whole here, and the
+        // trunk's admission priced none of them.
+        if crate::memory::is_managed() {
+            crate::memory::admit_additional(
+                "MTP head context",
+                context_bytes(&cfg, max_ctx) + kv_bytes(&cfg, max_ctx.min(INITIAL_KV_SLOTS)),
+            )?;
+        }
         let rope = Arc::new(Rope::new(cfg.rope(), max_ctx, device)?);
         let indexer = QsaIndexer::load(&blk, &cfg, rope.clone())?;
         let indexer_cache = indexer.new_cache(max_ctx, device)?;
@@ -168,7 +209,7 @@ impl Qwen4MtpHead {
             hc_ffn: HcRead::load(&blk, "hc_ffn", &cfg, true)?,
             moe: MoeBlock::new(&blk, &cfg, runner)?,
             hc_head: HcRead::load(&blk, "nextn.hc_head", &cfg, false)?,
-            cache: LayerCache::new(&cfg, il, max_ctx.min(1024), device)?,
+            cache: LayerCache::new(&cfg, il, max_ctx.min(INITIAL_KV_SLOTS), device)?,
             indexer_cache,
             committed: 0,
             max_ctx,
@@ -282,6 +323,12 @@ impl Qwen4MtpHead {
             self.cache.len(),
             self.indexer_cache.len()
         );
+        let slots = self.cache.full_slots();
+        if pos + seq > slots && crate::memory::is_managed() {
+            // The new planes coexist with the old ones until the copy completes.
+            let grown = crate::model::kv_growth_capacity(slots, pos + seq, self.max_ctx);
+            crate::memory::admit_additional("MTP head KV growth", kv_bytes(&self.cfg, grown))?;
+        }
         self.cache.ensure_full_capacity(pos + seq, self.max_ctx)?;
 
         // The fusion's output is the head's carrier. Nothing below re-adds
@@ -351,7 +398,7 @@ impl Qwen4MtpHead {
         };
         let out = self.step(embed, &shifted, pos)?;
         self.committed += seq;
-        self.carry = carriers.narrow(0, seq - 1, 1)?.contiguous()?;
+        self.carry = carry_row(carriers, seq - 1)?;
         Ok(out)
     }
 
@@ -471,7 +518,8 @@ fn check_sidecar_file(content: &Content, sidecar: &XwenConfig, target: &XwenConf
         .min();
     if let Some(stray) = stray {
         bail!(
-            "the MTP sidecar stores {stray}, outside block {il}: the head of a {il}-layer target              is blk.{il} and the sidecar carries no other block"
+            "the MTP sidecar stores {stray}, outside block {il}: the head of a {il}-layer target \
+             is blk.{il} and the sidecar carries no other block"
         );
     }
     let eh_proj = format!("{head}nextn.eh_proj.weight");
@@ -1878,6 +1926,73 @@ mod tests {
         match Qwen4MtpHead::check_sidecar(sidecar, target) {
             Ok(()) => panic!("the sidecar passed its checks"),
             Err(e) => format!("{e:#}"),
+        }
+    }
+
+    /// The carry a sync keeps is one row in a buffer of one row, whatever the
+    /// chunk it was cut from, and holds that row's values.
+    #[test]
+    fn the_kept_carry_does_not_hold_its_chunk() {
+        let Some(device) = crate::test_support::metal_or_skip() else {
+            return;
+        };
+        let (rows, width) = (512usize, 8192usize);
+        let values: Vec<f32> = (0..rows * width)
+            .map(|i| (i % 977) as f32 - 400.0)
+            .collect();
+        let carriers = Tensor::from_vec(values.clone(), (rows, width), &device).unwrap();
+        let carry = carry_row(&carriers, rows - 1).unwrap();
+        assert_eq!(carry.dims(), [1, width]);
+        assert_eq!(
+            carry.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            values[(rows - 1) * width..]
+        );
+        let (guard, _) = carry.storage_and_layout();
+        let candle_core::Storage::Metal(storage) = &*guard else {
+            panic!("the carry is not on the Metal device");
+        };
+        let held = storage.buffer().length() as usize;
+        assert!(
+            held < 2 * width * 4,
+            "the carry sits in a {held}-byte buffer; a row is {} bytes and the chunk {}",
+            width * 4,
+            rows * width * 4
+        );
+    }
+
+    /// What the head asks admission for follows its geometry: every position
+    /// costs the indexer's key planes and a rope row up front, and a K and a V
+    /// row once the conversation reaches it. On the shipped geometry (one
+    /// 128-wide key head in blocks of 4, 64 rotated dims, 2 KV heads of 256)
+    /// that is 896 and 2048 bytes a position.
+    #[test]
+    fn the_heads_memory_is_priced_from_its_geometry() {
+        let n = 262_144usize;
+        assert_eq!(
+            crate::qwen4exp::indexer::indexer_plane_bytes(128, 4, n) + n * 64 * 4,
+            896 * n
+        );
+        assert_eq!(2 * 2 * 256 * 2, 2048);
+
+        let (cfg, _) = tiny_pair("bytes");
+        let q4 = cfg.qwen4exp.as_ref().unwrap();
+        let n_rot = match cfg.rope() {
+            crate::config::RopeKind::Plain { n_rot, .. }
+            | crate::config::RopeKind::Yarn { n_rot, .. } => *n_rot,
+        };
+        for slots in [1usize, 7, 1024, 4096] {
+            assert_eq!(
+                context_bytes(&cfg, slots),
+                (crate::qwen4exp::indexer::indexer_plane_bytes(
+                    q4.indexer_head_dim,
+                    q4.indexer_compress_ratio,
+                    slots
+                ) + slots * n_rot * 4) as u64
+            );
+            assert_eq!(
+                kv_bytes(&cfg, slots),
+                (4 * cfg.n_kv_head * cfg.head_dim * slots) as u64
+            );
         }
     }
 

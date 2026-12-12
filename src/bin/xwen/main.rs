@@ -1791,7 +1791,7 @@ fn build_generator(
         let draft_ctx = draft
             .draft_ctx
             .unwrap_or(size.draft_ctx_default())
-            .min(max_ctx);
+            .min(generator.max_ctx());
         let drafter = load_drafter(&dgguf, &generator, runner, &device, draft_ctx)
             .with_context(|| format!("loading the drafter {}", path.display()))?;
         generator.attach_drafter(drafter, draft.params(size))?;

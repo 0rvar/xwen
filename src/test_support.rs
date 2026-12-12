@@ -14,8 +14,10 @@
 //! [`REQUIRE_HF_CACHE`] set to `1`, the same case panics with the same
 //! information, so CI and the parity harness can insist the coverage was real.
 //!
-//! Not for the `no Metal device` skips, which are a different condition with a
-//! different answer: a machine without a GPU cannot be told to go and get one.
+//! A test that needs a Metal device follows the same rule through
+//! [`metal_or_skip`]: skipped with the same greppable line by default, and a
+//! failure under the switch, because a run that has to mean "these paths
+//! executed" did not execute them on a machine with no GPU either.
 
 use std::path::PathBuf;
 
@@ -132,6 +134,27 @@ pub(crate) fn tokenizer_or_skip(model: Model) -> Option<PathBuf> {
         .safetensors_tokenizer()
         .unwrap_or_else(|| panic!("{model} ships no tokenizer.json; its vocabulary is embedded"));
     cached_file_or_skip(model, file)
+}
+
+/// The Metal device, or `None` with a visible skip (a failure when
+/// [`REQUIRE_HF_CACHE`] is `1`).
+pub(crate) fn metal_or_skip() -> Option<candle_core::Device> {
+    match crate::gguf::metal_device() {
+        Ok(device) => Some(device),
+        Err(error) => {
+            assert!(
+                !required(),
+                "{}: no Metal device ({error}), and {REQUIRE_HF_CACHE}=1 says the test must run",
+                test_name(),
+            );
+            eprintln!(
+                "SKIPPED {}: no Metal device ({error}; set {REQUIRE_HF_CACHE}=1 to make this a \
+                 failure)",
+                test_name(),
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]

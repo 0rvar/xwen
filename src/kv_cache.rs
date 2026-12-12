@@ -312,6 +312,15 @@ impl LayerCache {
     /// model-level grower syncs the device after a growth pass so the old
     /// buffers actually leave the pool. No-op for the other layer kinds and
     /// for a `needed` already within the allocation.
+    /// Positions a full-attention layer's K and V planes are allocated for; 0
+    /// for the other layer kinds.
+    pub fn full_slots(&self) -> usize {
+        match self {
+            LayerCache::Full { k, .. } => k.dims()[1],
+            _ => 0,
+        }
+    }
+
     pub fn ensure_full_capacity(&mut self, needed: usize, cap: usize) -> Result<usize> {
         let LayerCache::Full { k, v, .. } = self else {
             return Ok(0);

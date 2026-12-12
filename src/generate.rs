@@ -7064,13 +7064,7 @@ mod tests {
         /// device: the qwen4exp fixture reads its PLE table from the GGUF
         /// mapping, which `gguf::open` builds only on Metal.
         fn new(tag: &str) -> Option<Self> {
-            let device = match crate::gguf::metal_device() {
-                Ok(d) => d,
-                Err(e) => {
-                    eprintln!("skipping {tag}: no Metal device ({e})");
-                    return None;
-                }
-            };
+            let device = crate::test_support::metal_or_skip()?;
             use crate::qwen4exp::tiny_gguf::{
                 TinyGeometry, write_tiny_qwen4exp_mtp_sidecar, write_tiny_qwen4exp_peaked,
             };
@@ -7262,6 +7256,11 @@ mod tests {
 
     /// Run `case` drafted at `margin` and require plain's tokens, stop and
     /// cache length. Returns the drafted run's speculation stats.
+    /// A pause margin under which the controller pauses as soon as it has its
+    /// warm-up samples, whatever the rounds cost on this machine: a drafted
+    /// round never costs less than a millionth of a plain one.
+    const TINY_FORCED_PAUSE: f32 = 1e-6;
+
     fn drafted_matches_plain(
         drafted: &mut Generator,
         case: &TinyCase,
@@ -7432,11 +7431,16 @@ mod tests {
             // left out of it for time: its 320 tokens run nearly all paused,
             // and the three shorter replies already cover that interleaving.
             if case.max_think == 0 {
-                drafted_matches_plain(
-                    &mut drafted,
-                    case,
-                    &want,
-                    SpecParams::default().pause_margin,
+                let paused = drafted_matches_plain(&mut drafted, case, &want, TINY_FORCED_PAUSE);
+                assert!(
+                    paused.paused_rounds > 0,
+                    "{}: the controller never paused",
+                    case.label
+                );
+                assert!(
+                    paused.drafted > 0,
+                    "{}: the paused run never drafted",
+                    case.label
                 );
             }
         }
@@ -7487,12 +7491,10 @@ mod tests {
         );
         let spec = drafted_matches_plain(&mut drafted, &case, &want, 0.0);
         assert!(spec.drafted > 0 || want.outcome.tokens_out <= 1);
-        drafted_matches_plain(
-            &mut drafted,
-            &case,
-            &want,
-            SpecParams::default().pause_margin,
-        );
+        // The same stop with the pause controller live. Whether it pauses
+        // inside a reply this short depends on where the stop falls; the arm
+        // test above holds the paused rounds themselves.
+        drafted_matches_plain(&mut drafted, &case, &want, TINY_FORCED_PAUSE);
     }
 
     /// A schema-constrained reply drafts under the grammar rather than around
@@ -7517,12 +7519,11 @@ mod tests {
             values.iter().any(|v| text == format!("\"{v}\"")),
             "the constrained reply {text:?} is none of the schema's values"
         );
-        drafted_matches_plain(&mut drafted, &case, &want, 0.0);
-        drafted_matches_plain(
-            &mut drafted,
-            &case,
-            &want,
-            SpecParams::default().pause_margin,
+        let spec = drafted_matches_plain(&mut drafted, &case, &want, 0.0);
+        assert!(
+            spec.verify_positions > 0,
+            "the constrained reply ran no verify round"
         );
+        drafted_matches_plain(&mut drafted, &case, &want, TINY_FORCED_PAUSE);
     }
 }

@@ -2062,7 +2062,7 @@ fn swa_ring_bytes(cfg: &XwenConfig) -> u64 {
         .sum()
 }
 
-fn kv_growth_capacity(slots: usize, needed: usize, cap: usize) -> usize {
+pub(crate) fn kv_growth_capacity(slots: usize, needed: usize, cap: usize) -> usize {
     let mut grown = slots.max(1);
     while grown < needed {
         grown = grown.saturating_mul(2);
