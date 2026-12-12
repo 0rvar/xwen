@@ -1832,6 +1832,9 @@ fn build_generator(
                 .with_context(|| format!("loading the drafter {}", path.display()))?;
             generator.attach_drafter(drafter, draft.params(size))
         })();
+        // A drafter this run did not ask for must never cost it a prompt plain
+        // decoding would have run.
+        generator.set_drafter_asked(draft.draft.is_some());
         if unasked_drafter_or_plain(size, draft.draft.is_some(), attached)? {
             eprintln!(
                 "xwen: drafter loaded in {:.1}s",

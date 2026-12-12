@@ -32,6 +32,12 @@ pub struct Generator {
     /// The speculative drafter, or `None` for the plain single-token loop.
     /// Either kind — the round code branches on it where the two differ.
     drafter: Option<AttachedDrafter>,
+    /// Whether the caller asked for the attached drafter, as opposed to getting
+    /// it from a checkpoint's default. It decides one thing: a drafted one-shot
+    /// prefill the host refuses is the run's error when the drafter was asked
+    /// for, and a plain run when it was not ([`refusal_runs_plain`]). True
+    /// unless a caller says otherwise, so a refusal is never hidden by accident.
+    drafter_asked: bool,
     spec_params: SpecParams,
     /// Forced-reasoning floor: while fewer than this many tokens have been
     /// decoded in a call, `</think>` and the EOG ids are banned from sampling,
@@ -161,6 +167,37 @@ pub struct SpecParams {
     /// step's cost times this factor. `0.0` disables auto-pause entirely
     /// (always draft — the pre-auto-pause behavior).
     pub pause_margin: f32,
+}
+
+/// The host had no room for a drafted one-shot prefill. Its own type so the
+/// caller can tell this refusal, which is about the drafter's share of the
+/// walk and leaves the model untouched, from every other way a drafted run
+/// fails.
+#[derive(Debug)]
+struct DraftedPrefillRefused(String);
+
+impl DraftedPrefillRefused {
+    fn new(refusal: anyhow::Error) -> anyhow::Error {
+        anyhow::Error::new(Self(format!("{refusal:#}")))
+    }
+}
+
+impl std::fmt::Display for DraftedPrefillRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no room for the drafted prefill: {}", self.0)
+    }
+}
+
+impl std::error::Error for DraftedPrefillRefused {}
+
+/// Whether a drafted run that failed with `error` runs again plain. Only a
+/// refused one-shot admission does, and only when the drafter was not asked
+/// for: the plain walk takes no admission, so a default that drafts must not
+/// fail a prompt that plain decoding would have run. A drafter the caller
+/// asked for keeps the error, since running without it would be a run that was
+/// told to speculate quietly not doing so.
+fn refusal_runs_plain(drafter_asked: bool, error: &anyhow::Error) -> bool {
+    !drafter_asked && error.is::<DraftedPrefillRefused>()
 }
 
 /// A base for callers that fill the tuned knobs in themselves. Every path that
@@ -1515,6 +1552,7 @@ impl Generator {
             tokenizer,
             sampler,
             drafter: None,
+            drafter_asked: true,
             spec_params: SpecParams::default(),
             min_think: 0,
             think: ThinkBudget::off(),
@@ -1744,6 +1782,12 @@ impl Generator {
         Ok(())
     }
 
+    /// Say whether the attached drafter was asked for (`--draft`, by name or by
+    /// path) or came from the checkpoint's default. See the field.
+    pub fn set_drafter_asked(&mut self, asked: bool) {
+        self.drafter_asked = asked;
+    }
+
     /// The loaded checkpoint's config. A caller loading a drafter needs it: the
     /// MTP head has no geometry of its own — it is an extra trunk layer — so its
     /// shapes are read from the target it will draft for.
@@ -1881,7 +1925,7 @@ impl Generator {
         should_stop: &mut dyn FnMut() -> bool,
     ) -> Result<GenStats> {
         if self.drafter.is_some() {
-            return self.generate_spec(
+            let drafted = self.generate_spec(
                 prompt,
                 content_ranges,
                 entry,
@@ -1889,6 +1933,26 @@ impl Generator {
                 on_text,
                 should_stop,
             );
+            let refused = match drafted {
+                Err(error) if refusal_runs_plain(self.drafter_asked, &error) => error,
+                other => return other,
+            };
+            // The refusal comes before the warm-up and before any chunk, so
+            // nothing was fed and nothing was emitted: the run starts over on
+            // the plain loop, which asks for no admission, and the drafter is
+            // back in place for the next call.
+            eprintln!("xwen: {refused:#}; this run decodes without speculation");
+            let drafter = self.drafter.take();
+            let plain = self.generate_with_content_ranges(
+                prompt,
+                content_ranges,
+                entry,
+                max_tokens,
+                on_text,
+                should_stop,
+            );
+            self.drafter = drafter;
+            return plain;
         }
         self.model.reset_cache()?;
         // Any logits a previous `prefill_tokens` left behind describe a cache
@@ -3652,7 +3716,9 @@ impl Generator {
 
         // Asked once, ahead of the warm-up, which feeds the same walk. A block
         // drafter syncs no attention layer beside the trunk's chunk.
-        model.admit_oneshot_prefill(tokens.len(), 0)?;
+        model
+            .admit_oneshot_prefill(tokens.len(), 0)
+            .map_err(DraftedPrefillRefused::new)?;
 
         // Benchmark warm-up (XWEN_BENCH): page weights + compile pipelines on a
         // throwaway prefill (target and drafter both), then reset. Never affects
@@ -4093,7 +4159,9 @@ impl Generator {
         // Asked once, ahead of the warm-up and of the prefill timer, so a wait
         // for memory is never read as prefill time. The head syncs one
         // attention layer over each chunk, beside the trunk's forward.
-        self.model.admit_oneshot_prefill(tokens.len(), 1)?;
+        self.model
+            .admit_oneshot_prefill(tokens.len(), 1)
+            .map_err(DraftedPrefillRefused::new)?;
 
         // Benchmark warm-up (XWEN_BENCH): page weights + compile pipelines on a
         // throwaway prefill (target and head both), then reset. Never affects
@@ -4874,6 +4942,26 @@ fn draft_argmax_probs(logits: &Tensor) -> Result<(Vec<u32>, Vec<f32>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused drafted one-shot admission runs again plain only for a drafter
+    /// nobody asked for, and no other failure of a drafted run does.
+    #[test]
+    fn only_an_unasked_drafters_refused_prefill_runs_plain() {
+        let refused = || DraftedPrefillRefused::new(anyhow!("one-shot prefill needs 9 GiB"));
+        assert!(refusal_runs_plain(false, &refused()));
+        assert!(!refusal_runs_plain(true, &refused()));
+        assert!(refusal_runs_plain(
+            false,
+            &refused().context("generating the reply")
+        ));
+        let other = anyhow!("prompt encoded to zero tokens");
+        assert!(!refusal_runs_plain(false, &other));
+        let line = format!("{:#}", refused());
+        assert!(
+            line.contains("no room for the drafted prefill") && line.contains("9 GiB"),
+            "{line}"
+        );
+    }
 
     /// The lazy head sync owes rows in order and pays them as one span that
     /// ends where the target's cache does, so the head sees exactly the calls
