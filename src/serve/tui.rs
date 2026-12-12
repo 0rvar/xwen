@@ -401,9 +401,10 @@ impl Dashboard {
             // runs last and pins the cell off on every drafting server. With
             // nothing loaded the header hides the drafting cell.
             ServeLog::DrafterLoaded { .. } => self.vitals.draft = true,
-            ServeLog::NoDrafterAvailable { .. } | ServeLog::DraftDefaultOff { .. } => {
-                self.vitals.draft = false
-            }
+            ServeLog::NoDrafterAvailable { .. }
+            | ServeLog::DraftDefaultOff { .. }
+            | ServeLog::DrafterNotCached { .. }
+            | ServeLog::DrafterAttachFailed { .. } => self.vitals.draft = false,
             ServeLog::CheckpointSwappingOut { .. } | ServeLog::IdleUnloaded { .. } => {
                 self.vitals.draft = self.vitals.draft_configured;
                 self.vitals.context_length = self.configured_context;

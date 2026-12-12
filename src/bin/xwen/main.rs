@@ -1795,7 +1795,10 @@ fn load_drafter(
     device: &candle_core::Device,
     draft_ctx: usize,
 ) -> Result<xwen::drafter::AttachedDrafter> {
-    Ok(match xwen::drafter::classify(&gguf.content)? {
+    let kind = xwen::drafter::classify(&gguf.content)?;
+    // Refused before the load, so a sidecar of the wrong kind costs no upload.
+    kind.check_target_arch(generator.model_config().arch)?;
+    Ok(match kind {
         xwen::drafter::DrafterKind::Dflash => {
             xwen::drafter::AttachedDrafter::Dflash(DflashDrafter::load(gguf, device, draft_ctx)?)
         }
@@ -1916,7 +1919,25 @@ fn main() -> Result<()> {
             );
             let path = resolve_model(model, requested)?;
             let device = candle_core::Device::Cpu;
-            let source = CheckpointSource::open(&path, &device, selected)?;
+            let source = CheckpointSource::open_for_inspection(&path, &device, selected)?;
+            // A sidecar names its target's architecture and, on Qwen4, its
+            // target's name, so an identity line would call it that
+            // checkpoint. It gets its tables and what it is instead.
+            if let Some(gguf) = source
+                .gguf()
+                .filter(|gguf| xwen::drafter::is_mtp_sidecar(&gguf.content))
+            {
+                print!("{}", gguf::describe_file(gguf));
+                println!(
+                    "\nan MTP drafter sidecar: pass it to --draft beside the checkpoint it \
+                     drafts for"
+                );
+                match xwen::drafter::classify(&gguf.content) {
+                    Ok(kind) => println!("drafter kind: {kind:?}"),
+                    Err(e) => println!("drafter kind: unreadable ({e:#})"),
+                }
+                return Ok(());
+            }
             let cfg = source.config()?;
             let identity = source.identify(&cfg, selected, "--model")?;
             // The tensor listing is a GGUF rendering of a GGUF file table; a

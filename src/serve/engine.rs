@@ -325,8 +325,8 @@ pub(super) fn spawn_engine(
 }
 
 /// The inference thread's name. It is how a panic hook tells a panic this thread
-/// will catch and recover from — a bad drafter fails one request and the server
-/// keeps serving — from one nobody is going to catch.
+/// will catch and recover from — a panic inside one job fails that request and
+/// the server keeps serving — from one nobody is going to catch.
 pub(super) const ENGINE_THREAD: &str = "engine";
 
 /// Metadata-only read of the checkpoint. The CPU device skips the mmap aliasing the
@@ -354,6 +354,7 @@ fn read_config(path: &Path) -> Result<XwenConfig> {
 fn read_draft_config(path: &Path, target: &XwenConfig) -> Result<DrafterKind> {
     let gguf = gguf::open(path, &Device::Cpu)?;
     let kind = crate::drafter::classify(&gguf.content)?;
+    kind.check_target_arch(target.arch)?;
     match kind {
         DrafterKind::Dflash => {
             DflashConfig::from_gguf(&gguf.content)?.check_against_target(
@@ -492,11 +493,22 @@ fn request_host_cache_growth(
     host_cache_growth(
         engine.size.model,
         settings.cache_snapshots,
-        engine.generator.drafter_max_ctx(),
+        imaged_drafter_ctx(
+            engine.generator.drafter_kind(),
+            engine.generator.drafter_max_ctx(),
+        ),
         rows,
         outgoing,
         disk_tier,
     )
+}
+
+/// The context of the attached drafter whose cache a page-out images, or `None`
+/// when no drafter is attached or the attached kind writes no image
+/// ([`DrafterKind::image_kind`]): a host image holds no planes for that kind, so
+/// admission budgets none.
+fn imaged_drafter_ctx(kind: Option<DrafterKind>, max_ctx: Option<usize>) -> Option<usize> {
+    kind.and_then(DrafterKind::image_kind).and(max_ctx)
 }
 
 /// The host allocations one dispatch can make. The incoming conversation allocates the
@@ -564,11 +576,7 @@ fn release_residency(
 /// locally resolves lazily against the Hugging Face cache, downloading on a
 /// miss — the same behavior `xwen batch` has from the CLI.
 ///
-/// The drafter follows the mode: `Off` never drafts, `Custom` belongs to the
-/// default checkpoint alone (sidecars never transfer, so any other checkpoint
-/// falls back to its own official one), and `Official` is per checkpoint — which
-/// is the point of it being a mode rather than a path. A checkpoint that ships
-/// no sidecar decodes plain with a line saying so, whatever the others do.
+/// The drafter is [`draft_source`]'s answer for this target.
 fn checkpoint_paths(
     settings: &ServeSettings,
     target: Target,
@@ -603,8 +611,63 @@ fn checkpoint_paths(
             format!("fetching the {size} checkpoint from the Hugging Face cache")
         })?
     };
-    let draft = match &settings.draft {
-        DraftMode::Off => None,
+    let draft = match draft_source(&settings.draft, size, local, hub::cached_drafter(size))? {
+        DraftSource::Off => None,
+        DraftSource::Attach(path) => Some(path),
+        DraftSource::Plain(line) => {
+            logger.log(line);
+            None
+        }
+        DraftSource::Fetch => {
+            if let Some(file) = size.drafter_file() {
+                logger.log(ServeLog::CheckpointDownloading {
+                    repo: size.repo(),
+                    file,
+                    size: size.drafter_size().unwrap_or("unknown size"),
+                });
+            }
+            hub::ensure_drafter(size)
+                .with_context(|| format!("fetching the {size} drafter sidecar"))?
+        }
+    };
+    Ok((model, draft))
+}
+
+/// Where one load's drafter comes from.
+#[derive(Debug)]
+enum DraftSource {
+    /// Drafting is off for this server, and nothing needs saying.
+    Off,
+    /// Decode plain, with the line that says why.
+    Plain(ServeLog),
+    /// Attach the drafter at this path.
+    Attach(std::path::PathBuf),
+    /// Download the checkpoint's official sidecar, then attach it.
+    Fetch,
+}
+
+/// Which drafter a load of `size` attaches, from the configured mode and
+/// whatever the cache holds of its official sidecar (`cached`).
+///
+/// `Off` never drafts. `Custom` belongs to the served file alone (`local`):
+/// sidecars never transfer, so any other checkpoint takes its own official one.
+/// `Official` is per checkpoint, which is the point of it being a mode rather
+/// than a path. `Default` follows each checkpoint's own
+/// [`hub::Model::draft_default_on`].
+///
+/// A sidecar is downloaded inside a request only for a checkpoint whose own
+/// weights would be ([`hub::Model::auto_fetch`]). Any other checkpoint attaches
+/// its sidecar when the cache holds it and otherwise decodes plain with a line
+/// naming `xwen fetch`, so neither a multi-gigabyte download nor an offline
+/// cache miss ever sits behind a request.
+fn draft_source(
+    mode: &DraftMode,
+    size: hub::Model,
+    local: bool,
+    cached: Option<std::path::PathBuf>,
+) -> Result<DraftSource> {
+    Ok(match mode {
+        DraftMode::Off => DraftSource::Off,
         DraftMode::Custom(path) if local => {
             // A sidecar cannot be attached to a graph with no speculative verify
             // seam, whoever's sidecar it is. Refused where the operator wrote it
@@ -612,39 +675,28 @@ fn checkpoint_paths(
             // first request, where the error would read as a geometry mismatch
             // instead of as the fact that this target cannot be drafted for.
             ensure!(size.supports_drafting(), "{}", size.no_drafting_message());
-            Some(path.clone())
+            DraftSource::Attach(path.clone())
         }
         // Nothing in the config asked, and this checkpoint ships a sidecar it
-        // does not attach unasked (the 35B-A3B since 2026-09-06). Said out
-        // loud, because a drafter that is present and unused otherwise reads as
-        // a fetch that failed. A checkpoint with no sidecar at all falls
-        // through instead and keeps saying the truer thing about itself.
+        // does not attach unasked. Said out loud, because a drafter that is
+        // present and unused otherwise reads as a fetch that failed. A
+        // checkpoint with no sidecar at all falls through instead and keeps
+        // saying the truer thing about itself.
         DraftMode::Default if size.drafter_kind().is_some() && !size.draft_default_on() => {
-            logger.log(ServeLog::DraftDefaultOff { model: size });
-            None
+            DraftSource::Plain(ServeLog::DraftDefaultOff { model: size })
         }
         DraftMode::Custom(_) | DraftMode::Official | DraftMode::Default => {
-            official_drafter(size, logger)?
+            if size.drafter_file().is_none() {
+                DraftSource::Plain(ServeLog::NoDrafterAvailable { model: size })
+            } else if let Some(path) = cached {
+                DraftSource::Attach(path)
+            } else if size.auto_fetch() {
+                DraftSource::Fetch
+            } else {
+                DraftSource::Plain(ServeLog::DrafterNotCached { model: size })
+            }
         }
-    };
-    Ok((model, draft))
-}
-
-/// One checkpoint's official sidecar, fetched on a miss — or `None`, with a line
-/// saying so, for a checkpoint that ships none.
-fn official_drafter(size: hub::Model, logger: &ServeLogger) -> Result<Option<std::path::PathBuf>> {
-    let Some(file) = size.drafter_file() else {
-        logger.log(ServeLog::NoDrafterAvailable { model: size });
-        return Ok(None);
-    };
-    if hub::cached_drafter(size).is_none() {
-        logger.log(ServeLog::CheckpointDownloading {
-            repo: size.repo(),
-            file,
-            size: size.drafter_size().unwrap_or("unknown size"),
-        });
-    }
-    hub::ensure_drafter(size).with_context(|| format!("fetching the {size} drafter sidecar"))
+    })
 }
 
 impl EngineState {
@@ -703,15 +755,17 @@ impl EngineState {
             sampling,
         )?;
         if let Some(path) = &draft_path {
-            attach_drafter(
-                &mut generator,
-                &device,
-                path,
-                settings,
-                size,
-                max_ctx,
-                logger,
-            )?;
+            attach_or_decode_plain(size.model, logger, || {
+                attach_drafter(
+                    &mut generator,
+                    &device,
+                    path,
+                    settings,
+                    size,
+                    max_ctx,
+                    logger,
+                )
+            });
         }
         Ok(Self {
             generator,
@@ -775,6 +829,25 @@ impl EngineState {
         // positions the target does not.
         self.generator.reset_drafter()?;
         self.generator.reset_cache()
+    }
+}
+
+/// Run `attach`, and on failure decode plain with a line saying why.
+///
+/// A drafter only ever speeds a request up, so a sidecar that will not attach
+/// costs speculation and never the request: [`attach_drafter`] validates and
+/// loads before it hands anything to the generator, which therefore holds no
+/// drafter after a failure and decodes exactly as an undrafted load does.
+fn attach_or_decode_plain(
+    model: hub::Model,
+    logger: &ServeLogger,
+    attach: impl FnOnce() -> Result<()>,
+) {
+    if let Err(error) = attach() {
+        logger.log(ServeLog::DrafterAttachFailed {
+            model,
+            error: format!("{error:#}"),
+        });
     }
 }
 
@@ -7327,6 +7400,41 @@ mod tests {
         }
     }
 
+    /// A drafter kind that writes no cache image adds no planes to a host image, so
+    /// admission budgets none for it: the Qwen4 head, whose checkpoint still prices
+    /// a drafter KV rate, is budgeted exactly as a plain load.
+    #[test]
+    fn host_cache_growth_budgets_no_planes_for_a_drafter_that_images_none() {
+        let draft_ctx = Some(4096);
+        assert_eq!(
+            imaged_drafter_ctx(Some(DrafterKind::Qwen4Mtp), draft_ctx),
+            None
+        );
+        assert_eq!(imaged_drafter_ctx(None, None), None);
+        assert_eq!(
+            imaged_drafter_ctx(Some(DrafterKind::Dflash), draft_ctx),
+            draft_ctx
+        );
+        assert_eq!(
+            imaged_drafter_ctx(Some(DrafterKind::Mtp), draft_ctx),
+            draft_ctx
+        );
+
+        let model = hub::Model::Qwen4_35BA3B;
+        assert!(model.draft_kv_bytes_per_token().unwrap_or(0) > 0);
+        let horizon = 262_144;
+        let plain = host_cache_growth(model, 4, None, horizon, Some(2000), true);
+        let drafted = host_cache_growth(
+            model,
+            4,
+            imaged_drafter_ctx(Some(DrafterKind::Qwen4Mtp), draft_ctx),
+            horizon,
+            Some(2000),
+            true,
+        );
+        assert_eq!(drafted, plain);
+    }
+
     /// At the cap a fork goes into the least recently used cold slot that is neither its
     /// source nor live, so a sibling of the OLDEST cold conversation still forks off it
     /// rather than paging in over it; only when the source is the sole candidate is there
@@ -7903,6 +8011,94 @@ mod tests {
         ] {
             assert_eq!(startup_drafter(&settings, Target::official(model)), None);
         }
+    }
+
+    /// A checkpoint whose files are never fetched inside a request attaches its
+    /// official sidecar when the cache holds it and the operator asked, and
+    /// otherwise decodes plain with a line naming the fetch, never downloading.
+    #[test]
+    fn a_sidecar_that_is_not_auto_fetched_attaches_from_the_cache_or_runs_plain() {
+        let qwen4 = hub::Model::Qwen4_35BA3B;
+        assert!(!qwen4.auto_fetch() && !qwen4.draft_default_on());
+        let cached = std::path::PathBuf::from("/hub/mtp-Qwen4-35B-A3B-Q8_0.gguf");
+        let custom = DraftMode::Custom(std::path::PathBuf::from("/drafters/mine.gguf"));
+
+        // Cached, and asked for: by name, or by a custom drafter that belongs to
+        // the served file and leaves every other checkpoint its own sidecar.
+        for (mode, local) in [(&DraftMode::Official, true), (&custom, false)] {
+            match draft_source(mode, qwen4, local, Some(cached.clone())).unwrap() {
+                DraftSource::Attach(path) => assert_eq!(path, cached),
+                other => panic!("{mode:?}: expected the cached sidecar, got {other:?}"),
+            }
+        }
+
+        // Uncached: plain, with the one line that names the fetch.
+        for (mode, local) in [(&DraftMode::Official, true), (&custom, false)] {
+            match draft_source(mode, qwen4, local, None).unwrap() {
+                DraftSource::Plain(line @ ServeLog::DrafterNotCached { model }) => {
+                    assert_eq!(model, qwen4);
+                    let text = line.render().expect("the line is printed");
+                    assert!(text.contains("xwen fetch --model qwen4-35b"), "{text}");
+                }
+                other => panic!("{mode:?}: expected plain decoding, got {other:?}"),
+            }
+        }
+
+        // Silence: this checkpoint does not draft unasked, cached or not.
+        for cache in [Some(cached.clone()), None] {
+            assert!(matches!(
+                draft_source(&DraftMode::Default, qwen4, true, cache).unwrap(),
+                DraftSource::Plain(ServeLog::DraftDefaultOff { .. })
+            ));
+        }
+
+        // A checkpoint whose weights a request may download still fetches its
+        // sidecar on a miss.
+        assert!(hub::Model::Qwen27B.auto_fetch());
+        assert!(matches!(
+            draft_source(&DraftMode::Official, hub::Model::Qwen27B, true, None).unwrap(),
+            DraftSource::Fetch
+        ));
+    }
+
+    /// A drafter that fails to attach costs speculation and not the request: the
+    /// load goes on, with a line naming the checkpoint and the reason.
+    #[test]
+    fn a_failed_attach_runs_plain_with_a_line() {
+        let (logger, events) = crate::serve::log::collecting();
+        attach_or_decode_plain(hub::Model::Qwen4_35BA3B, &logger, || {
+            anyhow::bail!("the sidecar is the wrong kind")
+        });
+        let logged = events.drain();
+        let [ServeLog::DrafterAttachFailed { model, error }] = logged.as_slice() else {
+            panic!("expected one attach-failure line, got {logged:?}");
+        };
+        assert_eq!(*model, hub::Model::Qwen4_35BA3B);
+        assert!(error.contains("wrong kind"), "{error}");
+
+        attach_or_decode_plain(hub::Model::Qwen4_35BA3B, &logger, || Ok(()));
+        assert!(events.drain().is_empty());
+    }
+
+    /// Serve's drafter read refuses a sidecar of the wrong kind for the
+    /// target's graph before any geometry is compared: a DFlash sidecar whose
+    /// widths match a `qwen4exp` target is still refused.
+    #[test]
+    fn serve_refuses_a_dflash_sidecar_for_a_qwen4exp_target() {
+        use candle_core::quantized::gguf_file::{self, Value};
+        let dir = std::env::temp_dir().join(format!("xwen_wrong_kind_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dflash.gguf");
+        let arch = Value::String("dflash".to_string());
+        let mut f = std::fs::File::create(&path).unwrap();
+        gguf_file::write(&mut f, &[("general.architecture", &arch)], &[]).unwrap();
+        drop(f);
+
+        let mut target = draft_target_config();
+        target.arch = crate::config::Arch::Qwen4Exp;
+        let err = format!("{:#}", read_draft_config(&path, &target).unwrap_err());
+        assert!(err.contains("DFlash") && err.contains("qwen4exp"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The per-request speculation report: made once, and only when speculation was

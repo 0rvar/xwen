@@ -313,6 +313,18 @@ pub enum ServeLog {
     DraftDefaultOff {
         model: crate::hub::Model,
     },
+    /// The checkpoint a job needs would draft with its official sidecar, the
+    /// cache does not hold it, and this checkpoint's files are never downloaded
+    /// inside a request; it runs plain until an operator fetches the sidecar.
+    DrafterNotCached {
+        model: crate::hub::Model,
+    },
+    /// The drafter for the checkpoint a job needs did not attach, so that
+    /// checkpoint runs without speculative decoding until it is loaded again.
+    DrafterAttachFailed {
+        model: crate::hub::Model,
+        error: String,
+    },
     /// The batch runner reported progress: a shared prefill, or one item done.
     BatchProgress(crate::batch::BatchProgress),
     /// The speculative drafter finished loading, alongside the model.
@@ -610,6 +622,17 @@ impl ServeLog {
                 model.draft_default_off_message(
                     "pass --draft official (or set [draft] path = \"official\")"
                 )
+            ),
+            ServeLog::DrafterNotCached { model } => format!(
+                "xwen serve: the {} drafter sidecar is not in the Hugging Face cache and is not \
+                 downloaded inside a request; running without speculative decoding (run `xwen \
+                 fetch --model {model}` to add it)",
+                model.full_name()
+            ),
+            ServeLog::DrafterAttachFailed { model, error } => format!(
+                "xwen serve: the drafter for {} did not attach ({error}); running without \
+                 speculative decoding",
+                model.full_name()
             ),
             ServeLog::BatchProgress(progress) => match progress {
                 crate::batch::BatchProgress::SharedPrefix { tokens, ms } => {

@@ -1627,6 +1627,7 @@ impl Generator {
         // layers its encoder was built for, MTP the POST-final-norm hidden. Wiring
         // the wrong channel is the failure this dispatch exists to make impossible.
         let target = self.model.config().clone();
+        drafter.kind().check_target_arch(target.arch)?;
         match &drafter {
             AttachedDrafter::Dflash(d) => {
                 d.config()

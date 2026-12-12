@@ -77,7 +77,29 @@ impl CheckpointSource {
     /// nobody's entry: the loader allows it no zero runs, so a copy of the
     /// Z-Image encoder outside the Hugging Face cache is refused for the
     /// corruption it really has.
+    ///
+    /// An MTP drafter sidecar is refused here: it declares its target's
+    /// architecture, and the Qwen4 one its target's name, so every identity
+    /// rule would take it for the checkpoint it extends and the load would fail
+    /// on the first trunk tensor it lacks. [`CheckpointSource::open_for_inspection`]
+    /// is the seam for a caller that only reads the file.
     pub fn open(path: &Path, device: &Device, entry: Option<Model>) -> Result<Self> {
+        let source = Self::open_for_inspection(path, device, entry)?;
+        if let Self::Gguf(gguf) = &source {
+            anyhow::ensure!(
+                !crate::drafter::is_mtp_sidecar(&gguf.content),
+                "{} is an MTP drafter sidecar, not a checkpoint: name the checkpoint it drafts \
+                 for with --model and pass this file to --draft",
+                path.display()
+            );
+        }
+        Ok(source)
+    }
+
+    /// Open whatever `path` names, as [`CheckpointSource::open`] does, without
+    /// refusing an MTP drafter sidecar: for `xwen inspect`, which reads a
+    /// file's tables and loads nothing from it.
+    pub fn open_for_inspection(path: &Path, device: &Device, entry: Option<Model>) -> Result<Self> {
         if let Some(dir) = safetensors_dir(path)? {
             let entry =
                 entry.or_else(|| Model::identify(crate::config::Arch::Qwen3, None, Some(&dir)));
@@ -89,18 +111,7 @@ impl CheckpointSource {
                 .with_context(|| format!("reading the checkpoint directory {}", dir.display()))?;
             return Ok(Self::SafeTensors(Arc::new(set), device.clone()));
         }
-        let gguf = crate::gguf::open(path, device)?;
-        // A sidecar declares its target's architecture, and the Qwen4 one its
-        // target's name, so every identity rule would take it for the
-        // checkpoint it extends and the load would fail on the first trunk
-        // tensor it lacks.
-        anyhow::ensure!(
-            !crate::drafter::is_mtp_sidecar(&gguf.content),
-            "{} is an MTP drafter sidecar, not a checkpoint: name the checkpoint it drafts for \
-             with --model and pass this file to --draft",
-            path.display()
-        );
-        Ok(Self::Gguf(gguf))
+        Ok(Self::Gguf(crate::gguf::open(path, device)?))
     }
 
     /// The runtime config, parsed from whichever metadata this checkpoint
@@ -679,6 +690,71 @@ mod tests {
         );
         assert_eq!(label_for(Path::new("/models/my-qwen3-4b")), "my-qwen3-4b");
         assert_eq!(label_for(Path::new("/")), "xwen");
+    }
+
+    /// A GGUF holding `qwen4exp` metadata with an MTP head declared, and one
+    /// tiny tensor under each of `tensors`.
+    fn write_mtp_gguf(path: &Path, tensors: &[&str]) {
+        use candle_core::quantized::gguf_file::{self, Value};
+        use candle_core::quantized::{GgmlDType, QTensor};
+        let plane = QTensor::quantize(
+            &candle_core::Tensor::zeros(32, candle_core::DType::F32, &Device::Cpu).unwrap(),
+            GgmlDType::F32,
+        )
+        .unwrap();
+        let arch = Value::String("qwen4exp".to_string());
+        let nextn = Value::U32(1);
+        let metadata = [
+            ("general.architecture", &arch),
+            ("qwen4exp.nextn_predict_layers", &nextn),
+        ];
+        let tensors: Vec<(&str, &QTensor)> = tensors.iter().map(|name| (*name, &plane)).collect();
+        let mut f = std::fs::File::create(path).unwrap();
+        gguf_file::write(&mut f, &metadata, &tensors).unwrap();
+    }
+
+    /// A drafter sidecar is refused on the seam every model load goes through,
+    /// and opens on the inspection seam, which loads nothing from it.
+    #[test]
+    fn a_sidecar_is_refused_as_a_model_and_opens_for_inspection() {
+        let dir = scratch("sidecar");
+        let sidecar = dir.join("mtp-Qwen4-35B-A3B-Q8_0.gguf");
+        write_mtp_gguf(
+            &sidecar,
+            &["token_embd.weight", "blk.40.nextn.eh_proj.weight"],
+        );
+        let err = CheckpointSource::open(&sidecar, &Device::Cpu, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("MTP drafter sidecar"), "{err}");
+        assert!(err.contains("--draft"), "{err}");
+
+        let source = CheckpointSource::open_for_inspection(&sidecar, &Device::Cpu, None)
+            .expect("inspection opens a sidecar");
+        assert!(crate::drafter::is_mtp_sidecar(
+            &source.gguf().expect("a GGUF").content
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A checkpoint that keeps its MTP head inside the trunk file is a
+    /// checkpoint, whatever it says about the head.
+    #[test]
+    fn a_trunk_that_carries_its_head_is_not_called_a_sidecar() {
+        let dir = scratch("combined");
+        let combined = dir.join("Qwen4-35B-A3B-with-nextn.gguf");
+        write_mtp_gguf(
+            &combined,
+            &[
+                "token_embd.weight",
+                "blk.0.attn_norm.weight",
+                "blk.40.nextn.eh_proj.weight",
+            ],
+        );
+        let source = CheckpointSource::open(&combined, &Device::Cpu, None)
+            .expect("a trunk with its own head opens as a checkpoint");
+        assert!(source.gguf().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn scratch(label: &str) -> PathBuf {

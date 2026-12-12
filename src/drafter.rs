@@ -25,6 +25,7 @@ use anyhow::{Context, Result, anyhow};
 use candle_core::Tensor;
 use candle_core::quantized::gguf_file::Content;
 
+use crate::config::Arch;
 use crate::dflash::{DflashDrafter, DrafterImage, DrafterImageKind};
 use crate::model::XwenModel;
 use crate::mtp::MtpDrafter;
@@ -67,6 +68,40 @@ impl DrafterKind {
             DrafterKind::Mtp => Some(DrafterImageKind::Mtp),
             DrafterKind::Qwen4Mtp => None,
         }
+    }
+
+    /// Refuse a drafter of this kind for a target of architecture `arch`.
+    ///
+    /// Asked of the file's KIND, before any geometry: a sidecar of the wrong
+    /// kind can agree with a target on every width a geometry check compares
+    /// (the Qwen3.6-35B-A3B DFlash sidecar and Qwen4-35B-A3B share the hidden
+    /// size, the layer count its taps index and the vocabulary), and then
+    /// fails every request at the first prefill, because the graph does not
+    /// produce what that kind reads. DFlash reads PRE-norm residual taps and
+    /// the 3.8 MTP head the post-final-norm hidden, which only the `qwen35` and
+    /// `qwen35moe` stacks emit; the Qwen4 head reads the hyper-connection
+    /// carrier, which only the `qwen4exp` stack has.
+    ///
+    /// The one rule for every attach path: the CLI's, serve's startup preflight
+    /// and serve's per-load attach all reach it, so no path can accept a
+    /// pairing another refuses.
+    pub fn check_target_arch(self, arch: Arch) -> Result<()> {
+        let fits = match self {
+            DrafterKind::Dflash | DrafterKind::Mtp => matches!(arch, Arch::Dense | Arch::Moe),
+            DrafterKind::Qwen4Mtp => arch == Arch::Qwen4Exp,
+        };
+        let drafter = match self {
+            DrafterKind::Dflash => "a DFlash sidecar",
+            DrafterKind::Mtp => "a qwen35 MTP head",
+            DrafterKind::Qwen4Mtp => "a qwen4exp MTP head",
+        };
+        anyhow::ensure!(
+            fits,
+            "{drafter} cannot draft for a {} target, whose graph does not produce the hidden \
+             state it reads",
+            arch.key()
+        );
+        Ok(())
     }
 }
 
@@ -143,18 +178,35 @@ fn declares_mtp_head(content: &Content, arch: &str) -> bool {
 }
 
 /// Whether this GGUF is an MTP sidecar rather than a checkpoint: it declares a
-/// head and carries the head's tensors.
+/// head, carries the head's tensors, and carries no trunk.
 ///
 /// Asked of a file somebody named as the MODEL. A sidecar declares its
 /// target's architecture, and the Qwen4 one its target's `general.name` too,
 /// so every identity rule reads it as the checkpoint it extends; without this
 /// the load fails late, on whichever trunk tensor it looks for first.
+///
+/// The trunk is what separates the two files that carry a head: a sidecar
+/// holds only the head's block (and the embedding and lm head it shares),
+/// while a conversion that kept the head INSIDE the checkpoint (llama.cpp's
+/// converter without `--no-nextn`) also holds `blk.0` onward, and is a
+/// checkpoint that happens to bring its own head.
 pub fn is_mtp_sidecar(content: &Content) -> bool {
     let arch = content
         .metadata
         .get("general.architecture")
         .and_then(|v| v.to_string().ok());
-    arch.is_some_and(|arch| declares_mtp_head(content, arch)) && carries_mtp_head(content)
+    arch.is_some_and(|arch| declares_mtp_head(content, arch))
+        && carries_mtp_head(content)
+        && !carries_trunk(content)
+}
+
+/// Whether the file holds the first trunk block, which every checkpoint has
+/// and no sidecar does.
+fn carries_trunk(content: &Content) -> bool {
+    content
+        .tensor_infos
+        .keys()
+        .any(|name| name.starts_with("blk.0."))
 }
 
 /// Whether the head's own tensors are in the file.
@@ -496,6 +548,79 @@ mod tests {
         assert!(!is_mtp_sidecar(&header("dflash", None, &[])));
         // The Qwen4 kind writes no cache image, so no stored record is its own.
         assert_eq!(DrafterKind::Qwen4Mtp.image_kind(), None);
+    }
+
+    /// A checkpoint that keeps its MTP head inside the trunk file declares and
+    /// carries the head exactly as a sidecar does, and is still a checkpoint:
+    /// the trunk's first block is what tells them apart.
+    #[test]
+    fn a_trunk_that_carries_its_own_head_is_not_a_sidecar() {
+        for (arch, head) in [
+            ("qwen4exp", "blk.40.nextn.eh_proj.weight"),
+            ("qwen35", "blk.64.nextn.eh_proj.weight"),
+        ] {
+            let combined = header(arch, Some(1), &["blk.0.attn_norm.weight", head]);
+            assert!(!is_mtp_sidecar(&combined), "{arch}");
+            assert!(is_mtp_sidecar(&header(arch, Some(1), &[head])), "{arch}");
+        }
+    }
+
+    /// A DFlash sidecar is refused on a `qwen4exp` target, whose stack emits
+    /// none of the residual taps it reads, even where every width agrees.
+    #[test]
+    fn a_dflash_sidecar_is_refused_on_a_qwen4exp_target() {
+        let err = DrafterKind::Dflash
+            .check_target_arch(Arch::Qwen4Exp)
+            .expect_err("DFlash reads taps the qwen4exp stack does not produce")
+            .to_string();
+        assert!(err.contains("DFlash") && err.contains("qwen4exp"), "{err}");
+        DrafterKind::Dflash.check_target_arch(Arch::Dense).unwrap();
+        DrafterKind::Dflash.check_target_arch(Arch::Moe).unwrap();
+    }
+
+    /// The Qwen4 head reads the hyper-connection carrier, which only the
+    /// `qwen4exp` stack has.
+    #[test]
+    fn a_qwen4exp_mtp_head_is_refused_on_a_qwen35_target() {
+        for arch in [Arch::Dense, Arch::Moe] {
+            let err = DrafterKind::Qwen4Mtp
+                .check_target_arch(arch)
+                .expect_err("the qwen4exp head reads a carrier qwen35 has not got")
+                .to_string();
+            assert!(err.contains("qwen4exp MTP head"), "{err}");
+            assert!(err.contains(arch.key()), "{err}");
+        }
+        DrafterKind::Qwen4Mtp
+            .check_target_arch(Arch::Qwen4Exp)
+            .unwrap();
+    }
+
+    /// The 3.8 head reads the post-final-norm hidden of a `qwen35` stack, which
+    /// the `qwen4exp` stack does not keep.
+    #[test]
+    fn a_qwen35_mtp_head_is_refused_on_a_qwen4exp_target() {
+        let err = DrafterKind::Mtp
+            .check_target_arch(Arch::Qwen4Exp)
+            .expect_err("the qwen35 head does not draft for qwen4exp")
+            .to_string();
+        assert!(
+            err.contains("qwen35 MTP head") && err.contains("qwen4exp"),
+            "{err}"
+        );
+        DrafterKind::Mtp.check_target_arch(Arch::Dense).unwrap();
+    }
+
+    /// No kind drafts for a graph with no speculative verify seam.
+    #[test]
+    fn no_drafter_kind_fits_flint_or_qwen3() {
+        for kind in [DrafterKind::Dflash, DrafterKind::Mtp, DrafterKind::Qwen4Mtp] {
+            for arch in [Arch::Flint, Arch::Qwen3] {
+                assert!(
+                    kind.check_target_arch(arch).is_err(),
+                    "{kind:?} on {arch:?}"
+                );
+            }
+        }
     }
 
     /// A DFlash sidecar is its own architecture and says so.
