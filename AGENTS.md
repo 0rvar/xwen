@@ -233,10 +233,12 @@ the file is really in the HF cache, and an uncached one is a 400 pointing at
 `ggml-org/Qwen4-35B-A3B-GGUF`, `Qwen4-35B-A3B-Q8_0-0000{1,2,3}-of-00003.gguf`, 49.0 GB
 on disk, alias `qwen4-35b`. Shard 1 is metadata only. 34.9 GB of weights are resident;
 the 11.5 GB IQ4_NL n-gram table is mapped and never uploaded. It is not the default and is
-not auto-fetched, on Flash-Next's terms (its section is below). **It drafts by default
-since 2026-12-12** with ggml-org's `mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, from repo
-commit a13293c9: a zero-flag CLI run fetches and attaches it, serve prefetches it at
-startup when this checkpoint is the served one, and a request never downloads it.
+not auto-fetched, on Flash-Next's terms (its section is below). **Its MTP head is wired
+since 2026-12-12 and is OFF by default**: `--draft official` attaches ggml-org's
+`mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB, from repo commit a13293c9. With the flag the CLI
+fetches it, serve prefetches it at startup when this checkpoint is the served one, and a
+request never downloads it. It was on by default for one commit (5083d9c, reverted by
+236807c the same day).
 Other repos/files (hub.rs): `ggml-org/Qwen3.6-27B-GGUF`,
 `ggml-org/Qwen3.6-35B-A3B-GGUF` and `ggml-org/Qwen3.8-27B-GGUF`, Q4_K_M. Sizes: 19.1 GB
 (27B), 20.4 GB (35B), 19.0 GB (3.8-27B). Q8_0: 28.6 / 36.9 / 28.6 GB. Drafter sidecars,
@@ -1259,7 +1261,8 @@ Traps that are silent:
   only its README. So the pending sentence is history. The local HF cache is still on
   snapshot d41263c4 and holds no sidecar: fetch the new one before building.
   **Corrected 2026-12-12:** the heading of this trap is history too. The Q8_0 sidecar from
-  a13293c9 is wired and on by default (the seam bullets above), and the cache holds it.
+  a13293c9 is wired, behind `--draft official` (the seam bullets above), and the cache
+  holds it.
 - **Four switches came with drafting, and they are not the same kind.**
   `XWEN_VERIFY_ROWWISE=1` is different code: the exact arm, an armed span forwarded as
   one-token decode steps on every architecture, bitwise plain decode at a plain step per
@@ -1381,9 +1384,10 @@ and **Flash-Next 52.9 at 596 tokens** (it ships no drafter, so it decodes plain;
 **Qwen4-35B-A3B 87.9 at 596 tokens** and 82.8 at 3851, 80.0 at 65k and 76.8 at 131k
 (2026-12-12, 88b809b, plain, a quiet re-measure; drafted by its MTP head at the registry
 defaults 98.8 on the code fixture and 107.0 on chat, +10.6% and +19.6% over plain in the
-same rounds, +17.6 to +17.7% on two 4k prompts; on by default since 5083d9c, having read
-at or above plain on every valid prompt of twenty in two paired rounds, +0.6% at worst
-and class medians +2.5 to +15.0%, relative only). Before that 85.6 and 81.1 (2026-12-07,
+same rounds, +17.6 to +17.7% on two 4k prompts, all GREEDY; over twenty prompts greedy it
+read at or above plain on every valid one, +0.6% at worst, relative only. Drafting is
+OFF by default there: at the default sampling the first four prompts read -14.5% to
++6.7% by median over three seeds, a partial reading). Before that 85.6 and 81.1 (2026-12-07,
 4597170, plain, no drafter wired; 77.3 and 73.6 for 0cd7a8b in the same rounds, the fused hyper-connection
 gate being +10.7% and +10.2%), against a bytes-only ceiling of 141-148 with the
 hyper-connection planes read as 16-bit. Those absolutes are one lever old: 2d8529a (the
@@ -1415,9 +1419,17 @@ ceilings that rank the remaining levers are in perf-state.md.
 ## Drafting (SHIPPED and ON BY DEFAULT; all three checkpoints as of 2026-08-15)
 
 TWO drafter kinds, one verify machinery. **Amended 2026-12-12: three kinds and a fourth
-checkpoint.** Qwen4-35B-A3B drafts by default with its own MTP head, `Qwen4MtpHead` in
+checkpoint.** Qwen4-35B-A3B drafts with its own MTP head, `Qwen4MtpHead` in
 `src/qwen4exp/mtp.rs`, a chain head like the 3.8's and a different graph (its seam and
-traps are in the Qwen4-35B-A3B section above). The heading's "all three" is the count as
+traps are in the Qwen4-35B-A3B section above). **It is OFF by default there, like the
+35B-A3B, and `--draft official` is the opt-in.** It was on for one commit, 5083d9c,
+reverted the same day by 236807c: the flip was decided on greedy runs, a zero-flag run
+samples, and at the default sampling two of the first four prompts read below plain
+(-14.5% at worst) with acceptance at 56 to 62% on them. **A default is fitted and gated
+at the sampling a zero-flag run uses, never at greedy**
+(decisions.md "A default is fitted and gated at the sampling a zero-flag run uses, not
+at greedy"). Reopen on a sampled reading, thinking on and off, that holds the owner's
+rule over the wide set. The heading's "all three" is the count as
 of 2026-08-15. `--no-draft` opts out; a zero-flag run fetches
 and loads the checkpoint's own sidecar. **Except on the 35B-A3B as of 2026-09-06**, where
 the default is off: its drafted arm now reads below plain at every length (-8% at 1k
@@ -1480,8 +1492,9 @@ Controller constants: `p_min` PER-CHECKPOINT via `Model::draft_p_min_default()` 
 PER-KIND via `Model::draft_max_default()`, both in src/hub.rs; `pause_margin` stays a
 shared 1.0. **Amended 2026-12-12:** depth and the pause margin are per checkpoint as
 well, read from the checkpoint's drafter entry. `Model::draft_pause_margin_default()` is
-0 on Qwen4-35B-A3B, where the controller measured slower than never pausing, and 1.0 on
-every other checkpoint; the flag and serve's `draft.pause_margin` are unset by default
+0 on Qwen4-35B-A3B, where the controller measured slower than never pausing on GREEDY
+runs, and 1.0 on every other checkpoint. That 0 is what an opt-in run gets, and under
+sampling it means nothing pauses a run that loses, so it is not a settled value; the flag and serve's `draft.pause_margin` are unset by default
 and resolve at attach. Qwen4-35B-A3B's values are `p_min` 0.5 and depth 3. The
 controller over-pauses on Qwen3.8-27B too and was not changed (TODO.md). Values and the
 acceptance they buy are in
@@ -1567,9 +1580,10 @@ Three serve behaviours changed with Qwen4 drafting on 2026-12-12. A checkpoint t
 not auto-fetched and leaves the cache between the listing and the load is the usual 400
 naming `xwen fetch`, a typed `UnselectableCheckpoint` out of `checkpoint_paths`, where
 it was a 500. A server whose served checkpoint is Qwen4-35B-A3B prefetches the sidecar
-at startup, as one serving the 27B pair does; inside a request nothing is downloaded for
-a checkpoint that is not auto-fetched, so an uncached sidecar is a logged line naming
-`xwen fetch` and plain decoding. And a sidecar fetch that fails when nobody asked for a
+at startup only when the official drafter was asked for, the checkpoint not drafting
+unasked since 236807c; inside a request nothing is downloaded for
+a checkpoint that is not auto-fetched, so an asked-for sidecar that is not cached is a
+logged line naming `xwen fetch` and plain decoding. And a sidecar fetch that fails when nobody asked for a
 drafter is a line and plain decoding at startup, where it used to stop the server. Host
 admission prices drafter planes by the ATTACHED drafter's kind and rate, nothing for the
 Qwen4 head, and a config that pins `draft.ctx` below a served checkpoint's default says

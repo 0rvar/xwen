@@ -273,3 +273,17 @@ lever that removes or shrinks the intermediate reads like a win. Before a row en
 ledger with a number, run the op alone in `tests/zimage_microbench.rs` at the model's shape
 and take THAT rate; the profiled table decides which op to run, never what it costs
 ([records/zimage-perf.md](../records/zimage-perf.md), 2026-09-08).
+
+**A default is fitted and gated at the sampling a zero-flag run uses, not at greedy.**
+Greedy runs are the instrument for equivalence and for comparing two builds, because
+they repeat. They are not the workload: a zero-flag run samples at the card's values,
+and a drafter's acceptance depends on how often the target's token is the drafter's
+argmax. Qwen4-35B-A3B's default-on was decided on two greedy rounds over twenty prompts
+that read +0.6% at worst, and reverted the same day when the first four prompts at the
+default sampling read -14.5%, -2.7%, +3.8% and +6.7% with acceptance 5 to 12 points
+lower. So a change of what silence does is measured at the default sampling, in both
+thinking modes, over more than one seed, before it ships; a greedy reading may rank
+candidates for that measurement and cannot stand in for it. The same holds for the pause
+margin and for `p_min`, which `scripts/retune-draft.ts` fits on greedy runs today
+([5083d9c](https://github.com/0rvar/xwen/commit/5083d9c) and [236807c](https://github.com/0rvar/xwen/commit/236807c), 2026-12-12; [record](../records/qwen4-35b-mtp-drafting.md), "The default-on
+flip and its revert").

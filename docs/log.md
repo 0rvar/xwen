@@ -4,7 +4,22 @@ Reverse-chronological. Heading convention: `## YYYY-MM-DD — headline stating w
 shipped, ideally with the number`. Same-day entries disambiguate in the heading text.
 Superseded entries are marked in the headline, never deleted.
 
+## 2026-12-12 — Qwen4-35B-A3B drafting is off by default again: the default-on flip was greedy-fitted and loses under sampling
+
+[236807c](https://github.com/0rvar/xwen/commit/236807c) reverts [5083d9c](https://github.com/0rvar/xwen/commit/5083d9c). The flip below was decided on greedy runs and a
+zero-flag run samples. At the default sampling, thinking on, seeds 1 to 3, ABBA against
+plain on a pinned 5083d9c, `pmset -g` reading ` lowpowermode         2`, the first four prompts read -14.5%,
+-2.7%, +3.8% and +6.7% by median, with 56 to 71% of drafted tokens accepted, and at pause
+margin 0 nothing pauses a losing run. Two prompts below plain fails the owner's rule.
+The reading is partial, four prompts of twenty. `--draft official` opts in; the head,
+the gate, the margin and the hub rules are unchanged. The lesson is a decision: a
+default is fitted at the sampling a zero-flag run uses.
+[Record](records/qwen4-35b-mtp-drafting.md), "The default-on flip and its revert"; [decisions](decisions.md).
+
 ## 2026-12-12 — Qwen4-35B-A3B drafts by default with its MTP head, at or above plain on every valid prompt of twenty
+
+2026-12-12, later: reverted the same day, see the entry above. The figures here are
+greedy.
 
 [f06d265](https://github.com/0rvar/xwen/commit/f06d265) through [5083d9c](https://github.com/0rvar/xwen/commit/5083d9c). ggml-org's `mtp-Qwen4-35B-A3B-Q8_0.gguf` is
 wired as a third drafter kind and is on by default at `p_min` 0.5, depth 3 and no

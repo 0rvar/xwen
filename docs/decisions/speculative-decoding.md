@@ -408,6 +408,15 @@ defaults, and keeps 1.0 because its one reading at margin 0 is -0.9% on code and
 on chat; the redesign is a ledger item ([58a0fa6](https://github.com/0rvar/xwen/commit/58a0fa6), 2026-12-12, `pmset -g` reading
 ` lowpowermode         2`; [record](../records/qwen4-35b-mtp-drafting.md), "The pause controller").
 
+**Amended 2026-12-12: the margin of 0 on Qwen4-35B-A3B is a greedy fit, and the checkpoint is opt-in again.**
+The paragraph above stands as a reading of greedy runs. The default it supported was
+reverted the same day ([236807c](https://github.com/0rvar/xwen/commit/236807c)), because at the default sampling the drafted arm
+reads below plain on two of the first four prompts measured, -14.5% at worst, and with
+the margin at 0 no round of a losing run is paused. The registry value stays 0, so it
+is what `--draft official` gets on this checkpoint. A margin-1.0 arm under sampling was
+still running when this was written, and its result decides whether 0 stays
+(decisions.md "Reverted the same day").
+
 **The equivalence gate is an exact arm held strictly and the batch arm held to a 0.5-logit band.**
 `XWEN_VERIFY_ROWWISE=1` forwards a verify span as one-token decode steps, which is
 bitwise plain decode, so drafted greedy text under it must be byte-identical to
@@ -437,6 +446,10 @@ auto-fetched never has its sidecar downloaded inside a request. Default-on for
 Qwen4-35B-A3B is what made the first of these bite: without it an unreachable hub would
 have stopped a server that could serve ([2b1e634](https://github.com/0rvar/xwen/commit/2b1e634), [44e85ee](https://github.com/0rvar/xwen/commit/44e85ee), [261ddbb](https://github.com/0rvar/xwen/commit/261ddbb),
 [bfebde3](https://github.com/0rvar/xwen/commit/bfebde3), 2026-12-12).
+
+Amended 2026-12-12: Qwen4-35B-A3B is opt-in again ([236807c](https://github.com/0rvar/xwen/commit/236807c)), so the unasked-fetch
+case applies to the 27B and the 3.8-27B, the checkpoints that draft by default. The rule
+does not change.
 
 **A drafted one-shot prefill is admitted for its whole transient, and the plain loops are not admitted.**
 The drafted CLI prefill walks the same untiered chunks the plain one does, the plain

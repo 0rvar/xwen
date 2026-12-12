@@ -1,7 +1,11 @@
 # Qwen4-35B-A3B: MTP drafting, wired, gated and on by default
 
-2026-12-08 to 12. Qwen4-35B-A3B drafts with ggml-org's MTP head and does so by default
-since [5083d9c](https://github.com/0rvar/xwen/commit/5083d9c). The arc in order:
+[The title is as written on 2026-12-12 and is no longer true: the default was reverted the
+same day, [236807c](https://github.com/0rvar/xwen/commit/236807c). Drafting on this checkpoint is off by default and
+`--draft official` opts in. See "The default-on flip and its revert" below.]
+
+2026-12-08 to 12. Qwen4-35B-A3B drafts with ggml-org's MTP head, on `--draft official`.
+It drafted by default for one commit, [5083d9c](https://github.com/0rvar/xwen/commit/5083d9c). The arc in order:
 
 - [f06d265](https://github.com/0rvar/xwen/commit/f06d265) wrote the head and graded it
   against llama.cpp. [aecf36a](https://github.com/0rvar/xwen/commit/aecf36a) made the
@@ -26,9 +30,10 @@ since [5083d9c](https://github.com/0rvar/xwen/commit/5083d9c). The arc in order:
   checkpoint. [88b809b](https://github.com/0rvar/xwen/commit/88b809b): the gate's band.
 - [b469bcd](https://github.com/0rvar/xwen/commit/b469bcd) to
   [5476de7](https://github.com/0rvar/xwen/commit/5476de7), nine review-fix units.
-- [5083d9c](https://github.com/0rvar/xwen/commit/5083d9c): the default.
+- [5083d9c](https://github.com/0rvar/xwen/commit/5083d9c): the default, reverted by
+  [236807c](https://github.com/0rvar/xwen/commit/236807c).
 
-At the registry defaults (`p_min` 0.5, depth 3, never pausing) the drafted arm read at or
+Every figure below is greedy unless it says otherwise. At the registry defaults (`p_min` 0.5, depth 3, never pausing) the drafted arm read at or
 above plain on every valid prompt of a frozen set of twenty, in two rounds, +0.8% and
 +0.6% at worst. In a quiet window it reads 98.8 tok/s on the short code fixture and
 107.0 on chat, +10.6% and +19.6% over plain in the same rounds.
@@ -397,6 +402,49 @@ served one, and a request never downloads it.
 What the rule does not cover: the short-chat margin is thin, class medians +2.5% and
 +3.1%, and at margin 0 nothing protects a prompt outside the set.
 
+2026-12-12, later: this section describes the tree at 5083d9c. The default was reverted
+the same day; the next section says why.
+
+## The default-on flip and its revert
+
+[236807c](https://github.com/0rvar/xwen/commit/236807c) reverts [5083d9c](https://github.com/0rvar/xwen/commit/5083d9c). `Model::draft_default_on` is false for
+Qwen4-35B-A3B again, a zero-flag run decodes plain and says so, and `--draft official`
+attaches the head on the CLI and on serve. Nothing else of the arc was reverted: the
+registry values, the per-checkpoint margin, the gate and the hub rules stand.
+
+The flip was decided on greedy runs, and a zero-flag run samples. Every reading above,
+both rounds of the wide set included, passed `--temp 0`. The default sampling with
+thinking on is temperature 1.0, top-p 0.95, top-k 20. A paired reading there, on a pinned
+build of 5083d9c: plain against the default drafted arm with no sampling flag passed,
+seeds 1 to 3, one ABBA quad a seed, 256 tokens, `pmset -g` reading
+` lowpowermode         2`. A seed is valid when its two plain runs are within 3% and every run decoded 256
+tokens. The table is PARTIAL: four of the twenty prompts, thinking on. The other sixteen,
+the thinking-off pass and a margin-1.0 arm were still running when this was written.
+
+| Prompt | Sampled, valid seeds | Sampled median | Sampled accepted of drafted | Greedy, rounds 1 and 2 | Greedy accepted of drafted |
+| --- | --- | --- | --- | --- | --- |
+| s-code-rust | -16.2%, -12.9% (seed 1 invalid, plain spread 6.6%) | -14.5% | 730 of 1304, 56% | +4.4%, +4.6% | 138 of 203, 68% |
+| s-code-ts | +11.6%, -2.7%, -8.2% | -2.7% | 842 of 1364, 62% | +12.6%, +12.4% | 151 of 218, 69% |
+| s-code-complete | +3.8%, +9.9%, -1.2% | +3.8% | 872 of 1280, 68% | +17.5%, +16.5% | 157 of 212, 74% |
+| s-code-bugfix | +11.2%, +6.7%, +6.6% | +6.7% | 912 of 1280, 71% | +22.5%, +21.8% | 164 of 215, 76% |
+
+The sampled acceptance is summed over the seeds and both drafted runs of each. Two of
+four prompts have a median below plain, so the owner's rule fails. Every prompt reads
+lower than it did greedy, by 13 to 19 points, and five of the eleven valid seeds are
+below plain. Acceptance falls with it: a sampled target token is less often the head's
+argmax. The two losing seeds of `s-code-rust` take 144 and 147 rounds for their 256 tokens where
+its third seed takes 111, and no run paused a round, the margin being 0. So the controller
+finding above is half of the picture. On greedy runs the controller pauses rounds that
+pay, and under sampling, with it off, nothing stops a run that loses on every round.
+
+The revert leaves the pause margin at 0 for this checkpoint, which is now what an
+opt-in run gets. It is fitted on greedy runs only. Whether 1.0 does better under
+sampling is the arm still running.
+
+What would reopen the default: a reading at the default sampling, thinking on and off,
+in which every valid prompt of the wide set is at or above plain. That most likely
+needs the pause controller item first.
+
 ## Absolute figures
 
 From the quiet re-measure on [88b809b](https://github.com/0rvar/xwen/commit/88b809b), a
@@ -555,6 +603,10 @@ The review rounds changed code in these places:
 
 ## What was not verified
 
+- Drafting at the default sampling, until after the flip. The wide set, the retune and
+  the quiet re-measure are all greedy, and the equivalence gate's sampled mode grades
+  text, not speed.
+
 - The equivalence gate on the 3.6 pair, and the rollback copy's footprint there. The
   files are not cached. The copy is held on that pair by mechanism and a tiny-model
   buffer test only.
@@ -596,3 +648,6 @@ The review rounds changed code in these places:
   medians of +1.9 to +15.0% where the table above gives +2.5 to +15.0%,
   `spec-equivalence.ts` mentions a removed `--trace`, and the refused-growth line in
   `src/qwen4exp/mtp.rs` carries a run of stray spaces. Fix with the next change there.
+  2026-12-12, later: the revert removed the `draft_default_on` doc with the +1.9%. The
+  off-by-default line now says the head "is not fitted against plain decode yet", which
+  undersells it: it is fitted greedy and loses under sampling.

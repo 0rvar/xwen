@@ -1490,7 +1490,9 @@ that reason among others. Serve and batch were not run on the checkpoint.
 
 `bun scripts/spec-equivalence.ts` checks that drafting does not change what a checkpoint
 says. It is separate from the oracle gates above: it compares xwen with itself, drafted
-against `--no-draft`, and needs no llama.cpp build. Default list `27b,35b,3.8-27b,qwen4-35b`;
+against `--no-draft`, and needs no llama.cpp build. It grades text and never speed, and
+its drafted runs pass `--draft official`, so it covers Qwen4-35B-A3B although that
+checkpoint does not draft by default. Default list `27b,35b,3.8-27b,qwen4-35b`;
 `--models` takes any spelling the binary takes and refuses a path. A default-list
 checkpoint whose model or sidecar is not cached is skipped with a line, one named with
 `--models` is not, and a run in which no comparison ran exits nonzero. It builds release

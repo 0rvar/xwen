@@ -232,7 +232,7 @@ down, with its own tokenizer rules and its own chat template.
 
 | Full name | Repo | `--model` | Drafter |
 | --- | --- | --- | --- |
-| `Qwen4-35B-A3B` | `ggml-org/Qwen4-35B-A3B-GGUF`, Q8_0, 3 shards, 49.0 GB | `qwen4-35b` / `qwen4-35b-a3b` | MTP head, 2.0 GB |
+| `Qwen4-35B-A3B` | `ggml-org/Qwen4-35B-A3B-GGUF`, Q8_0, 3 shards, 49.0 GB | `qwen4-35b` / `qwen4-35b-a3b` | MTP head, 2.0 GB, off by default |
 
 ```bash
 xwen fetch --model qwen4-35b
@@ -252,11 +252,14 @@ recognized by its `tokenizer.ggml.pre` key (`qwen4`), and a file whose name and 
 disagree does not load. Every prompt carries a reasoning-effort line, and
 `--reasoning-effort` takes `low`, `high` (the default) or `xhigh` on it. Naming a level
 turns thinking on; `--no-think` turns it off and cannot be combined with a level.
-It drafts by default with ggml-org's MTP head since 2026-12-12 (`--no-draft` decodes
-plain; "Speculative decoding" below). Plain decode is 87.9 tok/s at a 596-token context
-and 82.8 at 3851, and prefill 3853 tok/s at 3851 tokens; drafted, 98.8 on a short code
-prompt and 107.0 on a short chat prompt, +10.6% and +19.6% over plain in the same rounds
-(2026-12-12, `pmset -g` reading `lowpowermode 2`; `docs/perf-state.md` has the rest).
+It decodes plain by default. ggml-org's MTP head is wired since 2026-12-12 and
+`--draft official` attaches it ("Speculative decoding" below). Plain decode is 87.9
+tok/s at a 596-token context and 82.8 at 3851, and prefill 3853 tok/s at 3851 tokens.
+Drafted and greedy (`--temp 0`) it reads 98.8 on a short code prompt and 107.0 on a
+short chat prompt, +10.6% and +19.6% over plain in the same rounds; at the default
+sampling it reads from -14.5% to +6.7% on the four prompts measured so far, which is why
+it is not the default (2026-12-12, `pmset -g` reading `lowpowermode 2`;
+`docs/perf-state.md` has the rest).
 
 **One entry is not a language model at all** (2026-09-07): the Z-Image-Turbo diffusion
 pipeline, which is what `xwen image` runs. Qwen-Image 2.1 joined it on 2026-09-21, on the
@@ -529,7 +532,7 @@ superseded reasoning, 3.8 keeps it).
 
 The three qwen35 checkpoints ship a drafter and speculate, in one of **two kinds**;
 Flash-Next ships none and decodes plain, saying so in a startup line. Qwen4-35B-A3B
-joined them on 2026-12-12 with an MTP head of its own (below). The Qwen 3.6
+has an MTP head of its own since 2026-12-12, off by default (below). The Qwen 3.6
 pair carry DFlash sidecars: block drafters that propose a whole block out of one forward,
 so depth is nearly free (`--draft-max` defaults to 15, a structural ceiling rather than a
 fitted number). Qwen3.8-27B carries a first-party MTP head, which is a different shape —
@@ -543,19 +546,23 @@ a custom drafter. Speculation is decided **per checkpoint, not per process**: a 
 drafts for each checkpoint it loads with that checkpoint's own sidecar, and the
 dashboard's `draft` cell reports what the LOADED checkpoint is doing rather than what was
 configured. The default costs a sidecar load per run (3.5 GB on the 27B, 0.8 GB on the
-35B-A3B, 3.2 GB on the 3.8-27B, 2.0 GB on Qwen4-35B-A3B).
+35B-A3B, 3.2 GB on the 3.8-27B).
 
-**Qwen4-35B-A3B drafts by default as of 2026-12-12**, with ggml-org's
-`mtp-Qwen4-35B-A3B-Q8_0.gguf`: one extra trunk-style layer that chains a forward per
-step, at `--draft-p-min` 0.5, `--draft-max` 3 and no auto-pause. The CLI fetches the
-sidecar on first use; `xwen serve` fetches it at startup when this checkpoint is the
-served one and never inside a request. Over twenty prompts, code and chat from 60 to
-20,000 tokens, it read at or above plain on every one with a steady plain pair, from
-+0.6% on short chat to +22% on short code, class medians +2.5 to +15.0% (two paired
-rounds, 256 greedy tokens, `lowpowermode 2`, shared machine). Its head keeps no cache
-image, so on serve a conversation that rewinds or is paged out decodes plain from there
-until it prefills from zero. If the sidecar cannot be fetched and nobody asked for a
-drafter, the run prints one line and decodes plain; `--draft official` fails instead.
+**On Qwen4-35B-A3B drafting is OFF by default**, and `--draft official` (or
+`[draft] enabled = true` / `path = "official"` in a serve config) turns it on. The
+drafter is ggml-org's `mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB: one extra trunk-style layer
+that chains a forward per step, at `--draft-p-min` 0.5, `--draft-max` 3 and no
+auto-pause. It was on by default for one commit on 2026-12-12 and reverted the same day.
+Greedy, over twenty prompts of code and chat from 60 to 20,000 tokens, it read at or
+above plain on every one with a steady plain pair, from +0.6% on short chat to +22% on
+short code (two paired rounds, 256 tokens, `lowpowermode 2`, shared machine). But a run
+without flags samples, and at the default sampling the first four prompts measured read
+-14.5%, -2.7%, +3.8% and +6.7% against plain, median of three seeds, with acceptance 5
+to 12 points lower and nothing pausing a run that loses. With the flag, the
+CLI fetches the sidecar on first use, and `xwen serve` fetches it at startup when this
+checkpoint is the served one and never inside a request. Its head keeps no cache image,
+so on serve a conversation that rewinds or is paged out decodes plain from there until
+it prefills from zero.
 
 **On the 35B-A3B the default is OFF as of 2026-09-06**, and it is the only checkpoint
 where opt-out and opt-in differ. Its drafted arm now reads below plain at every length
@@ -598,7 +605,8 @@ either flag, or `draft.p_min` / `draft.max` in a serve config, overrides it — 
 one server loads whichever checkpoint a request names, an explicit value pins one setting
 for every checkpoint it serves; leave them unset to give each its own.
 `--draft-pause-margin` is per checkpoint as of 2026-12-12: 1.0, and 0 on Qwen4-35B-A3B,
-where pausing measured slower than never pausing (`Model::draft_pause_margin_default`).
+where pausing measured slower than never pausing on greedy runs
+(`Model::draft_pause_margin_default`); under sampling that fit is open.
 Unset, it resolves per checkpoint; a given value pins one margin for every checkpoint a
 server loads. `--draft-ctx` defaults to 8192 positions, and to the whole usable context
 on Qwen4-35B-A3B. `bun scripts/retune-draft.ts` re-fits
@@ -909,8 +917,8 @@ inside the request — a one-line notice in the server log; hf-hub's byte-level 
 bar goes to raw stderr, so under `--tui` it draws over the dashboard (TODO.md).
 Flash-Next is the exception: 111 GB is not something a stranger's request gets to start,
 so an uncached one is a 400 naming `xwen fetch` instead. Qwen4-35B-A3B follows the same
-rule, for the model and for its drafter sidecar: an uncached sidecar is a line in the
-server log and plain decoding, never a download inside a request.
+rule, for the model and, when a drafter was asked for, its sidecar: an uncached sidecar
+is a line in the server log and plain decoding, never a download inside a request.
 
 Warm conversations are bounded by host RAM, not by a count: `--cache-budget <GiB>` /
 `[cache] budget_gib` (default 8) is what the warm images may add up to — every slot's

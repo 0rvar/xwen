@@ -379,6 +379,21 @@ startup when this checkpoint is the served one, and a request never downloads it
 ([5083d9c](https://github.com/0rvar/xwen/commit/5083d9c), 2026-12-12; `pmset -g` reading ` lowpowermode         2`, shared
 machine, relative figures; [record](../records/qwen4-35b-mtp-drafting.md)).
 
+**Reverted the same day: Qwen4-35B-A3B drafting is off by default again, and `--draft official` opts in.**
+This amends the paragraph above; its registry values, sidecar and evidence stand, and
+its last sentence about the zero-flag run and serve's startup prefetch does not. The
+flip was decided on greedy runs and a zero-flag run samples. At the default sampling
+(thinking on, 1.0 / 0.95 / 20, seeds 1 to 3, ABBA against plain on a pinned 5083d9c, 256
+tokens, `pmset -g` reading ` lowpowermode         2`) the first four prompts read, median over valid seeds:
+`s-code-rust` -14.5%, `s-code-ts` -2.7%, `s-code-complete` +3.8% and `s-code-bugfix`
++6.7%, with 56 to 71% of drafted tokens accepted where the same prompts accepted 68 to
+76% greedy. Two of four are below plain, so the owner's rule, every valid prompt at or
+above plain, fails. At pause margin 0 nothing pauses a losing run. The reading is
+partial: sixteen prompts, the thinking-off pass and a margin-1.0 arm were still running.
+Reopen on a reading at the default sampling, thinking on and off, that holds the rule
+over the wide set, most likely after the pause controller item
+([236807c](https://github.com/0rvar/xwen/commit/236807c), 2026-12-12; [record](../records/qwen4-35b-mtp-drafting.md), "The default-on flip and its revert").
+
 **A Qwen4 verify span runs attention row by row, and every other block stays batched.**
 A forward of 2 to 8 rows under the checkpoint armed for exactly that span runs each QSA
 layer and its indexer through the one-token decode path. On the prefill route a 2-row

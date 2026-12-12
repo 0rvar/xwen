@@ -646,3 +646,8 @@ one is a logged line naming `xwen fetch`. On this checkpoint a rewind below what
 holds, or a page-out and page-in, ends drafting for that conversation, the head writing
 no cache image ([4b8ed35](https://github.com/0rvar/xwen/commit/4b8ed35), [2b1e634](https://github.com/0rvar/xwen/commit/2b1e634), [5083d9c](https://github.com/0rvar/xwen/commit/5083d9c);
 decisions.md "A drafter never costs a request").
+
+Amended 2026-12-12, the same day: the startup prefetch for a served Qwen4-35B-A3B went
+with the default ([236807c](https://github.com/0rvar/xwen/commit/236807c)). A server prefetches that sidecar only when its config
+or `--draft official` asks for the official drafter; in silence the checkpoint decodes
+plain and the load says so. The 400 and the in-request rule are unchanged.

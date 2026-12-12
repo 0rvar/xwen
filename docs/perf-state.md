@@ -45,7 +45,7 @@ reasoning behind the choice that produced it lives in [decisions](decisions.md).
 | Flint | prefill @3654 / @38,024 | 2817-2891 / 1067-1415 tok/s (chunk 2048) | 2026-10-26, 91ef40a, shared machine | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode @596 / @3851 / @65,301 / @130,733 | 87.9 / 82.8 / 80.0 / 76.8 tok/s; supersedes the three decode rows below, which stay as the paired history; detail below, "Quiet re-measure on 88b809b" | 2026-12-12, 88b809b, quiet window | `lowpowermode         2` |
 | Qwen4-35B-A3B | prefill @596 / @880 / @3851 / @15,864 / @65,301 / @130,733 | 2678 / 3112 / 3853 / 3004 / 1768 / 1271 tok/s (chunk 4096 while the cache holds at most 16,384 tokens); supersedes the four prefill rows below | 2026-12-12, 88b809b, quiet window | `lowpowermode         2` |
-| Qwen4-35B-A3B | drafted decode at the registry defaults (MTP head, p_min 0.5, depth 3, no auto-pause) | code 98.8 tok/s (+10.6% over its own plain arm at 89.3), chat 107.0 (+19.6% over 89.5), a 4047-token code prompt 97.3 (+17.7% over 82.7), a 3678-token chat prompt 97.4 (+17.6% over 82.8) | 2026-12-12, 88b809b, quiet window, four interleaved rounds | `lowpowermode         2` |
+| Qwen4-35B-A3B | drafted decode, GREEDY, `--draft official` at the registry values (MTP head, p_min 0.5, depth 3, no auto-pause); off by default, and under sampling it reads -14.5% to +6.7% on four prompts, "Qwen4-35B-A3B drafted by its MTP head" below | code 98.8 tok/s (+10.6% over its own plain arm at 89.3), chat 107.0 (+19.6% over 89.5), a 4047-token code prompt 97.3 (+17.7% over 82.7), a 3678-token chat prompt 97.4 (+17.6% over 82.8) | 2026-12-12, 88b809b, quiet window, four interleaved rounds | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode @596 / @3851 | 85.6 / 81.1 tok/s, against 77.3 / 73.6 for 0cd7a8b in the same rounds (+10.7% / +10.2%); detail below, "Qwen4-35B-A3B, a design target with no figure yet" | 2026-12-07, 4597170 | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode since 2d8529a, RELATIVE only | +2.5% @596 and +2.3% @3851 against 4597170 by paired A/B on a shared machine; no absolute figure, the row above is the last one measured and a quiet re-measure is due | 2026-12-07, 2d8529a | `lowpowermode         2` |
 | Qwen4-35B-A3B | plain decode @131,411, before the fused hc gate | 69.8 tok/s, not re-measured on 4597170 | 2026-12-07, 0cd7a8b | `lowpowermode         2` |
@@ -560,8 +560,8 @@ The heading is older than the figures and stays as written, since headings are n
 renamed. Qwen4-35B-A3B at Q8_0 is a tok/s target as of 2026-12-07 (decisions.md
 "Qwen4-35B-A3B is a design target"), and its first figures were measured the same day.
 There is no drafter wired, so every row is plain decode (true of the rows in this
-section; the checkpoint drafts by default since 2026-12-12, see "Qwen4-35B-A3B drafted by
-its MTP head" below). Method, raw rounds and the
+section; the checkpoint has an MTP head since 2026-12-12, off by default, see
+"Qwen4-35B-A3B drafted by its MTP head" below). Method, raw rounds and the
 profile are in [records/qwen4-35b-perf-baseline.md](records/qwen4-35b-perf-baseline.md).
 
 **Current decode, since the fused hyper-connection gate
@@ -886,8 +886,9 @@ long prompts are not in the tree.
 
 ### Qwen4-35B-A3B drafted by its MTP head
 
-The registry defaults, fitted 2026-12-11 and 12 and on by default since
-[5083d9c](https://github.com/0rvar/xwen/commit/5083d9c):
+Drafting is OFF by default on this checkpoint and `--draft official` opts in. It was on
+for one commit, [5083d9c](https://github.com/0rvar/xwen/commit/5083d9c), reverted by [236807c](https://github.com/0rvar/xwen/commit/236807c) the same day. The registry
+values an opt-in run gets, fitted 2026-12-11 and 12 on greedy runs:
 
 | Default | Value | Where |
 | --- | --- | --- |
@@ -896,7 +897,8 @@ The registry defaults, fitted 2026-12-11 and 12 and on by default since
 | pause margin | 0, never pausing; 1.0 on every other checkpoint | `Model::draft_pause_margin_default` |
 | draft context | 262,144, the whole usable context; 8192 on every other drafter | `Model::draft_ctx_default` |
 
-The absolute rows are the table above. What the defaults buy across prompts is relative
+The absolute rows are the table above, and they are greedy. What these values buy across
+prompts, GREEDY, is relative
 only: two paired rounds over twenty frozen prompts, 256 greedy tokens, thinking on, one
 ABBA round per prompt per round, on a shared machine with `pmset -g` reading
 ` lowpowermode         2`. A prompt is valid when its two plain runs are within 3% and
@@ -919,6 +921,20 @@ at all, and per prompt 60 to 85% of drafted tokens are accepted (137 of 231 to 1
 1.79 plain steps for 2, 3 and 4 rows at 600 tokens and 1.31, 1.62 and 1.96 at 3800. The
 per-prompt table, the 0.3 floor and the controller readings are in
 [the record](records/qwen4-35b-mtp-drafting.md).
+
+At the default SAMPLING the same arm does not hold. Thinking on (1.0 / 0.95 / 20), no
+sampling flag passed, seeds 1 to 3, one ABBA quad a seed against plain, 256 tokens,
+pinned 5083d9c, ` lowpowermode         2`. PARTIAL, four prompts of twenty; the rest, the thinking-off pass
+and a margin-1.0 arm were running when this was written:
+
+| Prompt | Sampled, valid seeds | Sampled median | Sampled accepted | Greedy, rounds 1 and 2 | Greedy accepted |
+| --- | --- | --- | --- | --- | --- |
+| s-code-rust | -16.2%, -12.9% (one seed invalid) | **-14.5%** | 56% | +4.4%, +4.6% | 68% |
+| s-code-ts | +11.6%, -2.7%, -8.2% | **-2.7%** | 62% | +12.6%, +12.4% | 69% |
+| s-code-complete | +3.8%, +9.9%, -1.2% | **+3.8%** | 68% | +17.5%, +16.5% | 74% |
+| s-code-bugfix | +11.2%, +6.7%, +6.6% | **+6.7%** | 71% | +22.5%, +21.8% | 76% |
+
+No round paused in any of these runs, the margin being 0.
 
 Flash-Next on the same binary, three rounds: plain decode 54.0 tok/s at 596 tokens
 (52.9 on 24c4069, with +1.0% paired since) and prefill 1824 tok/s at 3851 (1140 on

@@ -281,9 +281,17 @@ of "Drafting": the two older MTP items and the Flash-Next drafter item carry fre
 lines; the DFlash sync item and the 35B retune were not re-read by this arc, the 3.6
 files not being cached.]
 
+[Amended 2026-12-12, later still, after the default-on flip was reverted (log.md
+"Qwen4-35B-A3B drafting is off by default again"): the archived MTP item's default did
+not hold. Greedy it reads at or above plain; at the default sampling two of the first
+four prompts read below plain, -14.5% at worst, on a partial reading. No item is
+reopened: what would bring the default back is the pause controller item at 3, which
+carries the sampled evidence in a dated line, and a sampled reading over the wide set.
+The Front order is unchanged and it is still ten.]
+
 1. **Drafting reads below plain on the 35B-A3B after the router gemv** (Drafting, measured): the default path of the 35B loses 8% at 1k tokens deepening to 37% at 16k, and 4% on a 256-token code prompt, in two independent measurements; the retune sweep either refits `p_min`/depth or flips the default off, and either way is worth more than any entry below
 2. **DFlash2 as a second drafter for Qwen4-35B-A3B: phase 0b, its acceptance on llama.cpp** (Drafting, unpriced): the owner approved evaluating it after MTP; outside figures put it level with MTP on Apple hardware (1.54-1.60x against 1.55x) and a cycle model with the verify costs measured here says 1.47x against 1.46x on code, so an hour of llama-server on the pinned checkout decides whether any xwen code is written; it needs a GGUF first, and two owner decisions on where that comes from
-3. **The auto-pause controller pauses rounds that pay** (Drafting, measured): on Qwen3.8-27B margin 0 over the shipped 1.0 reads +6.9% on chat and -0.9% on code, and its code prompt reads +21 to +23% over plain with 129 of 171 rounds paused where perf-state records +44%; Qwen4-35B-A3B was moved to margin 0 instead of fixed, and three of its prompts are 2 to 4 points faster with the controller on
+3. **The auto-pause controller pauses rounds that pay** (Drafting, measured): on Qwen3.8-27B margin 0 over the shipped 1.0 reads +6.9% on chat and -0.9% on code, and its code prompt reads +21 to +23% over plain with 129 of 171 rounds paused where perf-state records +44%; Qwen4-35B-A3B was moved to margin 0 instead of fixed, three of its prompts are 2 to 4 points faster with the controller on, and under sampling margin 0 lets a prompt lose 14.5% with no round paused, which is what took its default away
 4. **Threadgroup-count-against-bytes audit of every decode dispatch** (Decode performance, unpriced): the instrument that would have found the router gemv (+10.3% on the 35B, +4.8% on Flash-Next); occupancy is the third decode cost class and nothing else names the next lever
 5. **Hyper-connection carrier: 672 dispatches/token (35% of all launches), the largest population** (Decode performance, measured): (e) the 8-token decode tail after a ragged prefill read 47.9-52.1 tok/s fused against 55.4-57.6 split, all nine pairs, no valid recheck: a possible ~10% regression on the default path; (a) is a further -96 dispatches, +2%
 6. **Expert gemm efficiency: 14-43% of wall, bracketed by two in-situ A/Bs** (Prefill performance, measured): prefill runs at ~45% of its ~2500 tok/s gemm-only ceiling and 38% of its wall is unpriced; pricing it is an hour and decides the second prefill lever
@@ -792,6 +800,8 @@ files not being cached.]
   Risks: llama.cpp taps the carrier mean where SGLang and oMLX tap the next layer's
   input, so 0b may understate the drafter; the 6 to 8-row verify cost is extrapolated;
   and the wide prompts are not in the tree.
+  2026-12-12, later: phase 0b reads acceptance at the default sampling as well as greedy.
+  MTP's default was decided on greedy runs and reverted the same day.
   [Record](docs/records/qwen4-35b-mtp-drafting.md), "DFlash2, mapped and not started".
   From: Qwen4-35B-A3B MTP drafting (2026-12-12).
 
@@ -816,6 +826,9 @@ files not being cached.]
   set of this arc is not in the tree and wants committing first. Risk: the 3.6 files
   are not cached, so a change to the shared controller cannot be graded on the DFlash
   checkpoints here.
+  2026-12-12, later: under the default sampling drafting loses where acceptance falls to
+  56 to 62% (-14.5% and -2.7% on two of four prompts, partial), and margin 0 cannot
+  pause it. Qwen4's default was reverted on that (236807c); this item is its way back.
   [Record](docs/records/qwen4-35b-mtp-drafting.md), "The pause controller".
   From: Qwen4-35B-A3B MTP drafting (2026-12-12).
 
