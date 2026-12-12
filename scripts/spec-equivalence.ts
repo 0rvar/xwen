@@ -95,8 +95,9 @@ const LONG_PROMPT_FILE = join(repo, "tests/fixtures/bench-prompts/prefill-4k.txt
 const traceAll = args.includes("--trace");
 const modes = opt("modes", "greedy,sampled").split(",");
 const nTokens = opt("n", "128");
-// One value for every model on purpose, and deliberately below every shipped
-// floor (0.5 / 0.3 / 0.5): this is a COVERAGE knob, not a fitted default. A
+// One value for every model on purpose, and at or below every shipped floor
+// (0.5, 0.3, 0.7 and 0.5 for 27b, 35b, 3.8-27b and qwen4-35b): this is a COVERAGE
+// knob, not a fitted default. A
 // lower floor drafts longer chains, which is more verify and more rollback per
 // run — the opposite of what a sweep wants and exactly what a lossless-ness
 // check wants.

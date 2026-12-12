@@ -129,7 +129,7 @@ const SHIPPED_P_MIN: Partial<Record<ModelSize, number>> = {
   "27b": 0.5,
   "35b": 0.3,
   "3.8-27b": 0.7,
-  "qwen4-35b": 0.3,
+  "qwen4-35b": 0.5,
 };
 
 /**
