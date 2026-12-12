@@ -59,7 +59,7 @@ struct ModelArgs {
     /// `27b`, `35b`, `35b-uncensored`, `3.8-27b`, `qwen3-4b` (hybrid thinking),
     /// `qwen3-4b-instruct-2507` (no thinking), `flint` (Recursive's Flint,
     /// without a drafter) and `qwen4-35b` (Qwen4-35B-A3B at Q8_0, drafted by its
-    /// MTP head), plus `zimage-turbo-encoder` and
+    /// MTP head on `--draft official`), plus `zimage-turbo-encoder` and
     /// `qwen-image-2.1-encoder` (text encoders: `xwen encode-text` only) and
     /// `zimage-turbo` and `qwen-image-2.1` (diffusion pipelines: `xwen image`).
     /// Each checkpoint's full name works too. A named checkpoint is ensured in
@@ -281,13 +281,12 @@ struct DraftArgs {
     #[arg(long, value_name = "GGUF", conflicts_with = "no_draft")]
     draft: Option<PathBuf>,
     /// Decode without speculation. Drafting is on by default on the 27B (+46 to
-    /// +52%, 2026-08-08), the 3.8-27B (+44 to +45% on code, +37 to +38% on
-    /// chat, 2026-08-15) and qwen4-35b (+1 to +22% by prompt, 2026-12-12),
-    /// each at its own fitted defaults. NOT on the 35B-A3B
+    /// +52%, 2026-08-08) and the 3.8-27B (+44 to +45% on code, +37 to +38% on
+    /// chat, 2026-08-15), each at its own fitted defaults. NOT on the 35B-A3B
     /// since 2026-09-06: its drafted arm now reads below plain at every length,
     /// the router gemv having lifted plain decode past what the drafting
     /// defaults were fitted against, so `--draft official` is what turns it on
-    /// there.
+    /// there, and not on qwen4-35b, whose MTP head attaches on the same flag.
     /// See docs/decisions.md, "Speculative decoding".
     #[arg(long)]
     no_draft: bool,
@@ -3853,7 +3852,6 @@ mod tests {
         assert!(draft_defaults_off(Model::Qwen35BA3B, false));
         assert!(!draft_defaults_off(Model::Qwen27B, false));
         assert!(!draft_defaults_off(Model::Qwen3827B, false));
-        assert!(!draft_defaults_off(Model::Qwen4_35BA3B, false));
         // No sidecar at all: this is not the case that gets the line, because
         // the caller has a truer thing to say about a graph with no verify seam.
         assert!(!draft_defaults_off(Model::Qwen38FlashNext, false));

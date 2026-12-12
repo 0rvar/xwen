@@ -8297,24 +8297,18 @@ mod tests {
     }
 
     /// A checkpoint whose files are never fetched inside a request attaches its
-    /// official sidecar when the cache holds it, asked for or by its own
-    /// default, and otherwise decodes plain with a line naming the fetch, never
-    /// downloading.
+    /// official sidecar when the cache holds it and the operator asked, and
+    /// otherwise decodes plain with a line naming the fetch, never downloading.
     #[test]
     fn a_sidecar_that_is_not_auto_fetched_attaches_from_the_cache_or_runs_plain() {
         let qwen4 = hub::Model::Qwen4_35BA3B;
-        assert!(!qwen4.auto_fetch() && qwen4.draft_default_on());
+        assert!(!qwen4.auto_fetch() && !qwen4.draft_default_on());
         let cached = std::path::PathBuf::from("/hub/mtp-Qwen4-35B-A3B-Q8_0.gguf");
         let custom = DraftMode::Custom(std::path::PathBuf::from("/drafters/mine.gguf"));
 
-        // Cached: by name, by silence, or under a custom drafter that belongs to
+        // Cached, and asked for: by name, or by a custom drafter that belongs to
         // the served file and leaves every other checkpoint its own sidecar.
-        let modes = [
-            (&DraftMode::Official, true),
-            (&DraftMode::Default, true),
-            (&custom, false),
-        ];
-        for (mode, local) in modes {
+        for (mode, local) in [(&DraftMode::Official, true), (&custom, false)] {
             match draft_source(mode, qwen4, local, Some(cached.clone())).unwrap() {
                 DraftSource::Attach(path) => assert_eq!(path, cached),
                 other => panic!("{mode:?}: expected the cached sidecar, got {other:?}"),
@@ -8322,7 +8316,7 @@ mod tests {
         }
 
         // Uncached: plain, with the one line that names the fetch.
-        for (mode, local) in modes {
+        for (mode, local) in [(&DraftMode::Official, true), (&custom, false)] {
             match draft_source(mode, qwen4, local, None).unwrap() {
                 DraftSource::Plain(line @ ServeLog::DrafterNotCached { model }) => {
                     assert_eq!(model, qwen4);
@@ -8333,11 +8327,10 @@ mod tests {
             }
         }
 
-        // Silence on a checkpoint that does not draft unasked is plain, cached
-        // or not.
+        // Silence: this checkpoint does not draft unasked, cached or not.
         for cache in [Some(cached.clone()), None] {
             assert!(matches!(
-                draft_source(&DraftMode::Default, hub::Model::Qwen35BA3B, true, cache).unwrap(),
+                draft_source(&DraftMode::Default, qwen4, true, cache).unwrap(),
                 DraftSource::Plain(ServeLog::DraftDefaultOff { .. })
             ));
         }

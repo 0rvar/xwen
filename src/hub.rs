@@ -1557,21 +1557,16 @@ impl Model {
     /// is the experiment that decides whether this arm goes back to true.
     /// See docs/decisions/speculative-decoding.md and docs/log.md, 2026-09-06.
     ///
-    /// True on Qwen4-35B-A3B since 2026-12-12, by the rule that a default is
-    /// on only when no prompt reads below plain. Two paired rounds over twenty
-    /// frozen prompts, code and chat at about 80, 4000 and 16,000 prompt
-    /// tokens, read its MTP head at the registry defaults (floor 0.5, depth 3,
-    /// never pausing) at or above plain decode on every prompt with a steady
-    /// plain pair: +0.8% at worst in both rounds, class medians +1.9 to
-    /// +15.0%.
-    ///
     /// False for a checkpoint that cannot be drafted for at all, which has
     /// nothing for silence to turn on.
     pub const fn draft_default_on(self) -> bool {
         match self {
-            Model::Qwen27B | Model::Qwen3827B | Model::Qwen4_35BA3B => true,
+            Model::Qwen27B | Model::Qwen3827B => true,
             Model::Qwen35BA3B | Model::Qwen35BA3BUncensored => false,
             Model::Qwen38FlashNext => false,
+            // Off until its drafted arm reads at or above plain on code and on
+            // chat in one paired session.
+            Model::Qwen4_35BA3B => false,
             Model::Qwen34B
             | Model::Qwen34BInstruct2507
             | Model::ZImageTurboEncoder
@@ -1590,8 +1585,12 @@ impl Model {
     /// because the CLI and a config file spell it differently and a line that
     /// named the wrong one would be worse than no line.
     pub fn draft_default_off_message(self, opt_in: &str) -> String {
+        let why = match self {
+            Model::Qwen4_35BA3B => "its MTP head is not fitted against plain decode yet",
+            _ => "it read below plain on 2026-09-06",
+        };
         format!(
-            "drafting is off by default on {} (it read below plain on 2026-09-06); {opt_in} to enable",
+            "drafting is off by default on {} ({why}); {opt_in} to enable",
             self.full_name()
         )
     }
@@ -3328,8 +3327,9 @@ mod tests {
         assert_eq!(m.repo(), "ggml-org/Qwen4-35B-A3B-GGUF");
         assert_eq!(m.trained_context(), 1_048_576);
         assert!(m.servable() && !m.auto_fetch());
-        // It drafts with its own MTP head unless told not to.
-        assert!(m.supports_drafting() && m.draft_default_on());
+        // It drafts with its own MTP head, on request: the default is off
+        // until the drafted arm is measured at or above plain.
+        assert!(m.supports_drafting() && !m.draft_default_on());
         assert_eq!(m.drafter_kind(), Some(DrafterKind::Qwen4Mtp));
         assert_eq!(m.drafter_file(), Some("mtp-Qwen4-35B-A3B-Q8_0.gguf"));
         assert_eq!(m.draft_max_default(), Some(3));
@@ -3343,6 +3343,10 @@ mod tests {
         assert_eq!(Model::Qwen3827B.draft_ctx_default(), 8192);
         assert_eq!(Model::Qwen27B.draft_ctx_default(), 8192);
         assert_eq!(Model::Qwen38FlashNext.draft_ctx_default(), 8192);
+        assert!(
+            m.draft_default_off_message("pass --draft official")
+                .contains("not fitted")
+        );
         // The graph's other checkpoint has no head loaded against it.
         assert!(!Model::Qwen38FlashNext.supports_drafting());
         assert_ne!(Model::default(), m);
@@ -3476,7 +3480,6 @@ mod tests {
     fn drafting_defaults_on_per_checkpoint() {
         assert!(Model::Qwen27B.draft_default_on());
         assert!(Model::Qwen3827B.draft_default_on());
-        assert!(Model::Qwen4_35BA3B.draft_default_on());
         assert!(!Model::Qwen35BA3B.draft_default_on());
         // Nothing to default on: no verify seam, and no sidecar.
         assert!(!Model::Qwen38FlashNext.draft_default_on());
