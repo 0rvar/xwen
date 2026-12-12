@@ -71,8 +71,11 @@
 // Coverage is asserted per checkpoint and per verify arm, over its greedy prompts:
 // rounds that accepted all, some and none of a draft all occurred, and on qwen4-35b,
 // whose attention selects from 2048 tokens on, at least one round ran past that (its
-// third prompt is 3851 tokens for this). Every run records XWEN_PICK_TRACE, and a
-// divergence prints the top five at the first differing pick.
+// third prompt is 3851 tokens for this). Every run records XWEN_PICK_TRACE, and the
+// comparison is over the picked token ids, not only the text: two runs whose ids
+// differ can print the same text (two stop tokens both render nothing), so equal
+// text with unequal picks is a divergence, and a run whose trace cannot be read
+// fails. A divergence prints the top five at the first differing pick.
 //
 // Measured 2026-07-29 on the P9 adaptation: see docs/log.md.
 //
@@ -99,6 +102,14 @@ const opt = (n: string, d: string) => {
 rejectUnknownFlags("spec-equivalence", args, [
   "models", "modes", "n", "out-dir", "p-min", "presence-penalty", "seed", "temp",
 ]);
+// Values are read from the argument after the flag. `--models=27b` would pass
+// the check above and then be ignored, running the default list instead.
+const joined = args.find((arg) => arg.startsWith("--") && arg.includes("="));
+if (joined) {
+  const [flag, value] = [joined.slice(0, joined.indexOf("=")), joined.slice(joined.indexOf("=") + 1)];
+  console.error(`spec-equivalence: ${joined}: write the value as its own argument, ${flag} ${value}`);
+  process.exit(2);
+}
 // A sweep over official checkpoints by alias: $XWEN_MODEL names one model for
 // the single-model scripts and would be silently ignored here, so say so.
 if (process.env.XWEN_MODEL && !args.includes("--models")) {
@@ -126,6 +137,13 @@ const models = opt("models", "27b,35b,3.8-27b,qwen4-35b").split(",").map((name) 
 const INDEXER_BUDGET: Record<string, number> = { "qwen4-35b": 2048 };
 const LONG_PROMPT_FILE = join(repo, "tests/fixtures/bench-prompts/prefill-4k.txt");
 const modes = opt("modes", "greedy,sampled").split(",");
+// Anything that is not "greedy" would run as sampled, on the exact arm only and
+// with no coverage check, and count as a pass.
+const unknownMode = modes.find((mode) => mode !== "greedy" && mode !== "sampled");
+if (unknownMode !== undefined) {
+  console.error(`spec-equivalence: --modes ${unknownMode}: the modes are greedy and sampled`);
+  process.exit(2);
+}
 const nTokens = opt("n", "128");
 // One value for every model on purpose, and at or below every shipped floor
 // (0.5, 0.3, 0.7 and 0.5 for 27b, 35b, 3.8-27b and qwen4-35b): this is a COVERAGE
@@ -242,9 +260,19 @@ function readTrace(file: string): Pick[] {
   }
 }
 
+/// How two runs' pick sequences compare: "same" when both traces were read and
+/// name the same ids in the same order, "unreadable" when either is missing or
+/// empty (a run that generated anything picked at least once), else "differ".
+function comparePicks(a: Pick[], b: Pick[]): "same" | "differ" | "unreadable" {
+  if (a.length === 0 || b.length === 0) return "unreadable";
+  if (a.length !== b.length) return "differ";
+  return a.every((row, t) => row.pick === b[t].pick) ? "same" : "differ";
+}
+
 /// Where two greedy runs part ways, and the margin the PLAIN run held there
 /// between its own pick and the drafted run's: null when the traces never
-/// differ, an unknown margin when the drafted pick is outside plain's twenty.
+/// differ over their common length (one run then stopped where the other
+/// went on), an unknown margin when the drafted pick is outside plain's twenty.
 function gradeFork(plain: Pick[], draft: Pick[]) {
   const n = Math.min(plain.length, draft.length);
   for (let t = 0; t < n; t++) {
@@ -267,7 +295,7 @@ function gradeFork(plain: Pick[], draft: Pick[]) {
 
 /// The environment a run gets: the caller's, minus any pick trace it carries
 /// (two arms appending to one inherited file would be read as one run), plus
-/// this run's own trace when --trace asked for one.
+/// this run's own trace file.
 function childEnv(trace: string | undefined, extra: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
@@ -366,9 +394,12 @@ const skippedModels: string[] = [];
 function printDivergence(tag: string, plain: Run, spec: Run, plainTrace?: string, draftTrace?: string, sampled = false) {
   const fork = plainTrace && draftTrace ? gradeFork(readTrace(plainTrace), readTrace(draftTrace)) : null;
   if (fork && sampled) {
-    // The traced rows are probabilities here: what each run gave both picks.
+    // The traced rows are probabilities here: what each run gave both picks,
+    // over the whole vocabulary, before the top-k and top-p cut renormalizes
+    // the candidates. Both runs cut the same way from equal rows, so equal
+    // rows mean the draws themselves parted.
     const p = (v: number | null) => (v === null ? "outside its top 20" : v.toPrecision(9));
-    console.log(`FORK      ${tag}: draw ${fork.t}, plain drew ${fork.picks[0]} and the drafted run ${fork.picks[1]}`);
+    console.log(`FORK      ${tag}: draw ${fork.t}, plain drew ${fork.picks[0]} and the drafted run ${fork.picks[1]} (full-vocabulary probabilities)`);
     console.log(`  plain's row:   p(${fork.picks[0]}) = ${p(fork.mine)}, p(${fork.picks[1]}) = ${p(fork.theirs)}`);
     console.log(`  drafted's row: p(${fork.picks[0]}) = ${p(fork.draftMine)}, p(${fork.picks[1]}) = ${p(fork.draftTheirs)}`);
     console.log(`  plain: ${fork.plain}`);
@@ -378,6 +409,15 @@ function printDivergence(tag: string, plain: Run, spec: Run, plainTrace?: string
     console.log(`FORK      ${tag}: token ${fork.t}, plain held its pick ${held}`);
     console.log(`  plain: ${fork.plain}`);
     console.log(`  draft: ${fork.draft}`);
+  }
+  if (plain.text === spec.text) {
+    const [a, b] = [plainTrace ? readTrace(plainTrace) : [], draftTrace ? readTrace(draftTrace) : []];
+    console.log(
+      a.length === 0 || b.length === 0
+        ? `  the texts are equal and a pick trace is missing or empty (plain ${a.length} picks, drafted ${b.length})`
+        : `  the texts are equal and the picked ids are not (plain ${a.length} picks, drafted ${b.length})`,
+    );
+    return -1;
   }
   const p = plain.text.split("\n");
   const s = spec.text.split("\n");
@@ -471,7 +511,7 @@ for (const model of models) {
           `NO COVERAGE ${tag}: ${spec.paused} rounds paused although auto-pause is disabled`,
         );
         failures++;
-      } else if (plain.text === spec.text) {
+      } else if (plain.text === spec.text && comparePicks(readTrace(plainTrace), readTrace(exactTrace)) === "same") {
         console.log(
           `OK        ${tag}: exact arm identical (${spec.drafted} drafted, ` +
             `${spec.verifyPositions} verified positions, ${spec.asSteps} spans as steps)`,
@@ -480,7 +520,7 @@ for (const model of models) {
         failures++;
         console.log(`DIVERGED  ${tag}: the exact arm`);
         const at = printDivergence(tag, plain, spec, plainTrace, exactTrace, mode === "sampled");
-        if (mode === "sampled" && at <= 0) {
+        if (mode === "sampled" && at === 0) {
           console.log(
             "  NOTE: diverging on the very first line under a fixed seed points at the sampler " +
               "stream — the spec loop drew a different number of times than plain",
@@ -496,7 +536,7 @@ for (const model of models) {
       comparisons++;
       if (!covered(`${tag}-batch`, batch, false)) {
         failures++;
-      } else if (plain.text === batch.text) {
+      } else if (plain.text === batch.text && comparePicks(readTrace(plainTrace), readTrace(batchTrace)) === "same") {
         console.log(
           `OK        ${tag}: batch arm identical (${batch.drafted} drafted, ` +
             `${batch.verifyPositions} verified positions, ${batch.batched} spans batched)`,
