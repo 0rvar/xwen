@@ -129,6 +129,12 @@ impl DrafterKind {
 /// tensor must be there: a file declaring `nextn_predict_layers` without the
 /// tensors would pass a metadata-only check at startup and then fail at every
 /// attach, which is the failure this refuses up front.
+///
+/// A checkpoint that keeps its head inside the trunk file passes both of those
+/// and is still not a sidecar. It is refused here by its first trunk block,
+/// the test [`is_mtp_sidecar`] applies, so the two cannot disagree about a
+/// file: the head loaders read a sidecar's layout, and a whole checkpoint
+/// named as the drafter is a wrong path, not a second way to ship a head.
 pub fn classify(content: &Content) -> Result<DrafterKind> {
     let arch = content
         .metadata
@@ -154,6 +160,12 @@ pub fn classify(content: &Content) -> Result<DrafterKind> {
                 carries_mtp_head(content),
                 "this GGUF declares an MTP head ({arch}.nextn_predict_layers) but carries none of \
                  its tensors: no blk.N.nextn.eh_proj.weight is present"
+            );
+            anyhow::ensure!(
+                !carries_trunk(content),
+                "this GGUF is a {arch} checkpoint that carries its own MTP head, not a drafter \
+                 sidecar: it holds the trunk from blk.0 on. A drafter is the sidecar file, the \
+                 head's block alone (mtp-*.gguf)"
             );
             Ok(if arch == "qwen35" {
                 DrafterKind::Mtp
@@ -561,6 +573,14 @@ mod tests {
         ] {
             let combined = header(arch, Some(1), &["blk.0.attn_norm.weight", head]);
             assert!(!is_mtp_sidecar(&combined), "{arch}");
+            let err = classify(&combined)
+                .expect_err("a checkpoint is not a drafter for carrying a head")
+                .to_string();
+            assert!(
+                err.contains("carries its own MTP head") && err.contains("sidecar"),
+                "{arch}: {err}"
+            );
+            assert!(classify(&header(arch, Some(1), &[head])).is_ok(), "{arch}");
             assert!(is_mtp_sidecar(&header(arch, Some(1), &[head])), "{arch}");
         }
     }
