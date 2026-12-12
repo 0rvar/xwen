@@ -347,6 +347,12 @@ fn wants_tensor_prefill(cfg: &XwenConfig) -> bool {
 }
 
 impl AttnBlock {
+    /// Bytes this block's rope table is allocated at.
+    #[cfg(test)]
+    pub(crate) fn rope_table_bytes(&self) -> usize {
+        self.rope.table_bytes()
+    }
+
     /// `w` is positioned at the block prefix (e.g. `blk.7`).
     pub fn new(
         w: &Weights,

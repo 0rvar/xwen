@@ -1168,10 +1168,31 @@ fn switch_value_is_on(value: Option<&str>) -> bool {
 
 static VERIFY_ARMS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+#[cfg(test)]
+thread_local! {
+    static THREAD_VERIFY_ARMS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// Count one armed verify span by the arm that forwarded it: as one-token
 /// decode steps (the exact arm), or as one batch.
 pub(crate) fn count_verify_arm(as_steps: bool) {
     VERIFY_ARMS[usize::from(!as_steps)].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_VERIFY_ARMS.with(|c| {
+        let (steps, batched) = c.get();
+        c.set(if as_steps {
+            (steps + 1, batched)
+        } else {
+            (steps, batched + 1)
+        });
+    });
+}
+
+/// [`verify_span_arms`] for the calling thread alone, so a test's count is
+/// its own whatever runs beside it.
+#[cfg(test)]
+pub(crate) fn thread_verify_span_arms() -> (u64, u64) {
+    THREAD_VERIFY_ARMS.with(std::cell::Cell::get)
 }
 
 /// Armed verify spans of two rows or more since process start, on every

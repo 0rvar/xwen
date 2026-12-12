@@ -273,8 +273,7 @@ pub fn run(settings: ServeSettings) -> Result<()> {
     ) {
         logger.log(ServeLog::HostLine(line));
     }
-    if settings.draft != config::DraftMode::Off
-        && default_target.model.supports_drafting()
+    if draft_ctx_applies(&settings.draft, default_target.model)
         && let Some(line) = capped_draft_ctx_line(
             settings.draft_ctx,
             default_target.model.draft_ctx_default().min(max_ctx),
@@ -744,6 +743,19 @@ fn remapped_effort_line(
              requests that name none render {rendered}"
         )
     })
+}
+
+/// Whether the served checkpoint would draft under `draft`, so that a drafter
+/// context is something it runs into: it has a verify seam, drafting is not
+/// off, and when nothing was said about drafting the checkpoint is one that
+/// drafts unasked.
+fn draft_ctx_applies(draft: &config::DraftMode, model: crate::hub::Model) -> bool {
+    model.supports_drafting()
+        && match draft {
+            config::DraftMode::Off => false,
+            config::DraftMode::Default => model.draft_default_on(),
+            _ => true,
+        }
 }
 
 /// The line that says a pinned drafter context stops the served checkpoint's
@@ -1968,6 +1980,23 @@ mod tests {
         assert_eq!(capped_draft_ctx_line(Some(8192), dflash, "m"), None);
         // A server running at a context below the pin has nothing capped by it.
         assert_eq!(capped_draft_ctx_line(Some(8192), own.min(4096), "m"), None);
+
+        // The line is for a checkpoint that would draft: never with drafting
+        // off, and with nothing said only where the checkpoint drafts unasked.
+        use crate::hub::Model;
+        use config::DraftMode;
+        let (on, off, none) = (Model::Qwen3827B, Model::Qwen35BA3B, Model::Qwen38FlashNext);
+        assert!(on.draft_default_on() && !off.draft_default_on());
+        assert!(!none.supports_drafting());
+        for model in [on, off, none] {
+            assert!(!draft_ctx_applies(&DraftMode::Off, model));
+            assert_eq!(
+                draft_ctx_applies(&DraftMode::Official, model),
+                model.supports_drafting()
+            );
+        }
+        assert!(draft_ctx_applies(&DraftMode::Default, on));
+        assert!(!draft_ctx_applies(&DraftMode::Default, off));
     }
 
     #[test]

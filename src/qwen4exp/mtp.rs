@@ -1336,12 +1336,12 @@ mod tests {
 
                 model.restore_cache_snapshot(&start).unwrap();
                 let ckpt = model.kv_checkpoint(span).unwrap();
-                let arms = crate::ops::verify_span_arms();
+                let arms = crate::ops::thread_verify_span_arms();
                 model
                     .forward_all_logits(&toks(base, base + span), base)
                     .unwrap();
                 assert_eq!(
-                    crate::ops::verify_span_arms(),
+                    crate::ops::thread_verify_span_arms(),
                     (arms.0, arms.1 + 1),
                     "the span was forwarded as one batch, the arm this test grades"
                 );
@@ -1543,14 +1543,14 @@ mod tests {
                         .collect();
                     model.restore_cache_snapshot(&here).unwrap();
                     let ckpt = model.kv_checkpoint(span).unwrap();
-                    let arms = crate::ops::verify_span_arms();
+                    let arms = crate::ops::thread_verify_span_arms();
                     let rows = host(
                         &model
                             .forward_all_logits(&toks(first, first + span), first)
                             .unwrap(),
                     );
                     assert_eq!(
-                        crate::ops::verify_span_arms(),
+                        crate::ops::thread_verify_span_arms(),
                         (arms.0, arms.1 + 1),
                         "the span was forwarded as one batch, the arm this test grades"
                     );
@@ -2062,35 +2062,49 @@ mod tests {
     /// row once the conversation reaches it. On the shipped geometry (one
     /// 128-wide key head in blocks of 4, 64 rotated dims, 2 KV heads of 256)
     /// that is 896 and 2048 bytes a position.
+    /// The head's price is what a loaded head allocates: the K/V planes at
+    /// the slots its cache starts with, and the indexer planes and the rope
+    /// table at its context. Read off the tensors of a tiny head, at a
+    /// context the block plane divides and at one it does not.
     #[test]
-    fn the_heads_memory_is_priced_from_its_geometry() {
+    fn the_heads_memory_is_priced_from_what_it_allocates() {
         let n = 262_144usize;
         assert_eq!(
             crate::qwen4exp::indexer::indexer_plane_bytes(128, 4, n) + n * 64 * 4,
             896 * n
         );
-        assert_eq!(2 * 2 * 256 * 2, 2048);
-
-        let (cfg, _) = tiny_pair("bytes");
-        let q4 = cfg.qwen4exp.as_ref().unwrap();
-        let n_rot = match cfg.rope() {
-            crate::config::RopeKind::Plain { n_rot, .. }
-            | crate::config::RopeKind::Yarn { n_rot, .. } => *n_rot,
+        let Some(device) = crate::test_support::metal_or_skip() else {
+            return;
         };
-        for slots in [1usize, 7, 1024, 4096] {
+        use super::super::tiny_gguf::write_tiny_qwen4exp_mtp_sidecar;
+        let dir = std::env::temp_dir().join(format!("xwen-qwen4-mtp-{}-price", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let geo = TinyGeometry::default();
+        let (trunk, sidecar) = (dir.join("tiny-qwen4exp.gguf"), dir.join("mtp-tiny.gguf"));
+        write_tiny_qwen4exp(&trunk, &geo).unwrap();
+        write_tiny_qwen4exp_mtp_sidecar(&sidecar, &geo).unwrap();
+        let target =
+            XwenConfig::from_gguf(&crate::gguf::open(&trunk, &device).unwrap().content).unwrap();
+        let gguf = crate::gguf::open(&sidecar, &device).unwrap();
+        let bytes = |t: &Tensor| (t.elem_count() * t.dtype().size_in_bytes()) as u64;
+        for max_ctx in [24usize, 41] {
+            let head =
+                Qwen4MtpHead::load(&gguf, &target, ExpertRunner::Reference, &device, max_ctx)
+                    .unwrap();
+            let LayerCache::Full { k, v, .. } = &head.cache else {
+                panic!("the head's cache is a full-attention layer's");
+            };
+            let slots = head.cache.full_slots();
+            assert_eq!(slots, max_ctx.min(INITIAL_KV_SLOTS));
+            assert_eq!(bytes(k) + bytes(v), kv_bytes(&head.cfg, slots), "{max_ctx}");
             assert_eq!(
-                context_bytes(&cfg, slots),
-                (crate::qwen4exp::indexer::indexer_plane_bytes(
-                    q4.indexer_head_dim,
-                    q4.indexer_compress_ratio,
-                    slots
-                ) + slots * n_rot * 4) as u64
-            );
-            assert_eq!(
-                kv_bytes(&cfg, slots),
-                (4 * cfg.n_kv_head * cfg.head_dim * slots) as u64
+                (head.indexer_cache.plane_bytes() + head.attn.rope_table_bytes()) as u64,
+                context_bytes(&head.cfg, max_ctx),
+                "{max_ctx}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

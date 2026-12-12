@@ -18,6 +18,12 @@ pub struct Rope {
 }
 
 impl Rope {
+    /// Bytes the cos and sin tables are allocated at.
+    #[cfg(test)]
+    pub(crate) fn table_bytes(&self) -> usize {
+        (self.cos.elem_count() + self.sin.elem_count()) * size_of::<f32>()
+    }
+
     pub fn new(kind: &RopeKind, max_ctx: usize, device: &Device) -> Result<Self> {
         // Per-pair inverse frequencies (one entry per rotated dimension pair) and
         // the magnitude scaling applied uniformly to cos/sin. `mscale` is 1 for

@@ -7641,11 +7641,18 @@ mod tests {
             case.seed, want.outcome.tokens_out
         );
         let spec = drafted_matches_plain(&mut drafted, &case, &want, 0.0);
-        assert!(spec.drafted > 0 || want.outcome.tokens_out <= 1);
+        assert!(
+            spec.drafted > 0,
+            "the reply that reaches the stop drafted nothing"
+        );
         // The same stop with the pause controller live. Whether it pauses
         // inside a reply this short depends on where the stop falls; the arm
-        // test above holds the paused rounds themselves.
-        drafted_matches_plain(&mut drafted, &case, &want, TINY_FORCED_PAUSE);
+        // test above holds the paused rounds themselves. What is held here is
+        // that the run was a drafted one under the controller: it drafted or
+        // it paused, and a paused round is one of the plain ones.
+        let paused = drafted_matches_plain(&mut drafted, &case, &want, TINY_FORCED_PAUSE);
+        assert!(paused.drafted > 0 || paused.paused_rounds > 0);
+        assert!(paused.paused_rounds <= paused.plain_rounds);
     }
 
     /// A schema-constrained reply drafts under the grammar rather than around
@@ -7671,10 +7678,7 @@ mod tests {
             "the constrained reply {text:?} is none of the schema's values"
         );
         let spec = drafted_matches_plain(&mut drafted, &case, &want, 0.0);
-        assert!(
-            spec.verify_positions > 0,
-            "the constrained reply ran no verify round"
-        );
+        assert!(spec.drafted > 0, "the constrained reply drafted nothing");
         drafted_matches_plain(&mut drafted, &case, &want, TINY_FORCED_PAUSE);
     }
 }

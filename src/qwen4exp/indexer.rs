@@ -945,6 +945,12 @@ pub const fn indexer_plane_bytes(head_dim: usize, ratio: usize, max_ctx: usize) 
 pub struct IndexerCheckpoint;
 
 impl IndexerCache {
+    /// Bytes the raw and block planes are allocated at.
+    #[cfg(test)]
+    pub(crate) fn plane_bytes(&self) -> usize {
+        (self.raw.elem_count() + self.blocks.elem_count()) * size_of::<f32>()
+    }
+
     /// `ratio` is the indexer's block size; the block plane holds `max_ctx /
     /// ratio` keys (at least one row, so a plane can always be allocated).
     pub fn new(max_ctx: usize, head_dim: usize, ratio: usize, device: &Device) -> Result<Self> {

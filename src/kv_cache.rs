@@ -212,6 +212,17 @@ impl LayerCache {
         matches!(self, LayerCache::Linear { armed: Some(_), .. })
     }
 
+    /// Drop a checkpoint that will never be rolled back to, because the
+    /// history it was taken against is being replaced: the layer stops
+    /// recording a trail and forgets the one it has. A layer that keeps none
+    /// has nothing to drop.
+    pub fn abandon_checkpoint(&mut self) {
+        if let LayerCache::Linear { trail, armed, .. } = self {
+            trail.clear();
+            *armed = None;
+        }
+    }
+
     /// Advance a DeltaNet layer by `n_tokens`. `states` holds the state AFTER
     /// each stepped token in token order when the layer is armed, and just the
     /// final state otherwise; the last entry becomes the layer's state either
@@ -296,6 +307,15 @@ impl LayerCache {
         }
     }
 
+    /// Positions a full-attention layer's K and V planes are allocated for; 0
+    /// for the other layer kinds.
+    pub fn full_slots(&self) -> usize {
+        match self {
+            LayerCache::Full { k, .. } => k.dims()[1],
+            _ => 0,
+        }
+    }
+
     /// Grow a full-attention layer to hold at least `needed` positions, up to
     /// the hard ceiling `cap` (the model's max_ctx). Doubles from the current
     /// allocation so a long prefill costs O(log) reallocations.
@@ -312,15 +332,6 @@ impl LayerCache {
     /// model-level grower syncs the device after a growth pass so the old
     /// buffers actually leave the pool. No-op for the other layer kinds and
     /// for a `needed` already within the allocation.
-    /// Positions a full-attention layer's K and V planes are allocated for; 0
-    /// for the other layer kinds.
-    pub fn full_slots(&self) -> usize {
-        match self {
-            LayerCache::Full { k, .. } => k.dims()[1],
-            _ => 0,
-        }
-    }
-
     pub fn ensure_full_capacity(&mut self, needed: usize, cap: usize) -> Result<usize> {
         let LayerCache::Full { k, v, .. } = self else {
             return Ok(0);
@@ -3723,6 +3734,13 @@ mod tests {
 
             let ckpt = c.checkpoint(span).unwrap();
             assert!(c.linear_trail_armed(), "the checkpoint arms the layer");
+            if commit == 0 {
+                // A checkpoint can be given up instead of rolled back to.
+                let mut given_up = fresh_linear(tail, conv_dim, v_heads, hd, &dev);
+                given_up.checkpoint(span).unwrap();
+                given_up.abandon_checkpoint();
+                assert!(!given_up.linear_trail_armed());
+            }
 
             // The verify forward steps the whole span, one state per token.
             let stepped: Vec<(Tensor, Tensor)> = (2..2 + span)

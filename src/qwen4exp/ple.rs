@@ -704,6 +704,13 @@ impl PleState {
         }
     }
 
+    /// Drop a checkpoint that will never be rolled back to: stop recording
+    /// the trail and forget what it holds.
+    pub fn abandon_checkpoint(&mut self) {
+        self.trail.clear();
+        self.armed = None;
+    }
+
     /// Whether a live checkpoint needs this state's per-token trail. The PLE
     /// forward asks before recording, so an unarmed prefill keeps only the final
     /// state and lets every intermediate one drop.

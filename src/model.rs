@@ -1959,9 +1959,29 @@ impl XwenModel {
             .map(|parts| parts.indexer_caches_mut())
             .unwrap_or_default();
         crate::kv_cache::import_full_kv_into(&mut self.caches, &mut qsa, image, pos)?;
-        // A checkpoint taken before this import describes a cache that is gone.
+        // A checkpoint taken before this import describes a cache that is gone:
+        // the armed span, every recurrent layer's trail and the qwen4exp parts'
+        // pending checkpoint go together.
         self.armed_span = None;
+        for cache in &mut self.caches {
+            cache.abandon_checkpoint();
+        }
+        if let Some(parts) = self.qwen4exp.as_mut() {
+            parts.abandon_checkpoint();
+        }
         Ok(())
+    }
+
+    /// Whether any part of a verify checkpoint is still live: the armed
+    /// span, a recurrent layer's trail, or the qwen4exp parts' own.
+    #[cfg(test)]
+    pub(crate) fn checkpoint_is_live(&self) -> bool {
+        self.armed_span.is_some()
+            || self.caches.iter().any(LayerCache::linear_trail_armed)
+            || self
+                .qwen4exp
+                .as_ref()
+                .is_some_and(|parts| parts.checkpoint_is_live())
     }
 
     /// Whether the PLE images a snapshot carries — one entry per layer, `None`
@@ -2268,15 +2288,6 @@ fn flint_scratch_bytes(arch: Arch, n_kv: usize) -> u64 {
     fitted + fitted / 20
 }
 
-/// The largest transient a prefill forward on this config can take, over a walk
-/// that fills the whole window: each chunk is asked for at its own start
-/// position and priced at `chunk x cache length`, and the peak is the maximum.
-///
-/// The peak is NOT the last chunk. Widths taper in steps while the cache grows
-/// continuously, so the widest forward is the last one before a tier boundary:
-/// at a 65,536 window the 2048-wide chunk ending at 51,200 takes 10.1 GB where
-/// the 1024-wide chunk ending at 65,536 takes 6.4. A pinned chunk is used at
-/// every position and makes the last forward the peak after all.
 /// The largest transient a ONE-SHOT prefill of `len` tokens takes: the same
 /// `chunk x cache length` product as [`peak_prefill_transient_bytes`], over the
 /// walk the one-shot paths feed, which keeps the architecture's fitted width at
@@ -2326,6 +2337,15 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The largest transient a prefill forward on this config can take, over a walk
+/// that fills the whole window: each chunk is asked for at its own start
+/// position and priced at `chunk x cache length`, and the peak is the maximum.
+///
+/// The peak is NOT the last chunk. Widths taper in steps while the cache grows
+/// continuously, so the widest forward is the last one before a tier boundary:
+/// at a 65,536 window the 2048-wide chunk ending at 51,200 takes 10.1 GB where
+/// the 1024-wide chunk ending at 65,536 takes 6.4. A pinned chunk is used at
+/// every position and makes the last forward the peak after all.
 fn peak_prefill_transient_bytes(
     arch: crate::config::Arch,
     wide: Option<crate::hub::WidePrefillChunk>,

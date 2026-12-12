@@ -252,6 +252,29 @@ impl Qwen4ExpParts {
         self.hc_count * self.hidden
     }
 
+    /// Drop a pending checkpoint that will never be rolled back to, and the
+    /// PLE trails it armed, because the history it was taken against is
+    /// being replaced.
+    pub fn abandon_checkpoint(&mut self) {
+        self.pending = None;
+        for layer in &mut self.layers {
+            if let Some(state) = layer.ple_state.as_mut() {
+                state.abandon_checkpoint();
+            }
+        }
+    }
+
+    /// Whether any checkpoint state is live: a pending checkpoint or an
+    /// armed PLE trail.
+    #[cfg(test)]
+    pub(crate) fn checkpoint_is_live(&self) -> bool {
+        self.pending.is_some()
+            || self
+                .layers
+                .iter()
+                .any(|layer| layer.ple_state.as_ref().is_some_and(PleState::trail_armed))
+    }
+
     /// Whether a checkpoint is pending for exactly the span `[pos, pos + seq)`.
     pub fn armed_for(&self, pos: usize, seq: usize) -> bool {
         span_is_armed(self.pending.as_ref().map(|c| (c.len0, c.span)), pos, seq)
@@ -2341,9 +2364,14 @@ mod tests {
         let intruder: Vec<u32> = SEQ.iter().rev().copied().collect();
         model.forward(&ids(&device, &intruder[..12]), 0).unwrap();
 
-        // And the first one comes back, in the order the server pages in.
+        // And the first one comes back, in the order the server pages in. A
+        // checkpoint the intruder left armed describes a cache the import
+        // replaces, so the import alone drops every part of it.
+        model.kv_checkpoint(2).unwrap();
+        assert!(model.checkpoint_is_live());
         model.check_importable(&image, &rings, 10).unwrap();
         model.import_full_kv(&image, 10).unwrap();
+        assert!(!model.checkpoint_is_live());
         model
             .restore_cache_snapshot(&rings.to_snapshot(&device).unwrap())
             .unwrap();
